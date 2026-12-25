@@ -127,17 +127,18 @@ export function initAgentsSettings({ get, save, toast }) {
     const st = $("agents-status");
     st.classList.toggle("bad", !!status.error);
     st.textContent = !status.enabled
-      ? "Off."
+      ? "Off. Nothing can connect."
       : status.running
-        ? `On — listening at ${status.socket} (only programs running as you can connect).`
-        : `On, but the control socket couldn't be opened: ${status.error || "unknown error"}`;
+        ? "On. Only programs running as you can connect."
+        : `On, but nothing can connect: ${status.error || "unknown error"}`;
+    st.title = status.running ? `Listening at ${status.socket}` : "";
     for (const k of ["claude", "codex", "codex-toml", "shell"]) {
       const el = $(`setup-${k}`);
       el.textContent = status.setup[k] || "";
       el.title = status.setup[k] || "";
     }
     if (status.cli) {
-      $("cli-desc").textContent = `Installed: ${status.cli} → this app. Scripts can run “foxlite ctl read https://example.com”.`;
+      $("cli-desc").textContent = `Installed at ${status.cli}. Scripts can run “foxlite ctl read https://example.com”.`;
       $("cli-install").textContent = "Reinstall";
     }
     const ctx = { reload, toast };
@@ -178,8 +179,8 @@ export function initAgentsSettings({ get, save, toast }) {
     try {
       const r = await invoke("agent_install_cli");
       $("cli-desc").textContent = r.on_path
-        ? `Installed: ${r.path}. Scripts can run “foxlite ctl …”.`
-        : `Installed: ${r.path}. If your shell can't find it, add ${r.dir} to your PATH.`;
+        ? `Installed at ${r.path}. Scripts can run “foxlite ctl …”.`
+        : `Installed at ${r.path}. If your shell can't find it, add ${r.dir} to your PATH.`;
       toast("Command installed");
       reload();
     } catch (e) {

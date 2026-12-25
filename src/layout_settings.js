@@ -1,4 +1,4 @@
-// Settings ▸ Appearance ▸ Layout and ▸ Toolbar.
+// Settings ▸ Tabs & layout ▸ Layout and ▸ Toolbar.
 //
 // Layout: four cards, each a small live drawing of that layout in the
 // current colour theme (the same idea as the colour-theme cards), plus the
@@ -72,7 +72,9 @@ export function initLayoutSettings({ get, save }) {
     $("sidebarcollapsed").checked = !!s.sidebar_collapsed;
     $("zenfrom-row").hidden = cur !== "zen";
     for (const b of $("zenfrom").querySelectorAll("button")) {
-      b.classList.toggle("active", b.dataset.v === (s.zen_from || "standard"));
+      const on = b.dataset.v === (s.zen_from || "standard");
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
     }
   }
 

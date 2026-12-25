@@ -1,6 +1,6 @@
 //! Update check. Foxlite is ad-hoc signed and published as DMGs on the
 //! project's GitHub releases page, so there is no self-updater: at most once
-//! a day — and on "Check now" in Settings ▸ About — the app asks GitHub's
+//! a day — and on "Check now" in Settings ▸ General — the app asks GitHub's
 //! releases API for the newest release, compares versions (semver; drafts and
 //! pre-releases ignored) and, when there is a newer one, shows "Update
 //! available" in the ☰ menu and in About. Those open the release page or
@@ -52,7 +52,7 @@ pub struct Release {
     pub dmg: String,
 }
 
-/// For Settings ▸ About (also pushed as the `update-status` event).
+/// For Settings ▸ General (also pushed as the `update-status` event).
 #[derive(Serialize, Clone)]
 pub struct UpdateStatus {
     current: String,
@@ -455,7 +455,7 @@ fn fetch(_url: &str, done: Reply) {
     ));
 }
 
-// ---- IPC: Settings ▸ About ----------------------------------------------------
+// ---- IPC: Settings ▸ General ----------------------------------------------------
 
 #[tauri::command]
 pub fn update_status(app: AppHandle) -> UpdateStatus {

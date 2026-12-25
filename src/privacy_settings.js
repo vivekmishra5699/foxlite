@@ -23,19 +23,17 @@ async function showStatus() {
   const st = await invoke("privacy_status").catch(() => null);
   const itp = $("itpstatus");
   if (!st || st.tracking_prevention == null) {
-    itp.textContent = "WebKit's tracking prevention doesn't report its state on this version of macOS.";
+    itp.textContent = "This version of macOS doesn't say whether it is on.";
   } else if (st.tracking_prevention) {
-    itp.textContent =
-      "On — WebKit's Intelligent Tracking Prevention, in normal and private tabs: " +
-      "sites embedded in other sites get no cookies (third-party cookies are blocked " +
-      "outright) and known cross-site trackers have their storage limited. Built into " +
-      "WebKit and always on.";
+    itp.textContent = "On — WebKit blocks other sites' cookies and limits known trackers.";
+    $("itpmore").hidden = false;
   } else {
-    itp.textContent = "Off — WebKit reports tracking prevention disabled for this session.";
+    itp.textContent = "Off — WebKit says it is switched off for this session.";
   }
   if (st && !st.fingerprint_supported) {
     $("fpprotect").disabled = true;
-    $("fpdesc").textContent = "Needs macOS 14 or later — not available on this Mac.";
+    $("fpdesc").textContent = "Needs macOS 14 or later.";
+    $("fpmore").hidden = true;
   }
 }
 

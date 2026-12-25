@@ -29,6 +29,8 @@ static SHOWN: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
 /// What the home page calls (newtab.js, suggest.js).
 const NEW_TAB_CALLS: &[&str] = &[
     "get_settings",
+    "hide_home_site",
+    "home_sites",
     "navigate",
     "open_url_new_tab",
     "select_tab",

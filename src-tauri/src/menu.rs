@@ -983,6 +983,12 @@ pub fn build_group_menu<R: Runtime>(
         .build()
 }
 
+/// Is the settings page in front?
+fn in_settings(app: &AppHandle) -> bool {
+    let tab = crate::state::lock(app).active_tab().map(|t| t.label());
+    tab.is_some_and(|l| crate::own_pages::shown(&l) == Some(crate::own_pages::SETTINGS))
+}
+
 /// Dispatch a menu item by id. UI-only actions (Find, focus address bar) are
 /// forwarded to the chrome webview; everything else is handled in Rust.
 pub fn handle(app: &AppHandle, id: &str) {
@@ -1047,6 +1053,11 @@ pub fn handle(app: &AppHandle, id: &str) {
         "focus-other-pane" => crate::split::focus_other(app),
         "new-tab-group" => crate::groups::new_group_active(app),
         "remove-from-group" => crate::groups::remove_active(app),
+        // In Settings, finding is its own search field.
+        "find" if in_settings(app) => {
+            crate::profiles::open_settings_at(app, "find");
+            tabs::focus_page(app);
+        }
         "find" | "focus-address" | "search-tabs" | "downloads" => {
             // Tucked-away chrome (zen, the rail) comes out first: the
             // field (the downloads panel's button) lives in it.

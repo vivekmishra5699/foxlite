@@ -46,7 +46,7 @@ pub fn window_size(window: &Window) -> Option<(f64, f64)> {
 
 // ---- chrome geometry (pure) -------------------------------------------------
 //
-// Four layouts (Settings ▸ Appearance ▸ Layout, View menu):
+// Four layouts (Settings ▸ Tabs & layout, View menu):
 //   Standard  tab strip + toolbar across the top: the chrome is a strip of
 //             its measured `chrome_height`, the page below it.
 //   Compact   one row — navigation, a narrow address field and the tabs share

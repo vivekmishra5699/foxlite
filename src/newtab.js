@@ -3,20 +3,50 @@
 // for its wallpaper/theme and drive navigation from the search box.
 
 import { applyAppearance } from "./appearance.js";
+import { homeSites } from "./home_sites.js";
 import { paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
 import { attachSuggest } from "./suggest.js";
-import { PRESETS, wallpaperSrc } from "./util.js";
+import { setHour24, timeFormat } from "./timefmt.js";
+import { engineName, PRESETS, wallpaperSrc } from "./util.js";
 
 const incognito = new URLSearchParams(location.search).has("incognito");
 if (incognito) document.body.classList.add("incognito");
 paintIcons(); // <i data-icon> in newtab.html
 
+// Did the last new-tab page show tiles? Decides where this one puts the search
+// box (home.css), so that it needn't move when the tiles arrive.
+const TILES_KEY = "home-tiles";
+let hadTiles = false;
+try {
+  hadTiles = localStorage.getItem(TILES_KEY) === "1";
+} catch {
+  // No storage: the layout without tiles has room for them too.
+}
+document.documentElement.classList.toggle("bare", incognito || !hadTiles);
+
+// How much a wallpaper is dimmed for the white text on it, in the middle and
+// towards the bottom (home.css): as little as 4.5:1 takes. The presets'
+// colours are known; a picture may be anything, even white.
+const SCRIM = {
+  aurora: [0.24, 0.42],
+  dusk: [0.12, 0.16],
+  forest: [0.06, 0.06],
+  ocean: [0.36, 0.47],
+  sunset: [0.38, 0.48],
+  mono: [0.06, 0.06],
+};
+const SCRIM_PICTURE = [0.54, 0.54];
+
 function applyWallpaper(wp) {
   // Applied to <body> itself (a separate negative-z layer would hide behind the
   // body's own background).
   const b = document.body;
-  if (!wp || wp.kind === "preset") {
+  const preset = !wp || wp.kind === "preset";
+  const [mid, low] = preset ? SCRIM[wp?.value] || SCRIM.aurora : SCRIM_PICTURE;
+  b.style.setProperty("--scrim", mid);
+  b.style.setProperty("--scrim-low", low);
+  if (preset) {
     b.style.background = PRESETS[wp?.value] || PRESETS.aurora;
   } else {
     b.style.background = "var(--bg-sink)";
@@ -26,26 +56,39 @@ function applyWallpaper(wp) {
   }
 }
 
+let engine = "";
+const qEl = document.getElementById("q");
+
 async function loadData() {
-  // Theme, colour theme, accent and wallpaper all come with the settings.
+  // Theme, colour theme, accent, wallpaper and search engine all come with the
+  // settings.
   const s = await invoke("get_settings");
   applyAppearance(s);
   applyWallpaper(s.wallpaper);
+  engine = engineName(s.search_engine);
+  qEl.placeholder = `Search with ${engine} or enter an address`;
+  qEl.setAttribute("aria-label", qEl.placeholder);
 }
 
 const clockEl = document.getElementById("clock");
-const greetingEl = document.getElementById("greeting");
-const timeFmt = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
+let timeFmt = timeFormat();
 
 // The clock shows minutes, so tick once per minute (aligned to the minute
 // boundary) rather than every second; skip entirely while hidden.
 let clockTimer;
 function tickClock() {
   const now = new Date();
-  clockEl.textContent = timeFmt.format(now);
-  const h = now.getHours();
-  const part = h < 5 ? "night" : h < 12 ? "morning" : h < 18 ? "afternoon" : "evening";
-  greetingEl.textContent = incognito ? "Private browsing" : `Good ${part}.`;
+  // AM/PM (where the clock has it) is a small mark beside the figures.
+  const parts = timeFmt.formatToParts(now).filter((p) => p.type !== "literal" || p.value.trim());
+  clockEl.replaceChildren(
+    ...parts.map(({ type, value }) => {
+      if (type !== "dayPeriod") return value;
+      const el = document.createElement("span");
+      el.className = "ampm";
+      el.textContent = value;
+      return el;
+    })
+  );
   clearTimeout(clockTimer);
   if (document.visibilityState === "visible") {
     clockTimer = setTimeout(tickClock, 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 20);
@@ -55,7 +98,6 @@ document.addEventListener("visibilitychange", tickClock);
 
 // Search box: recent pages on focus, history/bookmark matches while typing
 // (suggest.js); ↵ / click opens in this tab.
-const qEl = document.getElementById("q");
 // `typed`: the user typed the text (not a row or a paste) — HTTPS-first
 // takes a typed `http://` as meant, in this tab only.
 const homeSuggest = attachSuggest(qEl, {
@@ -67,6 +109,7 @@ const homeSuggest = attachSuggest(qEl, {
   showOnFocus: false, // the box is auto-focused on load; open on click/typing
   anchor: document.getElementById("q-box"),
   className: "home",
+  engine: () => engine,
 });
 document.getElementById("search").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -79,3 +122,25 @@ listen("settings-changed", loadData);
 
 tickClock();
 loadData();
+
+/// What `home_sites` says beside the tiles: this Mac's clock.
+function takeAnswer(answer) {
+  if (!setHour24(answer?.hour24)) return;
+  timeFmt = timeFormat();
+  tickClock();
+}
+
+// The site tiles, after everything else. Private tabs have none.
+if (incognito) invoke("home_sites").then(takeAnswer, () => {});
+else {
+  homeSites(document.getElementById("sites"), qEl, (answer) => {
+    takeAnswer(answer);
+    const has = answer.on && answer.favourites.length + answer.frequent.length > 0;
+    try {
+      if (has !== hadTiles) localStorage.setItem(TILES_KEY, has ? "1" : "0");
+    } catch {
+      // Then the next page is laid out as this one was.
+    }
+    hadTiles = has;
+  });
+}

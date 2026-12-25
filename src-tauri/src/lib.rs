@@ -30,6 +30,7 @@ mod commands;
 mod downloads;
 mod full_screen;
 mod groups;
+mod home;
 mod http_auth;
 mod https_first;
 mod import;
@@ -217,6 +218,8 @@ pub fn run() {
             commands::free_memory,
             commands::get_settings,
             commands::set_settings,
+            home::home_sites,
+            home::hide_home_site,
             commands::blocker_status,
             commands::system_reduce_transparency,
             commands::blocklist_info,

@@ -322,7 +322,7 @@ pub fn handle_menu(app: &AppHandle, item: &str) {
             }
         }
         "bmfctx-delete" => remove_folder(app, id),
-        "bmfctx-manage" => tabs::open_internal(app, "settings.html"),
+        "bmfctx-manage" => crate::profiles::open_settings_at(app, "bookmarks"),
         _ => {}
     }
 }

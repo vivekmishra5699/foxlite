@@ -53,7 +53,8 @@ rest of the system, and the app itself is a ~5 MB binary.
 - **⌃⇥ tab switcher** — Arc-style: cards of your most recently used tabs;
   hold ⌃, tap ⇥ / ⇧⇥ to move, release to switch, Esc to cancel. Can be set
   back to in-order cycling.
-- **Address bar** — recent pages on click, open tabs / history / bookmark /
+- **Address bar** — the site's name first, the rest dimmed, all of it on a
+  click; recent pages on click, open tabs / history / bookmark /
   past-search suggestions while typing, inline address completion (never
   applied to pasted text); ⌘↵ opens in a new tab; right-click for Cut / Copy
   / Paste / **Paste and Go** / Copy Page Link; a load-progress line; search
@@ -83,7 +84,7 @@ rest of the system, and the app itself is a ~5 MB binary.
   have downloaded something), ☰ ▸ Downloads or ⌥⌘L opens the
   downloads list: progress, **cancel**, **retry** (resumes where it
   stopped), open / show in Finder, clear. Choose the folder, or have it
-  **ask where to save** each file (Settings ▸ Downloads).
+  **ask where to save** each file (Settings ▸ General).
 - **Bookmarks** — **folders** (nested; folders on the bookmarks bar open as
   menus), edit / move / delete, right-click a bar item for Open in New Tab /
   Window / Private Tab, Edit, Delete. **Import** bookmarks and history from
@@ -128,7 +129,7 @@ rest of the system, and the app itself is a ~5 MB binary.
   downloads them straight from their publishers (no server of ours, nothing
   about you sent, never while only private tabs are open), checks them and
   swaps the rules in open tabs. *Update now* and the off switch are in
-  Settings ▸ Performance.
+  Settings ▸ Privacy & security.
 - **Memory saver** — background tabs are *hidden* (WebKit throttles them),
   idle ones are put to sleep (page closed, process terminated when nothing
   else shares it) and reload on click; per-tab memory in the tab tooltip and
@@ -158,14 +159,17 @@ rest of the system, and the app itself is a ~5 MB binary.
   (a sign-in) shows that host in the title bar ("Not Secure" over http).
   Settings ▸ Web apps lists them; uninstalling removes the app's data too.
   Install from a Foxlite in Applications, not from the disk image.
-- **Default browser** — Settings ▸ System ▸ Make default (macOS asks to
+- **Default browser** — Settings ▸ General ▸ Make default (macOS asks to
   confirm); links and HTML files from other apps open in a new tab.
 - **Translate Page** — View menu or right-click: the page opens through
   Google Translate or Yandex Translate, into your system language. Only its
   address is sent, only when you ask — never for private tabs or pages on
   your own network.
-- **Home page** with search, clock and wallpaper (presets, URL or upload);
-  bookmarks bar; print; session restore (lazy — only the tab you look at
+- **Home page** with search, clock, wallpaper (presets, URL or upload) and
+  tiles for your **favourites** (what is on the bookmarks bar itself) and the
+  sites you visit most, worked out on your Mac from this profile's history;
+  × takes one off, Settings ▸ Search & home page switches them off, private
+  tabs never have any; bookmarks bar; print; session restore (lazy — only the tab you look at
   loads).
 - **Appearance** — light / dark / system, seven colour themes (each with a
   light and a dark version), accent colour, frosted-glass window (or
@@ -174,7 +178,7 @@ rest of the system, and the app itself is a ~5 MB binary.
   Settings ▸ Keyboard shortcuts (combinations macOS needs are refused).
 - **Update check** — once a day Foxlite asks GitHub for its latest release
   (nothing about you is sent, nothing installs itself; never while only
-  private tabs are open); ☰ and Settings ▸ About offer the download. Can be
+  private tabs are open); ☰ and Settings ▸ General offer the download. Can be
   turned off.
 - **Developer** — Web Inspector (⌥⌘I) — docked inside the page area (bottom,
   left or right) or in its own window, never on Foxlite's own pages — View
@@ -482,7 +486,10 @@ src/                          chrome UI + bundled internal pages
   profile_badge.js / profiles.css   the toolbar's profile badge (css: Settings ▸ Profiles too)
   appmode.js / appmode.css    an installed web app's title bar
   suggest.js / suggest.css    address-bar & home-search suggestion dropdown
+  home.css / home_sites.js    the new-tab page's look and its site tiles
+  timefmt.js                  12 or 24 hours, as this Mac shows them
   newtab, settings, history, source (.html/.js)   internal pages
+  panes.js                    the settings page's sidebar and search
   settings.css, layout_settings.js, privacy_settings.js, system.js,
   blocklist_settings.js, profiles_settings.js, passwords_settings.js / passwords.css,
   webapps_settings.js / webapps.css,
@@ -524,6 +531,7 @@ src-tauri/src/
                               the pure list with its unit tests
   store.rs                    settings.json / session.json / history.jsonl / favicons.json,
                               one debounced housekeeping thread, suggestions
+  home.rs                     favourites and most visited sites of the new-tab page
   sites.rs                    per-site permissions + zoom, the padlock menu
   downloads.rs                download manager (list, progress, cancel / retry)
   bookmarks.rs · import.rs    bookmark folders, export; import from other browsers

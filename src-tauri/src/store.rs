@@ -162,6 +162,10 @@ pub struct Settings {
     pub translate_provider: String,
     /// Address bar: `!w rust` / `rust !gh` search that site (`bangs.rs`).
     pub bangs: bool,
+    /// The new-tab page: favourites and frequently visited sites (`home.rs`)…
+    pub home_sites: bool,
+    /// …but for those the owner took off it.
+    pub home_hidden: Vec<crate::home::Hidden>,
     /// Try http:// pages over https:// first; ask before falling back
     /// (`https_first.rs`).
     pub https_first: bool,
@@ -229,6 +233,8 @@ impl Default for Settings {
             update_latest: None,
             translate_provider: "google".into(),
             bangs: true,
+            home_sites: true,
+            home_hidden: Vec::new(),
             https_first: true,
             fingerprint_protection: true,
             clear_on_exit_history: false,
@@ -619,6 +625,7 @@ impl Store {
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.url_counts.clear();
+        self.settings.home_hidden.clear();
         self.history_saved = 0;
         self.flag_rewrite();
     }
@@ -645,6 +652,9 @@ impl Store {
     /// "Clear the last hour / today / …" (0 = all of them). Returns how many
     /// went.
     pub fn clear_history_since(&mut self, profile: u64, since: u64) -> usize {
+        if since == 0 {
+            self.settings.home_hidden.retain(|h| h.profile != profile);
+        }
         self.drop_history(|e| e.profile == profile && e.ts >= since)
     }
 
@@ -666,7 +676,7 @@ impl Store {
             .collect();
         self.favicons
             .retain(|h, _| !own.contains(h) || others.contains(h) || bookmarked.contains(h));
-        self.drop_history(|e| e.profile == profile)
+        self.clear_history_since(profile, 0)
     }
 
     /// Visits of profiles that no longer exist (Foxlite was killed while

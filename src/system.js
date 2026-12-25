@@ -1,5 +1,5 @@
-// Settings ▸ System (default browser, page translation), ▸ Keyboard shortcuts
-// (rebindable) and ▸ About (update check). Kept apart from settings.js, which
+// Settings ▸ General (default browser, page translation, update check) and
+// ▸ Keyboard shortcuts (rebindable). Kept apart from settings.js, which
 // hands over the shared settings object (`get`), its `save` and `toast`.
 
 import { icon } from "./icons.js";
@@ -24,7 +24,7 @@ function renderDefaultBrowser(s) {
     return;
   }
   if (s.is_default) {
-    desc.textContent = "Foxlite is your default browser — links from other apps open here.";
+    desc.textContent = "Links from other apps open in Foxlite.";
     btn.textContent = "Default";
     btn.disabled = true;
   } else {
@@ -77,7 +77,7 @@ async function initTranslate(get, save) {
   try {
     name = new Intl.DisplayNames([navigator.language], { type: "language" }).of(info.language) || name;
   } catch {}
-  $("translate-desc").append(` Pages are translated into ${name}, your system language.`);
+  $("translate-more").append(` Pages are translated into ${name}, your system language.`);
 }
 
 // ---- keyboard shortcuts --------------------------------------------------------
@@ -101,6 +101,7 @@ async function loadShortcuts() {
 }
 
 function renderShortcuts() {
+  const focused = document.activeElement?.closest?.("#keylist .key")?.dataset.id;
   const out = [];
   let group = "";
   for (const row of rows) {
@@ -133,12 +134,17 @@ function renderShortcuts() {
     const kbd = document.createElement("kbd");
     kbd.textContent = row.keys || "—";
     kbd.classList.toggle("none", !row.keys);
-    end.append(kbd);
+    // (Its click is the row's.)
+    const change = Object.assign(document.createElement("button"), { className: "key-change" });
+    change.setAttribute("aria-label", `${labelOf(row)}: ${row.keys || "no shortcut"}. Change`);
+    change.append(kbd);
+    end.append(change);
     el.append(label, end);
     el.addEventListener("click", () => startRecording(row, el));
     out.push(el);
   }
   $("keylist").replaceChildren(...out);
+  if (focused) out.find((el) => el.dataset.id === focused)?.querySelector(".key-change").focus();
 }
 
 function setStatus(text, actions = []) {
@@ -165,7 +171,7 @@ function startRecording(row, el) {
   recording = { row, el };
   el.classList.add("rec");
   el.querySelector("kbd").textContent = "Type keys…";
-  setStatus(`Press the new shortcut for “${labelOf(row)}” — Esc cancels, ⌫ removes it.`);
+  setStatus(`Press the new shortcut for “${labelOf(row)}”. Esc cancels, ⌫ removes it.`);
   invoke("capture_shortcut", { id: row.id, start: true });
 }
 
@@ -277,10 +283,8 @@ function renderUpdates(st) {
   if (st.checking) text = "Checking GitHub for a newer release…";
   else if (available)
     text = `You have ${st.current}. ${
-      st.latest.dmg
-        ? "Download the disk image, open it and drag Foxlite to Applications."
-        : "Get it from the release page."
-    } ${when}`;
+      st.latest.dmg ? "Open the download, then drag Foxlite to Applications." : "Get it from the release page."
+    }`;
   else if (st.error) text = `Couldn't check for updates (${st.error}). ${when}`;
   else if (st.checked_at) text = `Foxlite ${st.current} is the latest version. ${when}`;
   else text = when;

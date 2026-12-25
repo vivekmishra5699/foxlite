@@ -15,218 +15,254 @@
     <script type="module" src="settings.js"></script>
   </head>
   <body>
+    <!-- One pane at a time (panes.js): each <section class="section"> is a
+         pane, opened by its id in the address (settings.html#passwords); an id
+         inside a pane (#downloads, #updates) opens that pane there.
+         A setting = .row > div (.label + .desc) + .ctl. The .desc is one short
+         sentence; the rest goes in its <details class="more">. For the search:
+           data-keys="…"          other words people look for
+           data-in-pane="list"    results show the row without the list below it
+           data-in-pane="all"     … and an "Open" link instead of its control -->
     <div class="layout">
       <aside class="sidebar">
+        <h1 class="brand"><img class="logo" src="foxlite.svg" alt="" /> Settings</h1>
+        <button id="nav-toggle" aria-expanded="false" aria-controls="nav"><i data-icon="menu"></i>Settings</button>
+        <div class="find" role="search">
+          <i data-icon="search"></i>
+          <input type="search" id="find" placeholder="Search settings" aria-label="Search settings" autocomplete="off" spellcheck="false" />
+        </div>
         <!-- <i data-icon="…"> placeholders become icons (icons.js); with
-             data-filled-icon the current section shows the filled twin. -->
-        <div class="brand"><img class="logo" src="foxlite.svg" alt="" /> Foxlite</div>
-        <nav class="nav">
-          <a href="#appearance" class="active"><i data-icon="palette" data-filled-icon></i>Appearance</a>
-          <a href="#search"><i data-icon="search" data-filled-icon></i>Search</a>
-          <a href="#bookmarks"><i data-icon="star" data-filled-icon></i>Bookmarks</a>
-          <a href="#downloads"><i data-icon="download" data-filled-icon></i>Downloads</a>
-          <a href="#performance"><i data-icon="gauge" data-filled-icon></i>Performance</a>
-          <a href="#privacy"><i data-icon="shield" data-filled-icon></i>Privacy &amp; security</a>
-          <a href="#passwords"><i data-icon="key" data-filled-icon></i>Passwords</a>
-          <a href="#sites"><i data-icon="sliders-horizontal" data-filled-icon></i>Site permissions</a>
-          <a href="#profiles" hidden><i data-icon="users" data-filled-icon></i>Profiles</a>
-          <a href="#webapps"><i data-icon="app-window" data-filled-icon></i>Web apps</a>
-          <a href="#developer"><i data-icon="code" data-filled-icon></i>Developer</a>
-          <a href="#agents"><i data-icon="robot" data-filled-icon></i>Agents &amp; automation</a>
-          <a href="#system"><i data-icon="monitor" data-filled-icon></i>System</a>
-          <div class="spacer"></div>
-          <a href="#shortcuts"><i data-icon="keyboard" data-filled-icon></i>Shortcuts</a>
-          <a href="#about"><i data-icon="info" data-filled-icon></i>About</a>
+             data-filled-icon the current section shows the filled twin.
+             (tabindex: WebKit's Tab key skips plain links.) -->
+        <nav class="nav" id="nav" aria-label="Settings">
+          <div class="nav-group">
+            <a href="#general" tabindex="0"><i data-icon="settings" data-filled-icon></i>General</a>
+            <a href="#appearance" tabindex="0"><i data-icon="palette" data-filled-icon></i>Appearance</a>
+            <a href="#tabs" tabindex="0"><i data-icon="sidebar" data-filled-icon></i>Tabs &amp; layout</a>
+            <a href="#search" tabindex="0"><i data-icon="search" data-filled-icon></i>Search</a>
+          </div>
+          <div class="nav-group">
+            <a href="#privacy" tabindex="0"><i data-icon="shield" data-filled-icon></i>Privacy &amp; security</a>
+            <a href="#passwords" tabindex="0"><i data-icon="key" data-filled-icon></i>Passwords</a>
+            <a href="#sites" tabindex="0"><i data-icon="sliders-horizontal" data-filled-icon></i>Site permissions</a>
+          </div>
+          <div class="nav-group">
+            <a href="#profiles" tabindex="0" class="waiting"><i data-icon="users" data-filled-icon></i>Profiles</a>
+            <a href="#bookmarks" tabindex="0"><i data-icon="star" data-filled-icon></i>Bookmarks</a>
+            <a href="#webapps" tabindex="0"><i data-icon="app-window" data-filled-icon></i>Web apps</a>
+          </div>
+          <div class="nav-group">
+            <a href="#performance" tabindex="0"><i data-icon="gauge" data-filled-icon></i>Performance</a>
+            <a href="#shortcuts" tabindex="0"><i data-icon="keyboard" data-filled-icon></i>Keyboard shortcuts</a>
+            <a href="#agents" tabindex="0"><i data-icon="robot" data-filled-icon></i>Agents &amp; automation</a>
+            <a href="#developer" tabindex="0"><i data-icon="code" data-filled-icon></i>Developer</a>
+            <a href="#about" tabindex="0"><i data-icon="info" data-filled-icon></i>About</a>
+          </div>
         </nav>
       </aside>
 
       <main class="content">
-        <h1 class="page-title">Settings</h1>
-        <p class="page-sub">Make Foxlite yours.</p>
+        <!-- Heads the results of a search. -->
+        <div class="found" id="found" role="status" hidden>
+          <h2 id="found-title"></h2>
+          <p id="found-note"></p>
+        </div>
+
+        <!-- ================= General ================= -->
+        <section class="section" id="general" aria-labelledby="general-title">
+          <h2 id="general-title" tabindex="-1">General</h2>
+          <div class="group" id="system">
+            <div class="card">
+              <div class="row" data-keys="system links open other apps standard">
+                <div>
+                  <div class="label">Default browser</div>
+                  <div class="desc" id="defbrowser-desc">Checking…</div>
+                </div>
+                <div class="ctl"><button id="defbrowser-make" disabled>Make default</button></div>
+              </div>
+              <div class="row" data-keys="launch open restore reopen tabs session homepage begin">
+                <div>
+                  <label class="label" for="startup">On startup</label>
+                  <div class="desc">
+                    <span>Start with the home page, or with the tabs you had open.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>Restored tabs load when you look at them, so 30 tabs open as fast as one.</p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <select id="startup">
+                    <option value="home">Open the home page</option>
+                    <option value="restore">Restore last session</option>
+                  </select>
+                </div>
+              </div>
+              <div class="row" data-keys="translation language google yandex foreign">
+                <div>
+                  <label class="label" for="translate-provider">Translate pages with</label>
+                  <div class="desc" id="translate-desc">
+                    <span>Sends the page's address to this service, only when you ask.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p id="translate-more">
+                        Choose View ▸ <i>Translate Page</i>, or right-click a page. Never for
+                        private tabs or pages on your own network.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl brand-select">
+                  <span class="brand-mark" data-brand-for="translate-provider"></span>
+                  <select id="translate-provider"></select>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="group" id="downloads">
+            <h3>Downloads</h3>
+            <div class="card">
+              <div class="row" data-keys="folder location path files">
+                <div>
+                  <div class="label">Save downloads to</div>
+                  <div class="desc" id="dl-dir">Your Downloads folder</div>
+                </div>
+                <div class="ctl"><button id="dl-default" hidden>Use Downloads</button><button id="dl-choose">Change…</button></div>
+              </div>
+              <div class="row" data-keys="folder location prompt">
+                <div>
+                  <label class="label" for="dl-ask">Ask where to save each file</label>
+                  <div class="desc">Shows a save dialog for every download.</div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="dl-ask" /><span class="slider"></span></label>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="group" id="updates">
+            <h3>Updates</h3>
+            <div class="card">
+              <div class="row" data-keys="version upgrade new release latest">
+                <div>
+                  <div class="label" id="upd-label">Updates</div>
+                  <div class="desc" id="upd-desc">Never checked.</div>
+                </div>
+                <div class="ctl"><button id="upd-notes" hidden>Release notes</button><button id="upd-download" hidden>Download</button><button id="upd-check">Check now</button></div>
+              </div>
+              <div class="row" data-keys="version upgrade">
+                <div>
+                  <label class="label" for="upd-auto">Check for updates automatically</label>
+                  <div class="desc">
+                    <span>Asks GitHub once a day. Nothing about you is sent.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        Nothing installs by itself. Foxlite never checks while only private tabs
+                        are open.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="upd-auto" /><span class="slider"></span></label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
 
         <!-- ================= Appearance ================= -->
-        <section class="section" id="appearance">
-          <h2>Appearance</h2>
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Theme</div>
-                <div class="desc">Light, dark, or follow the system.</div>
-              </div>
-              <div class="ctl">
-                <div class="seg" id="theme">
-                  <button data-v="light">Light</button>
-                  <button data-v="dark">Dark</button>
-                  <button data-v="system">System</button>
+        <section class="section" id="appearance" aria-labelledby="appearance-title">
+          <h2 id="appearance-title" tabindex="-1">Appearance</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="dark mode night light black white colour color">
+                <div>
+                  <div class="label" id="theme-label">Theme</div>
+                  <div class="desc">Light, dark, or the same as your Mac.</div>
+                </div>
+                <div class="ctl">
+                  <div class="seg" id="theme" role="group" aria-labelledby="theme-label">
+                    <button data-v="light">Light</button>
+                    <button data-v="dark">Dark</button>
+                    <button data-v="system">System</button>
+                  </div>
                 </div>
               </div>
-            </div>
-            <div class="row stack">
-              <div>
-                <div class="label">Colour theme</div>
-                <div class="desc">Tints the window, menus and pages. Each has a light and a dark version, picked by the theme above.</div>
+              <div class="row stack" data-keys="color palette tint graphite ocean forest rose lavender sand">
+                <div>
+                  <div class="label">Colour theme</div>
+                  <div class="desc">Tints the window, menus and pages.</div>
+                </div>
+                <div class="palettes" id="palettes" role="radiogroup" aria-label="Colour theme"></div>
               </div>
-              <div class="palettes" id="palettes" role="radiogroup" aria-label="Colour theme"></div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Accent colour</div>
-                <div class="desc">Tints buttons, highlights, and the address bar. The first follows the colour theme.</div>
+              <div class="row" data-keys="color highlight tint">
+                <div>
+                  <div class="label">Accent colour</div>
+                  <div class="desc">For buttons and highlights. The first follows the theme.</div>
+                </div>
+                <div class="ctl"><div class="accents" id="accents"></div></div>
               </div>
-              <div class="ctl"><div class="accents" id="accents"></div></div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Default page zoom</div>
-                <div class="desc">Zoom level new tabs open at. Tweak any page with <kbd>⌘</kbd> <kbd>+</kbd> / <kbd>−</kbd>.</div>
-              </div>
-              <div class="ctl">
-                <select id="zoom">
-                  <option value="0.8">80%</option>
-                  <option value="0.9">90%</option>
-                  <option value="1">100%</option>
-                  <option value="1.1">110%</option>
-                  <option value="1.25">125%</option>
-                  <option value="1.5">150%</option>
-                </select>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Reduce transparency</div>
-                <div class="desc" id="rtdesc">
-                  Use a plain opaque window instead of frosted glass — less GPU and
-                  compositing work, easier on battery. Applies on the next launch.
+              <div class="row" data-keys="text font size bigger larger smaller magnify scale">
+                <div>
+                  <label class="label" for="zoom">Default page zoom</label>
+                  <div class="desc">
+                    For every site. <kbd>⌘</kbd> <kbd>+</kbd> and <kbd>⌘</kbd> <kbd>−</kbd>
+                    change one site.
+                  </div>
+                </div>
+                <div class="ctl">
+                  <select id="zoom">
+                    <option value="0.8">80%</option>
+                    <option value="0.9">90%</option>
+                    <option value="1">100%</option>
+                    <option value="1.1">110%</option>
+                    <option value="1.25">125%</option>
+                    <option value="1.5">150%</option>
+                  </select>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="reducetransparency" />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Show bookmarks bar</div>
-                <div class="desc">A row of your bookmarks under the toolbar (<kbd data-shortcut="toggle-bookmarks">⇧⌘B</kbd>).</div>
-              </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="bmbar" />
-                  <span class="slider"></span>
-                </label>
+              <div class="row" data-keys="opaque blur glass battery see-through">
+                <div>
+                  <label class="label" for="reducetransparency">Reduce transparency</label>
+                  <div class="desc" id="rtdesc">
+                    A plain window instead of frosted glass. Applies after a restart.
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="reducetransparency" /><span class="slider"></span></label>
+                </div>
               </div>
             </div>
           </div>
-
-          <div class="card">
-            <!-- Layout: live-drawn previews (layout_settings.js), like the
-                 colour themes. -->
-            <div class="row stack" id="layout-row">
-              <div>
-                <div class="label">Layout</div>
-                <div class="desc">
-                  Where tabs and the toolbar go. Zen hides them until the pointer
-                  reaches the window's edge (<kbd data-shortcut="toggle-toolbar">⇧⌘F</kbd>
-                  toggles it from any layout; <kbd data-shortcut="toggle-vertical-tabs">⇧⌘S</kbd>
-                  moves tabs between the top and the sidebar).
+          <div class="group">
+            <h3>Home page</h3>
+            <div class="card">
+              <!-- Read by newtab.js; `home_sites` is on unless switched off. -->
+              <div class="row" data-keys="favorites top sites speed dial new tab most visited">
+                <div>
+                  <label class="label" for="homesites">Show favourites and frequent sites</label>
+                  <div class="desc">On the home page, below the search box.</div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="homesites" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="layouts" id="layouts" role="radiogroup" aria-label="Layout"></div>
-            </div>
-            <div class="row" id="collapse-row" hidden>
-              <div>
-                <div class="label">Collapse the sidebar to icons</div>
-                <div class="desc">
-                  A narrow rail of tab icons; rest the pointer on it for the whole
-                  sidebar (<kbd data-shortcut="toggle-sidebar-collapse">⌥⌘S</kbd>).
+              <div class="row stack" data-keys="background picture image photo new tab">
+                <div>
+                  <div class="label">Home wallpaper</div>
+                  <div class="desc">Pick one, paste a picture's address, or upload your own.</div>
                 </div>
-              </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="sidebarcollapsed" />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-            <div class="row" id="zenfrom-row" hidden>
-              <div>
-                <div class="label">Zen reveals</div>
-                <div class="desc">What slides in from the edge when you reach for it.</div>
-              </div>
-              <div class="ctl">
-                <div class="seg" id="zenfrom">
-                  <button data-v="standard">Standard</button>
-                  <button data-v="compact">Compact</button>
-                  <button data-v="sidebar">Sidebar</button>
-                </div>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Switch tabs by recent use</div>
-                <div class="desc">
-                  <kbd>⌃⇥</kbd> opens a switcher of your most recently used tabs:
-                  keep <kbd>⌃</kbd> held and tap <kbd>⇥</kbd> / <kbd>⇧⇥</kbd> to move,
-                  release to switch, <kbd>Esc</kbd> to cancel. Off: <kbd>⌃⇥</kbd>
-                  cycles tabs in order.
-                </div>
-              </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="mrutabs" />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-          </div>
-
-          <!-- Toolbar: which buttons, in what order (layout_settings.js). -->
-          <div class="card">
-            <div class="row stack" id="toolbar-row">
-              <div>
-                <div class="label">Toolbar</div>
-                <div class="desc">
-                  Drag buttons to reorder them, or select one and use the arrows.
-                  The address field and the menu always stay; the compact and
-                  sidebar layouts arrange the same buttons their own way, and
-                  whatever doesn't fit goes into the menu.
-                </div>
-              </div>
-              <div class="tb-editor">
-                <div class="tb-preview" id="tb-preview" role="listbox" aria-label="Toolbar buttons, in order" aria-orientation="horizontal"></div>
-                <div class="tb-tools" id="tb-tools">
-                  <span class="tb-picked" id="tb-picked" aria-live="polite">Select a button to move or remove it.</span>
-                  <button id="tb-left" title="Move left (⌥←)" aria-label="Move left" disabled><i data-icon="chevron-left"></i></button>
-                  <button id="tb-right" title="Move right (⌥→)" aria-label="Move right" disabled><i data-icon="chevron-right"></i></button>
-                  <button id="tb-remove" title="Remove from the toolbar (⌫)" aria-label="Remove from the toolbar" disabled><i data-icon="minus"></i>Remove</button>
-                </div>
-                <div class="tb-avail-head">
-                  <span>More buttons</span>
-                  <button id="tb-reset">Reset to default</button>
-                </div>
-                <div class="tb-avail" id="tb-avail" aria-label="Buttons you can add"></div>
-              </div>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="row stack">
-              <div>
-                <div class="label">Home wallpaper</div>
-                <div class="desc">Pick a preset, paste an image URL, or upload a picture.</div>
-              </div>
-              <div>
-                <div class="wp-preview" id="wppreview"><span class="tag" id="wptag"></span></div>
-                <div class="wp-bar">
-                  <div class="swatches" id="swatches"></div>
-                  <div class="wp-src">
-                    <input type="url" id="wpurl" placeholder="https://…/image.jpg" />
-                    <button class="file-btn">
-                      Upload…
-                      <input type="file" id="wpfile" accept="image/*" />
-                    </button>
+                <div>
+                  <div class="wp-preview" id="wppreview"><span class="tag" id="wptag"></span></div>
+                  <div class="wp-bar">
+                    <div class="swatches" id="swatches" role="group" aria-label="Wallpapers"></div>
+                    <div class="wp-src">
+                      <input type="url" id="wpurl" placeholder="https://…/image.jpg" aria-label="Address of a picture" />
+                      <button id="wpupload">Upload…</button>
+                      <input type="file" id="wpfile" accept="image/*" hidden />
+                    </div>
                   </div>
                 </div>
               </div>
@@ -234,812 +270,986 @@
           </div>
         </section>
 
+        <!-- ================= Tabs &amp; layout ================= -->
+        <section class="section" id="tabs" aria-labelledby="tabs-title">
+          <h2 id="tabs-title" tabindex="-1">Tabs &amp; layout</h2>
+          <div class="group">
+            <div class="card">
+              <!-- Live-drawn previews (layout_settings.js), like the colour themes. -->
+              <div class="row stack" id="layout-row" data-keys="vertical tabs sidebar compact zen full screen hide toolbar focus">
+                <div>
+                  <div class="label">Layout</div>
+                  <div class="desc">
+                    <span>Where tabs and the toolbar go.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        Zen hides both until the pointer reaches the window's edge.
+                        <kbd data-shortcut="toggle-toolbar">⇧⌘F</kbd> turns it on and off from
+                        any layout; <kbd data-shortcut="toggle-vertical-tabs">⇧⌘S</kbd> moves
+                        tabs between the top and the sidebar.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="layouts" id="layouts" role="radiogroup" aria-label="Layout"></div>
+              </div>
+              <div class="row" id="collapse-row" data-keys="narrow rail vertical tabs" hidden>
+                <div>
+                  <label class="label" for="sidebarcollapsed">Collapse the sidebar to icons</label>
+                  <div class="desc">
+                    Point at the icons to see the whole sidebar
+                    (<kbd data-shortcut="toggle-sidebar-collapse">⌥⌘S</kbd>).
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="sidebarcollapsed" /><span class="slider"></span></label>
+                </div>
+              </div>
+              <div class="row" id="zenfrom-row" data-keys="layout" hidden>
+                <div>
+                  <div class="label" id="zenfrom-label">Zen reveals</div>
+                  <div class="desc">What slides in when you reach for the window's edge.</div>
+                </div>
+                <div class="ctl">
+                  <div class="seg" id="zenfrom" role="group" aria-labelledby="zenfrom-label">
+                    <button data-v="standard">Standard</button>
+                    <button data-v="compact">Compact</button>
+                    <button data-v="sidebar">Sidebar</button>
+                  </div>
+                </div>
+              </div>
+              <div class="row" data-keys="favourites favorites">
+                <div>
+                  <label class="label" for="bmbar">Show bookmarks bar</label>
+                  <div class="desc">
+                    A row of your bookmarks under the toolbar
+                    (<kbd data-shortcut="toggle-bookmarks">⇧⌘B</kbd>).
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="bmbar" /><span class="slider"></span></label>
+                </div>
+              </div>
+              <div class="row" data-keys="control tab switcher cycle order">
+                <div>
+                  <label class="label" for="mrutabs">Switch tabs by recent use</label>
+                  <div class="desc">
+                    <span><kbd>⌃⇥</kbd> goes back to the tab you used last, not to the next one.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        Keep <kbd>⌃</kbd> held and tap <kbd>⇥</kbd> or <kbd>⇧⇥</kbd> to move,
+                        release to switch, <kbd>Esc</kbd> to cancel.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="mrutabs" /><span class="slider"></span></label>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="group">
+            <div class="card">
+              <!-- Which buttons, in what order (layout_settings.js). -->
+              <div class="row stack" id="toolbar-row" data-keys="buttons customise customize icons rearrange">
+                <div>
+                  <div class="label">Toolbar</div>
+                  <div class="desc">
+                    <span>Drag buttons to reorder them, or select one and use the arrows.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        The address field and the menu always stay. The compact and sidebar
+                        layouts arrange the same buttons their own way, and whatever doesn't fit
+                        goes into the menu.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="tb-editor">
+                  <div class="tb-preview" id="tb-preview" role="listbox" aria-label="Toolbar buttons, in order" aria-orientation="horizontal"></div>
+                  <div class="tb-tools" id="tb-tools">
+                    <span class="tb-picked" id="tb-picked" aria-live="polite">
+                      Select a button to move or remove it.
+                    </span>
+                    <button id="tb-left" title="Move left (⌥←)" aria-label="Move left" disabled><i data-icon="chevron-left"></i></button>
+                    <button id="tb-right" title="Move right (⌥→)" aria-label="Move right" disabled><i data-icon="chevron-right"></i></button>
+                    <button id="tb-remove" title="Remove from the toolbar (⌫)" aria-label="Remove from the toolbar" disabled><i data-icon="minus"></i>Remove</button>
+                  </div>
+                  <div class="tb-avail-head">
+                    <span>More buttons</span>
+                    <button id="tb-reset">Reset to default</button>
+                  </div>
+                  <div class="tb-avail" id="tb-avail" role="group" aria-label="Buttons you can add"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- ================= Search ================= -->
-        <section class="section" id="search">
-          <h2>Search</h2>
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Default search engine</div>
-                <div class="desc">Used for address-bar and home-page searches.</div>
-              </div>
-              <div class="ctl brand-select">
-                <span class="brand-mark" data-brand-for="engine"></span>
-                <select id="engine">
-                  <option value="duckduckgo">DuckDuckGo</option>
-                  <option value="google">Google</option>
-                  <option value="bing">Bing</option>
-                  <option value="brave">Brave</option>
-                  <option value="ecosia">Ecosia</option>
-                  <option value="startpage">Startpage</option>
-                  <option value="yahoo">Yahoo</option>
-                </select>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Address bar</div>
-                <div class="desc">
-                  Type a site or a search. Clicking the address bar (or the home
-                  page's search box) lists your recent pages; typing shows matching
-                  history, bookmarks and past searches — <kbd>↑</kbd>/<kbd>↓</kbd>
-                  to pick, <kbd>↵</kbd> to open. Addresses also complete inline
-                  (<kbd>↵</kbd> accepts, <kbd>⌫</kbd> dismisses).
+        <section class="section" id="search" aria-labelledby="search-title">
+          <h2 id="search-title" tabindex="-1">Search</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="google duckduckgo bing brave ecosia startpage yahoo address bar suggestions">
+                <div>
+                  <label class="label" for="engine">Default search engine</label>
+                  <div class="desc">
+                    <span>Used by the address bar and the home page.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        As you type, the address bar also shows matching bookmarks, history and
+                        past searches. Those are looked up on this Mac.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl brand-select">
+                  <span class="brand-mark" data-brand-for="engine"></span>
+                  <select id="engine">
+                    <option value="duckduckgo">DuckDuckGo</option>
+                    <option value="google">Google</option>
+                    <option value="bing">Bing</option>
+                    <option value="brave">Brave</option>
+                    <option value="ecosia">Ecosia</option>
+                    <option value="startpage">Startpage</option>
+                    <option value="yahoo">Yahoo</option>
+                  </select>
                 </div>
               </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">!Bangs</div>
-                <div class="desc">
-                  Start or end a search with a bang to search that site directly:
-                  <kbd>!w rust</kbd> Wikipedia, <kbd>rust !gh</kbd> GitHub,
-                  <kbd>!yt lofi</kbd> YouTube, <kbd>!so</kbd> Stack Overflow,
-                  <kbd>!mdn</kbd> MDN, <kbd>!a</kbd> Amazon, <kbd>!m</kbd> Maps.
-                  A bang on its own (<kbd>!w</kbd>) opens the site. Bangs are
-                  looked up on this Mac — nothing is sent anywhere first — and
-                  unknown ones search normally. Works in the address bar, the
-                  home page and with <kbd>⌘↵</kbd>.
+              <div class="row" data-keys="shortcut wikipedia youtube direct site search">
+                <div>
+                  <label class="label" for="bangs">!Bangs</label>
+                  <div class="desc">
+                    <span><kbd>!w fox</kbd> searches Wikipedia directly, <kbd>!yt fox</kbd> YouTube.</span>
+                    <details class="more" id="banglist-wrap">
+                      <summary id="banglist-sum">All bangs</summary>
+                      <p>
+                        A bang works at the start or end of a search, and on its own it opens
+                        the site. Bangs are looked up on this Mac; unknown ones search normally.
+                      </p>
+                      <div id="banglist" tabindex="0" role="group" aria-label="All bangs"></div>
+                    </details>
+                  </div>
                 </div>
-                <details class="desc" id="banglist-wrap">
-                  <summary id="banglist-sum">All bangs</summary>
-                  <div id="banglist"></div>
-                </details>
-              </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="bangs" />
-                  <span class="slider"></span>
-                </label>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="bangs" /><span class="slider"></span></label>
+                </div>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- ================= Bookmarks ================= -->
-        <section class="section" id="bookmarks">
-          <h2>Bookmarks</h2>
-          <div class="card">
-            <div class="row" style="border-bottom: 1px solid var(--border)">
-              <div>
-                <div class="label">Your bookmarks</div>
-                <div class="desc" id="bm-count">Folders and bookmarks. Drag a bookmark onto a folder to move it; the top level is the bookmarks bar.</div>
-              </div>
-              <div class="ctl">
-                <button id="bm-newfolder">New folder</button>
-                <button id="bm-export">Export…</button>
-              </div>
-            </div>
-            <div id="bmtree"></div>
-          </div>
-          <div class="card" style="margin-top: 12px">
-            <div class="row stack">
-              <div>
-                <div class="label">Import from another browser</div>
-                <div class="desc">Brings in bookmarks (into an “Imported from …” folder on the bar) and browsing history.</div>
-              </div>
-              <div class="ctl" id="import-sources" style="justify-content: flex-start; flex-wrap: wrap"></div>
-              <div class="desc" id="import-status"></div>
-            </div>
-          </div>
-        </section>
-
-        <!-- ================= Downloads ================= -->
-        <section class="section" id="downloads">
-          <h2>Downloads</h2>
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Save downloads to</div>
-                <div class="desc" id="dl-dir">Downloads</div>
-              </div>
-              <div class="ctl">
-                <button id="dl-choose">Change…</button>
-                <button id="dl-default">Use Downloads</button>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Ask where to save each file</div>
-                <div class="desc">Shows a save dialog for every download instead of saving straight to the folder above.</div>
-              </div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="dl-ask" /><span class="slider"></span></label>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- ================= Performance ================= -->
-        <section class="section" id="performance">
-          <h2>Performance</h2>
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Memory in use</div>
-                <div class="desc" id="memdesc">Measuring…</div>
-              </div>
-              <div class="ctl"><button id="freemem">Sleep background tabs</button></div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Block ads &amp; trackers</div>
-                <div class="desc" id="blockstatus"></div>
-                <div class="desc" id="blockdesc">
-                  Stops third-party ad networks, trackers and session recorders
-                  from loading at all — pages get lighter and faster. Applies on
-                  the next page load. If a site needs them, turn this off for
-                  just that site from the padlock in the address bar.
+        <!-- ================= Privacy &amp; security ================= -->
+        <section class="section" id="privacy" aria-labelledby="privacy-title">
+          <h2 id="privacy-title" tabindex="-1">Privacy &amp; security</h2>
+          <div class="group">
+            <h3>Blocking</h3>
+            <div class="card">
+              <div class="row" data-keys="adblock adblocker ad blocker ublock advert advertising tracking">
+                <div>
+                  <label class="label" for="blockads">Block ads &amp; trackers</label>
+                  <div class="desc problem" id="blockstatus" hidden></div>
+                  <div class="desc">
+                    <span>Stops ads and trackers from loading, so pages open faster.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p id="blockdesc">
+                        Reload a page to see the change. If a site doesn't work without its ads,
+                        turn blocking off for just that site from the padlock in the address
+                        bar.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="blockads" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="blockads" />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Block malware &amp; phishing</div>
-                <div class="desc" id="malwaredesc">
-                  Never connects to known malware and phishing hosts, and shows a
-                  warning before loading sites flagged as fraudulent (Safe Browsing).
+              <div class="row" data-keys="virus scam fraud safe browsing dangerous">
+                <div>
+                  <label class="label" for="blockmalware">Block malware &amp; phishing</label>
+                  <div class="desc">
+                    <span>Never connects to known dangerous sites, and warns before fraudulent ones.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p id="malwaredesc">The warning is WebKit's own (Safe Browsing).</p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="blockmalware" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="blockmalware" />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Block pop-ups</div>
-                <div class="desc">
-                  Refuses windows a page tries to open on its own. Links and buttons
-                  you click still open in a new tab.
+              <div class="row" data-keys="popup windows">
+                <div>
+                  <label class="label" for="blockpopups">Block pop-ups</label>
+                  <div class="desc">Stops windows that open by themselves. Links you click still work.</div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="blockpopups" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="blockpopups" />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Hide cookie banners &amp; consent pop-ups</div>
-                <div class="desc" id="annoydesc">
-                  Removes cookie-consent overlays and similar nag boxes. Turn off if a
-                  site misbehaves.
+              <div class="row" data-keys="cookies consent gdpr popups notices annoyances">
+                <div>
+                  <label class="label" for="blockannoyances">Hide cookie banners</label>
+                  <div class="desc">
+                    <span>Removes “Accept cookies?” boxes. Turn it off if a site misbehaves.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p id="annoydesc">Also removes similar boxes that cover the page.</p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="blockannoyances" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="blockannoyances" />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Blocklists</div>
-                <div class="desc" id="lists-desc"></div>
-              </div>
-              <div class="ctl"><button id="lists-update">Update now</button></div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Keep blocklists up to date</div>
-                <div class="desc">
-                  Every few days, downloads the lists from the sites that publish
-                  them (easylist.to, GitHub, GitLab and the like). They see an
-                  ordinary download from your IP address; nothing about you or your
-                  browsing is sent. Never while only private tabs are open.
+              <div class="row" data-keys="adblock filter lists rules easylist">
+                <div>
+                  <div class="label">Blocklists</div>
+                  <div class="desc" id="lists-desc">Checking…</div>
                 </div>
+                <div class="ctl"><button id="lists-update">Update now</button></div>
               </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="lists-auto" />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Sleep idle tabs</div>
-                <div class="desc">
-                  Unloads background tabs you haven't used in a while to free
-                  memory. They reload when you switch back; hover a tab to see
-                  what it's using.
+              <div class="row" data-keys="adblock filter lists automatic update">
+                <div>
+                  <label class="label" for="lists-auto">Keep blocklists up to date</label>
+                  <div class="desc">
+                    <span>Downloaded from their publishers, who see only your IP address.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        Every few days, from easylist.to, GitHub, GitLab and the like. It is an
+                        ordinary download: nothing about you or your browsing is sent. Never
+                        while only private tabs are open.
+                      </p>
+                    </details>
+                  </div>
                 </div>
-              </div>
-              <div class="ctl">
-                <select id="discard">
-                  <option value="0">Never</option>
-                  <option value="1">After 1 minute</option>
-                  <option value="5">After 5 minutes</option>
-                  <option value="15">After 15 minutes</option>
-                  <option value="30">After 30 minutes</option>
-                </select>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">On startup</div>
-                <div class="desc">
-                  Restored tabs load lazily — only the one you're looking at —
-                  so reopening 30 tabs costs the memory of one.
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="lists-auto" /><span class="slider"></span></label>
                 </div>
-              </div>
-              <div class="ctl">
-                <select id="startup">
-                  <option value="home">Open the home page</option>
-                  <option value="restore">Restore last session</option>
-                </select>
               </div>
             </div>
           </div>
-        </section>
-
-        <!-- ================= Privacy ================= -->
-        <section class="section" id="privacy">
-          <h2>Privacy &amp; security</h2>
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Private tabs</div>
-                <div class="desc">Pages aren't saved to history and use a separate, temporary session (<kbd data-shortcut="new-incognito">⇧⌘N</kbd>). Their downloads list, zoom levels and site permissions are forgotten when you quit.</div>
-              </div>
-              <div class="ctl"><button id="newprivate">New private tab</button></div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Clear browsing history</div>
-                <div class="desc">Removes every page from your history. Can't be undone.</div>
-              </div>
-              <div class="ctl"><button id="clearhist" class="danger">Clear history</button></div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Clear cookies &amp; site data</div>
-                <div class="desc">Signs you out everywhere and empties caches and site storage.</div>
-              </div>
-              <div class="ctl"><button id="clearsite" class="danger">Clear site data</button></div>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">HTTPS-first</div>
-                <div class="desc">
-                  Pages opened as <i>http://</i> — links, bookmarks, history,
-                  pop-ups — are tried over a secure HTTPS connection first. If a
-                  site has no working HTTPS, Foxlite asks before continuing
-                  unencrypted, and remembers your choice for that site until you
-                  quit (in a private tab, only in that tab). Your own network
-                  (localhost, private addresses, <i>.local</i> names) is left as
-                  it is, and so is an address you type yourself with
-                  <i>http://</i> — in that tab only.
+          <div class="group">
+            <h3>Tracking and connections</h3>
+            <div class="card">
+              <div class="row" data-keys="ssl tls encryption encrypted certificate">
+                <div>
+                  <label class="label" for="httpsfirst">HTTPS-first</label>
+                  <div class="desc">
+                    <span>Tries a secure connection first, and asks before using an insecure one.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        For pages opened as <i>http://</i> from links, bookmarks, history and
+                        pop-ups. If you continue without encryption, Foxlite remembers it for
+                        that site until you quit (in a private tab, only in that tab). Your own
+                        network (localhost, private addresses, <i>.local</i> names) is left as
+                        it is, and so is an address you type yourself with <i>http://</i>, in
+                        that tab.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="httpsfirst" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="httpsfirst" />
-                  <span class="slider"></span>
-                </label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Cross-site tracking prevention</div>
-                <div class="desc" id="itpstatus">Checking…</div>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Fingerprinting protection</div>
-                <div class="desc" id="fpdesc">
-                  WebKit's Advanced Fingerprinting Protection (as in Safari):
-                  canvas and audio read back by a page get slight per-site noise
-                  that changes every session, and pages see your window size
-                  instead of your screen's. Drawing itself is untouched, and no
-                  script is added to pages for it. Applies to pages loaded after
-                  the change.
+              <div class="row" data-keys="third-party cookies trackers itp">
+                <div>
+                  <div class="label">Cross-site tracking prevention</div>
+                  <div class="desc">
+                    <span id="itpstatus">Checking…</span>
+                    <details class="more" id="itpmore" hidden>
+                      <summary>More</summary>
+                      <p>
+                        WebKit's Intelligent Tracking Prevention, in normal and private tabs.
+                        Sites embedded in other sites get no cookies at all, and known trackers
+                        can store little. It is built into WebKit and always on.
+                      </p>
+                    </details>
+                  </div>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="fpprotect" />
-                  <span class="slider"></span>
-                </label>
+              <div class="row" data-keys="tracking canvas unique identify">
+                <div>
+                  <label class="label" for="fpprotect">Fingerprinting protection</label>
+                  <div class="desc">
+                    <span id="fpdesc">Makes it harder for sites to recognise this Mac.</span>
+                    <details class="more" id="fpmore">
+                      <summary>More</summary>
+                      <p>
+                        WebKit's Advanced Fingerprinting Protection, as in Safari. What a page
+                        reads back from its drawings and sounds gets slight noise that changes
+                        every session, and pages see your window's size instead of your
+                        screen's. Nothing looks different, and no script is added to pages.
+                        Reload a page to see the change.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="fpprotect" /><span class="slider"></span></label>
+                </div>
               </div>
             </div>
           </div>
-
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Clear when Foxlite quits</div>
-                <div class="desc">
-                  Chosen data is erased every time you quit (⌘Q, or closing the
-                  last window). With history cleared and <i>On startup: Restore
-                  last session</i>, the tabs you had open still come back — their
-                  addresses are kept, nothing else; with <i>Open the home page</i>
-                  no tab addresses are kept at all.
+          <div class="group">
+            <h3>Browsing data</h3>
+            <div class="card">
+              <div class="row" data-keys="incognito inprivate private browsing window">
+                <div>
+                  <div class="label">Private tabs</div>
+                  <div class="desc">
+                    <span>
+                      Leave no history and start signed out everywhere
+                      (<kbd data-shortcut="new-incognito">⇧⌘N</kbd>).
+                    </span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        They use a separate, temporary session. Their downloads list, zoom
+                        levels and site permissions are forgotten when you quit.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl"><button id="newprivate">New private tab</button></div>
+              </div>
+              <div class="row" data-keys="delete erase remove">
+                <div>
+                  <div class="label">Clear browsing history</div>
+                  <div class="desc">Removes every page from your history. This can't be undone.</div>
+                </div>
+                <div class="ctl"><button id="clearhist" class="danger">Clear history…</button></div>
+              </div>
+              <div class="row" data-keys="delete erase remove cache logout">
+                <div>
+                  <div class="label">Clear cookies &amp; site data</div>
+                  <div class="desc">Signs you out everywhere, and empties caches and site storage.</div>
+                </div>
+                <div class="ctl"><button id="clearsite" class="danger">Clear site data…</button></div>
+              </div>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Clear when Foxlite quits</h3>
+            <div class="desc group-note">
+              <span>Erased each time you quit or close the last window.</span>
+              <details class="more">
+                <summary>More</summary>
+                <p>
+                  With <i>Restore last session</i>, the tabs you had open come back even if
+                  history is cleared: their addresses are kept, nothing else. With <i>Open the
+                  home page</i>, no addresses are kept at all.
+                </p>
+              </details>
+            </div>
+            <div class="card">
+              <div class="row" data-keys="delete erase exit close">
+                <div>
+                  <label class="label" for="coe-history">Browsing history</label>
+                  <div class="desc"><i>Restore last session</i> still keeps the addresses of open tabs.</div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="coe-history" /><span class="slider"></span></label>
                 </div>
               </div>
-            </div>
-            <div class="row">
-              <div><div class="label">Browsing history</div></div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="coe-history" /><span class="slider"></span></label>
+              <div class="row" data-keys="delete erase exit close logout">
+                <div>
+                  <label class="label" for="coe-cookies">Cookies and site data</label>
+                  <div class="desc">Signs you out everywhere.</div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="coe-cookies" /><span class="slider"></span></label>
+                </div>
               </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Cookies and site data</div>
-                <div class="desc">Signs you out of sites.</div>
+              <div class="row" data-keys="delete erase exit close">
+                <div>
+                  <label class="label" for="coe-cache">Cached images and files</label>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="coe-cache" /><span class="slider"></span></label>
+                </div>
               </div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="coe-cookies" /><span class="slider"></span></label>
-              </div>
-            </div>
-            <div class="row">
-              <div><div class="label">Cached images and files</div></div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="coe-cache" /><span class="slider"></span></label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Download list</div>
-                <div class="desc">The list only — downloaded files stay where they are.</div>
-              </div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="coe-downloads" /><span class="slider"></span></label>
+              <div class="row" data-keys="delete erase exit close">
+                <div>
+                  <label class="label" for="coe-downloads">Download list</label>
+                  <div class="desc">Only the list. The files stay where they are.</div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="coe-downloads" /><span class="slider"></span></label>
+                </div>
               </div>
             </div>
           </div>
         </section>
 
         <!-- ================= Passwords (passwords_settings.js) ================= -->
-        <section class="section" id="passwords">
-          <h2>Passwords</h2>
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Offer to save passwords</div>
-                <div class="desc">
-                  When you sign in, Foxlite asks whether to save the login, and
-                  suggests a strong password where a site wants a new one. Never
-                  in a private tab.
+        <section class="section" id="passwords" aria-labelledby="passwords-title">
+          <h2 id="passwords-title" tabindex="-1">Passwords</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="remember login password manager generate strong">
+                <div>
+                  <label class="label" for="pw-offer">Offer to save passwords</label>
+                  <div class="desc">
+                    <span>Asks when you sign in. Never in a private tab.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>It also suggests a strong password where a site wants a new one.</p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="pw-offer" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="pw-offer" /><span class="slider"></span></label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Show saved logins under login fields</div>
-                <div class="desc">
-                  Click one to fill it in; nothing is filled by itself. Edit ▸
-                  <i>Fill Password…</i> (<kbd data-shortcut="fill-password">⌘\</kbd>) works either way.
+              <div class="row" data-keys="autofill password complete">
+                <div>
+                  <label class="label" for="pw-fill">Show saved logins under login fields</label>
+                  <div class="desc">
+                    <span>Click one to fill it in. Nothing is filled by itself.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        Edit ▸ <i>Fill Password…</i>
+                        (<kbd data-shortcut="fill-password">⌘\</kbd>) works whether this is on
+                        or off.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="pw-fill" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="pw-fill" /><span class="slider"></span></label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Ask for Touch ID before filling</div>
-                <div class="desc">
-                  Or your Mac's login password. Without it, anyone at your unlocked
-                  Mac can fill in a password and read it off the page. Showing,
-                  copying and exporting passwords always asks.
+              <div class="row" data-keys="fingerprint unlock security" data-in-pane="all">
+                <div>
+                  <label class="label" for="pw-confirm">Ask for Touch ID before filling</label>
+                  <div class="desc">
+                    Or your Mac's login password. Without it, anyone at your unlocked Mac can
+                    fill in a password and read it off the page. Showing, copying and exporting
+                    passwords always asks.
+                  </div>
                 </div>
-              </div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="pw-confirm" checked disabled /><span class="slider"></span></label>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="pw-confirm" checked disabled /><span class="slider"></span></label>
+                </div>
               </div>
             </div>
           </div>
-
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Saved passwords</div>
-                <div class="desc">
-                  Kept in one encrypted file on this Mac; its key is in your
-                  Keychain. They are never sent anywhere, and agents can't reach
-                  them.
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="logins accounts password manager show view" data-in-pane="all">
+                <div>
+                  <div class="label">Saved passwords</div>
+                  <div class="desc">
+                    Kept in one encrypted file on this Mac; its key is in your Keychain. They
+                    are never sent anywhere, and agents can't reach them.
+                  </div>
                 </div>
+                <div class="ctl"><button id="pw-add">Add…</button></div>
               </div>
-              <div class="ctl"><button id="pw-add">Add…</button></div>
-            </div>
-            <div id="pw-note" class="pw-note" hidden></div>
-            <div id="pw-new" hidden></div>
-            <input type="search" id="pw-find" class="pw-find" placeholder="Search saved passwords" aria-label="Search saved passwords" hidden />
-            <div id="pw-list"></div>
-            <div class="row pw-foot" id="pw-foot">
-              <div class="desc">
-                Moving from another browser or password manager? Export a CSV file
-                there and import it here.
-              </div>
-              <div class="ctl pw-acts">
-                <button class="mini" id="pw-import">Import…</button>
-                <button class="mini" id="pw-export">Export…</button>
-                <button class="mini danger" id="pw-delete-all">Delete All…</button>
+              <div id="pw-note" class="pw-note" role="status" hidden></div>
+              <div id="pw-new" hidden></div>
+              <input type="search" id="pw-find" class="pw-find" placeholder="Search saved passwords" aria-label="Search saved passwords" hidden />
+              <div id="pw-list"></div>
+              <div class="row pw-foot" id="pw-foot" data-keys="csv 1password bitwarden chrome safari delete all passwords backup" data-in-pane="all">
+                <div>
+                  <div class="label">Import and export</div>
+                  <div class="desc">
+                    Moving from another browser or password manager? Export a CSV file there and
+                    import it here.
+                  </div>
+                </div>
+                <div class="ctl pw-acts">
+                  <button class="mini" id="pw-import">Import…</button>
+                  <button class="mini" id="pw-export">Export…</button>
+                  <button class="mini danger" id="pw-delete-all">Delete All…</button>
+                </div>
               </div>
             </div>
           </div>
-
-          <div class="card" id="pw-never-card" hidden>
-            <div class="row">
-              <div>
-                <div class="label">Never saved</div>
-                <div class="desc">Foxlite doesn't offer to save passwords on these sites.</div>
+          <div class="group" id="pw-never-card" hidden>
+            <div class="card">
+              <div class="row" data-keys="exceptions password" data-in-pane="all">
+                <div>
+                  <div class="label">Never saved</div>
+                  <div class="desc">Foxlite doesn't offer to save passwords on these sites.</div>
+                </div>
               </div>
+              <div id="pw-never"></div>
             </div>
-            <div id="pw-never"></div>
           </div>
         </section>
 
         <!-- ================= Site permissions ================= -->
-        <section class="section" id="sites">
-          <h2>Site permissions</h2>
-          <div class="card">
-            <div class="row" style="border-bottom: 1px solid var(--border)">
-              <div>
-                <div class="label">Camera, microphone, location and zoom</div>
-                <div class="desc">Sites ask before using your camera, microphone or location. What you chose — and sites you zoomed or let show ads — is listed here. Change it here or from the padlock in the address bar.</div>
+        <section class="section" id="sites" aria-labelledby="sites-title">
+          <h2 id="sites-title" tabindex="-1">Site permissions</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="webcam gps permission allow block ask ads" data-in-pane="all">
+                <div>
+                  <div class="label">Camera, microphone, location and zoom</div>
+                  <div class="desc">
+                    <span>Sites ask before using these. What you answered is listed here.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        So are sites you zoomed or let show ads. The padlock in the address bar
+                        changes the same settings for the site you are on.
+                      </p>
+                    </details>
+                  </div>
+                </div>
               </div>
+              <div id="sitelist"></div>
             </div>
-            <div id="sitelist"></div>
           </div>
         </section>
 
         <!-- ================= Profiles (profiles_settings.js) ================= -->
-        <section class="section" id="profiles" hidden>
-          <h2>Profiles</h2>
-          <div class="card">
-            <div class="row" style="border-bottom: 1px solid var(--border)">
-              <div>
-                <div class="label">Keep work and personal apart</div>
-                <div class="desc">
-                  Each profile has its own windows, logins, cookies, site data,
-                  history and recently closed tabs. Bookmarks, settings, site
-                  permissions, saved passwords and the download list are shared.
-                  Switch from ☰ ▸ <i>Profiles</i>.
+        <section class="section" id="profiles" aria-labelledby="profiles-title" hidden>
+          <h2 id="profiles-title" tabindex="-1">Profiles</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="accounts users multiple people separate" data-in-pane="all">
+                <div>
+                  <div class="label">Keep work and personal apart</div>
+                  <div class="desc">
+                    <span>
+                      Each profile has its own windows, logins, cookies and history. Saved
+                      passwords, bookmarks, settings and site permissions are shared by all.
+                    </span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        Site data and recently closed tabs are kept apart too; the download list
+                        is shared. Switch from ☰ ▸ <i>Profiles</i>.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+              </div>
+              <div id="profilelist"></div>
+              <div class="profile-add"><button id="profile-add">Add Profile</button></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= Bookmarks ================= -->
+        <section class="section" id="bookmarks" aria-labelledby="bookmarks-title">
+          <h2 id="bookmarks-title" tabindex="-1">Bookmarks</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="favourites favorites folders export" data-in-pane="all">
+                <div>
+                  <div class="label">Your bookmarks</div>
+                  <div class="desc" id="bm-count">Drag a bookmark onto a folder to move it.</div>
+                </div>
+                <div class="ctl"><button id="bm-newfolder">New folder</button><button id="bm-export">Export…</button></div>
+              </div>
+              <div id="bmtree"></div>
+            </div>
+          </div>
+          <div class="group">
+            <div class="card">
+              <div class="row stack" data-keys="chrome safari firefox edge brave arc move switch html">
+                <div>
+                  <div class="label">Import from another browser</div>
+                  <div class="desc">
+                    <span>Brings in its bookmarks and browsing history.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>The bookmarks go into an “Imported from …” folder on the bookmarks bar.</p>
+                    </details>
+                  </div>
+                </div>
+                <div>
+                  <div class="ctl" id="import-sources"></div>
+                  <div class="desc" id="import-status" role="status"></div>
                 </div>
               </div>
             </div>
-            <div id="profilelist"></div>
-            <div class="profile-add"><button id="profile-add">Add Profile</button></div>
           </div>
         </section>
 
         <!-- ================= Web apps (webapps_settings.js) ================= -->
-        <section class="section" id="webapps">
-          <h2>Web apps</h2>
-          <div class="card">
-            <div class="row" style="border-bottom: 1px solid var(--border)">
-              <div>
-                <div class="label">Sites installed as apps</div>
-                <div class="desc">
-                  ☰ ▸ <i>Install Page as App…</i> gives a site its own window and
-                  Dock icon, in Launchpad and Spotlight too. Each app signs in
-                  separately from Foxlite — its cookies and site data are its own —
-                  and uninstalling it removes them. Apps live in
-                  ~/Applications/Foxlite Apps and follow Foxlite's appearance,
-                  blocking and privacy settings; links to other sites open in Foxlite.
-                  Apps update with Foxlite; if you move Foxlite, open each app once
-                  from this list so it follows.
+        <section class="section" id="webapps" aria-labelledby="webapps-title">
+          <h2 id="webapps-title" tabindex="-1">Web apps</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="pwa install dock application launchpad uninstall" data-in-pane="all">
+                <div>
+                  <div class="label">Sites installed as apps</div>
+                  <div class="desc">
+                    <span>☰ ▸ <i>Install Page as App…</i> gives a site its own window and Dock icon.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        Each app signs in separately from Foxlite: its cookies and site data are
+                        its own, and uninstalling it removes them. Apps live in
+                        ~/Applications/Foxlite Apps, so Launchpad and Spotlight find them. They
+                        follow Foxlite's appearance, blocking and privacy settings, open links
+                        to other sites in Foxlite, and update with it. If you move Foxlite, open
+                        each app once from this list so it follows.
+                      </p>
+                    </details>
+                  </div>
                 </div>
               </div>
+              <div id="webapplist"></div>
             </div>
-            <div id="webapplist"></div>
           </div>
         </section>
 
-        <!-- ================= Developer ================= -->
-        <section class="section" id="developer">
-          <h2>Developer</h2>
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Web Inspector</div>
-                <div class="desc">
-                  Safari's inspector for any tab: <kbd data-shortcut="devtools">⌥⌘I</kbd>, right-click ▸
-                  <i>Inspect Element</i>, or the Develop menu. Applies to pages
-                  loaded after changing; Foxlite's own pages can't be inspected.
+        <!-- ================= Performance ================= -->
+        <section class="section" id="performance" aria-labelledby="performance-title">
+          <h2 id="performance-title" tabindex="-1">Performance</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="ram usage slow speed fast free">
+                <div>
+                  <div class="label">Memory in use</div>
+                  <div class="desc" id="memdesc">Measuring…</div>
+                </div>
+                <div class="ctl"><button id="freemem">Sleep background tabs</button></div>
+              </div>
+              <div class="row" data-keys="memory ram suspend unload discard hibernate background battery sleeping">
+                <div>
+                  <label class="label" for="discard">Sleep idle tabs</label>
+                  <div class="desc">
+                    <span>Frees the memory of unused tabs. They reload when you return.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>Rest the pointer on a tab to see how much memory it uses.</p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <select id="discard">
+                    <option value="0">Never</option>
+                    <option value="1">After 1 minute</option>
+                    <option value="5">After 5 minutes</option>
+                    <option value="15">After 15 minutes</option>
+                    <option value="30">After 30 minutes</option>
+                  </select>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="devtools" />
-                  <span class="slider"></span>
-                </label>
-              </div>
             </div>
-            <div class="row">
-              <div>
-                <div class="label">User agent</div>
-                <div class="desc">
-                  Sent to every site. Some sites serve better pages to a
-                  Safari/Chrome UA; leave on Default unless you need it.
+          </div>
+        </section>
+
+        <!-- ================= Keyboard shortcuts ================= -->
+        <section class="section" id="shortcuts" aria-labelledby="shortcuts-title">
+          <h2 id="shortcuts-title" tabindex="-1">Keyboard shortcuts</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="keys hotkeys change rebind" data-in-pane="list">
+                <div>
+                  <div class="label">Menu shortcuts</div>
+                  <div class="desc" id="keys-status" role="status">
+                    Click a shortcut, then press the new keys. <kbd>Esc</kbd> cancels,
+                    <kbd>⌫</kbd> removes it.
+                  </div>
                 </div>
+                <div class="ctl"><button id="keys-reset">Reset all</button></div>
               </div>
-              <div class="ctl">
-                <select id="uapreset">
-                  <option value="">Default (WebKit)</option>
-                  <option value="safari">Safari</option>
-                  <option value="chrome">Chrome</option>
-                  <option value="firefox">Firefox</option>
-                  <option value="mobile">iPhone Safari</option>
-                  <option value="custom">Custom…</option>
-                </select>
+              <div class="keys" id="keylist"></div>
+              <div class="keys">
+                <div class="keys-group">Mouse</div>
+                <div class="key"><span>Close a tab</span><kbd>Middle-click</kbd></div>
               </div>
-            </div>
-            <div class="row stack" id="uarow" hidden>
-              <input type="text" id="ua" placeholder="Custom user-agent string" style="width: 100%" />
             </div>
           </div>
         </section>
 
         <!-- ================= Agents & automation (agents_settings.js) ================= -->
-        <section class="section" id="agents">
-          <h2>Agents &amp; automation</h2>
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Allow agents and scripts to control Foxlite</div>
-                <div class="desc">
-                  AI agents — Claude Code, Codex, any MCP client — and your own
-                  scripts can open tabs of their own, in the background and in a
-                  separate temporary session, to read pages as Markdown, search,
-                  take screenshots, click and type, and see console messages and
-                  network requests: research on the web, or debugging the web app
-                  you're building (<i>localhost</i> works). They can't see your
-                  other tabs, history, bookmarks, passwords or settings, and each
-                  new program asks you first — named by macOS and its code
-                  signature, not by what it says. Their tabs load web pages only
-                  and carry a robot badge. Off, nothing listens.
+        <section class="section" id="agents" aria-labelledby="agents-title">
+          <h2 id="agents-title" tabindex="-1">Agents &amp; automation</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="ai mcp claude codex cli robot bot">
+                <div>
+                  <label class="label" for="agents-on">Allow agents and scripts to control Foxlite</label>
+                  <div class="desc">
+                    <span>
+                      AI agents and your own scripts can open tabs of their own, read pages,
+                      click and type. They can't see your other tabs, history, bookmarks,
+                      passwords or settings, and each new program asks you first.
+                    </span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        For Claude Code, Codex, any MCP client and scripts: research on the web,
+                        or debugging the web app you're building (<i>localhost</i> works). Their
+                        tabs run in the background in a separate, temporary session, load web
+                        pages only and carry a robot badge. Agents can read pages as Markdown,
+                        search, take screenshots, and see console messages and network requests.
+                        macOS and its code signature name a program that asks, not the program
+                        itself. Off, nothing listens.
+                      </p>
+                    </details>
+                  </div>
+                  <div class="desc agents-status" id="agents-status"></div>
                 </div>
-                <div class="desc agents-status" id="agents-status"></div>
-              </div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="agents-on" /><span class="slider"></span></label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Let agents read the tab I'm looking at</div>
-                <div class="desc">
-                  Agents may read — never change — the page in front of you, when
-                  asked for it, without what you typed into its fields (no form
-                  values at all). Never a private tab, Foxlite's own pages or a
-                  file on your Mac. Turning this off stops it at once.
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="agents-on" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="agents-read" /><span class="slider"></span></label>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Use my signed-in session in agent tabs</div>
-                <div class="desc">
-                  Agent tabs share your cookies and logins, so they can act as you
-                  on sites you're signed in to. Leave this off unless a task needs
-                  it; while it is on, agent tabs can't reach addresses on your own
-                  network (a site whose name points there still can). Applies to
-                  tabs opened afterwards; turning it off closes the agent tabs
-                  that had it.
+              <div class="row" data-keys="ai current page">
+                <div>
+                  <label class="label" for="agents-read">Let agents read the tab I'm looking at</label>
+                  <div class="desc">
+                    <span>
+                      Agents may read, never change, the page in front of you, without what you
+                      typed into it. Never a private tab, Foxlite's own pages or a file on your
+                      Mac.
+                    </span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        Only when asked for it, and no form values at all. Turning this off
+                        stops it at once.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="agents-read" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="ctl">
-                <label class="switch"><input type="checkbox" id="agents-session" /><span class="slider"></span></label>
+              <div class="row" data-keys="ai login account">
+                <div>
+                  <label class="label" for="agents-session">Use my signed-in session in agent tabs</label>
+                  <div class="desc">
+                    <span>
+                      Agent tabs share your cookies and logins, so they can act as you on sites
+                      you're signed in to. Leave this off unless a task needs it.
+                    </span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        While it is on, agent tabs can't reach addresses on your own network (a
+                        site whose name points there still can). Applies to tabs opened
+                        afterwards; turning it off closes the agent tabs that had it.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="agents-session" /><span class="slider"></span></label>
+                </div>
               </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Tabs per agent</div>
-                <div class="desc">Idle agent tabs are put to sleep like any background tab.</div>
-              </div>
-              <div class="ctl">
-                <select id="agents-tabs">
-                  <option value="4">4</option>
-                  <option value="8">8</option>
-                  <option value="16">16</option>
-                  <option value="32">32</option>
-                </select>
+              <div class="row" data-keys="ai limit">
+                <div>
+                  <label class="label" for="agents-tabs">Tabs per agent</label>
+                  <div class="desc">How many one agent may have open. Idle ones are put to sleep.</div>
+                </div>
+                <div class="ctl">
+                  <select id="agents-tabs" class="short">
+                    <option value="4">4</option>
+                    <option value="8">8</option>
+                    <option value="16">16</option>
+                    <option value="32">32</option>
+                  </select>
+                </div>
               </div>
             </div>
           </div>
-
-          <div class="card">
-            <div class="row stack">
-              <div>
-                <div class="label">Set up an agent</div>
-                <div class="desc">
-                  Run once in Terminal. When an agent needs Foxlite and it isn't
-                  open, it starts in the background (hidden, without taking focus).
+          <div class="group">
+            <h3>Setup</h3>
+            <div class="card">
+              <div class="row stack" data-keys="ai mcp claude codex install command terminal">
+                <div>
+                  <div class="label">Set up an agent</div>
+                  <div class="desc">
+                    <span>Run the line for your agent once in Terminal.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        When an agent needs Foxlite and it isn't open, it starts in the
+                        background: hidden, without taking the focus.
+                      </p>
+                    </details>
+                  </div>
                 </div>
               </div>
+              <div class="setup-row">
+                <span class="setup-name">Claude Code</span>
+                <code class="setup-cmd" id="setup-claude"></code>
+                <button class="mini" data-copy="claude" aria-label="Copy the line for Claude Code">Copy</button>
+              </div>
+              <div class="setup-row">
+                <span class="setup-name">Codex</span>
+                <code class="setup-cmd" id="setup-codex"></code>
+                <button class="mini" data-copy="codex" aria-label="Copy the line for Codex">Copy</button>
+              </div>
+              <div class="setup-row">
+                <span class="setup-name">Codex (config.toml)</span>
+                <code class="setup-cmd" id="setup-codex-toml"></code>
+                <button class="mini" data-copy="codex-toml" aria-label="Copy the line for Codex (config.toml)">Copy</button>
+              </div>
+              <div class="setup-row">
+                <span class="setup-name">Shell</span>
+                <code class="setup-cmd" id="setup-shell"></code>
+                <button class="mini" data-copy="shell" aria-label="Copy the line for Shell">Copy</button>
+              </div>
+              <div class="row" data-keys="cli terminal shell command line script">
+                <div>
+                  <div class="label">The <i>foxlite</i> command</div>
+                  <div class="desc">
+                    <span id="cli-desc">Lets scripts run <i>foxlite ctl read https://example.com</i>.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>Puts a link to this app in ~/.local/bin. No administrator password is needed.</p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl"><button id="cli-install">Install command</button></div>
+              </div>
             </div>
-            <div class="setup-row">
-              <span class="setup-name">Claude Code</span>
-              <code class="setup-cmd" id="setup-claude"></code>
-              <button class="mini" data-copy="claude">Copy</button>
+          </div>
+          <div class="group">
+            <h3>Activity</h3>
+            <div class="card">
+              <div class="row" data-keys="ai disconnect kill" data-in-pane="list">
+                <div>
+                  <div class="label">Connected now</div>
+                  <div class="desc" id="agents-tabs-count">No agent tabs open.</div>
+                </div>
+                <div class="ctl"><button id="agents-stop" class="danger">Stop all agent activity</button></div>
+              </div>
+              <div id="agents-clients"></div>
             </div>
-            <div class="setup-row">
-              <span class="setup-name">Codex</span>
-              <code class="setup-cmd" id="setup-codex"></code>
-              <button class="mini" data-copy="codex">Copy</button>
-            </div>
-            <div class="setup-row">
-              <span class="setup-name">Codex (config.toml)</span>
-              <code class="setup-cmd" id="setup-codex-toml"></code>
-              <button class="mini" data-copy="codex-toml">Copy</button>
-            </div>
-            <div class="setup-row">
-              <span class="setup-name">Shell</span>
-              <code class="setup-cmd" id="setup-shell"></code>
-              <button class="mini" data-copy="shell">Copy</button>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">The <i>foxlite</i> command</div>
-                <div class="desc" id="cli-desc">
-                  Puts a <i>foxlite</i> command (a link to this app) in
-                  ~/.local/bin — no administrator password — so scripts can run
-                  <i>foxlite ctl read https://example.com</i>.
+          </div>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="ai trusted forget permission" data-in-pane="all">
+                <div>
+                  <div class="label">Always allowed</div>
+                  <div class="desc">
+                    <span>Programs you answered “Always Allow” for. Others ask each time Foxlite runs.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        Known by their code signature; an unsigned program only as this exact
+                        build. Commands run from a shell or a script (Terminal, node, python…)
+                        can only be allowed until Foxlite quits, because Foxlite can't tell them
+                        apart.
+                      </p>
+                    </details>
+                  </div>
                 </div>
               </div>
-              <div class="ctl"><button id="cli-install">Install command</button></div>
+              <div id="agents-trusted"></div>
             </div>
           </div>
-
-          <div class="card">
-            <div class="row" style="border-bottom: 1px solid var(--border)">
-              <div>
-                <div class="label">Connected now</div>
-                <div class="desc" id="agents-tabs-count"></div>
-              </div>
-              <div class="ctl"><button id="agents-stop" class="danger">Stop all agent activity</button></div>
-            </div>
-            <div id="agents-clients"></div>
-          </div>
-
-          <div class="card">
-            <div class="row" style="border-bottom: 1px solid var(--border)">
-              <div>
-                <div class="label">Always allowed</div>
-                <div class="desc">
-                  Programs you answered “Always Allow” for — by their code
-                  signature, or for unsigned programs this exact build. Others
-                  ask each time Foxlite runs. Commands run from a shell or a
-                  script (Terminal, node, python…) can only be allowed until
-                  Foxlite quits: Foxlite can't tell them apart.
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="ai log history" data-in-pane="all">
+                <div>
+                  <div class="label">Recent activity</div>
+                  <div class="desc">Tool, tab and address, never page content. Kept until Foxlite quits.</div>
                 </div>
               </div>
+              <div id="agents-log" class="agents-log"></div>
             </div>
-            <div id="agents-trusted"></div>
-          </div>
-
-          <div class="card">
-            <div class="row" style="border-bottom: 1px solid var(--border)">
-              <div>
-                <div class="label">Recent activity</div>
-                <div class="desc">What agents did — tool, tab and address, never page content. Kept until Foxlite quits.</div>
-              </div>
-            </div>
-            <div id="agents-log" class="agents-log"></div>
           </div>
         </section>
 
-        <!-- ================= System ================= -->
-        <section class="section" id="system">
-          <h2>System</h2>
-          <div class="card">
-            <div class="row">
-              <div>
-                <div class="label">Default browser</div>
-                <div class="desc" id="defbrowser-desc">Checking…</div>
-              </div>
-              <div class="ctl"><button id="defbrowser-make" disabled>Make default</button></div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Translate pages with</div>
-                <div class="desc" id="translate-desc">
-                  View ▸ <i>Translate Page</i>, or right-click a page. Only the
-                  page's address is sent to the service, and only when you choose
-                  Translate — never for private tabs or pages on your own network.
+        <!-- ================= Developer ================= -->
+        <section class="section" id="developer" aria-labelledby="developer-title">
+          <h2 id="developer-title" tabindex="-1">Developer</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row" data-keys="developer tools devtools console debug inspect element">
+                <div>
+                  <label class="label" for="devtools">Web Inspector</label>
+                  <div class="desc">
+                    <span>
+                      Safari's inspector, in pages loaded from now on
+                      (<kbd data-shortcut="devtools">⌥⌘I</kbd>).
+                    </span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>
+                        Also with right-click ▸ <i>Inspect Element</i>, or from the Develop menu.
+                        Foxlite's own pages can't be inspected.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="devtools" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="ctl brand-select">
-                <span class="brand-mark" data-brand-for="translate-provider"></span>
-                <select id="translate-provider"></select>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- ================= Shortcuts ================= -->
-        <section class="section" id="shortcuts">
-          <h2>Keyboard shortcuts</h2>
-          <div class="card">
-            <div class="row" style="border-bottom: 1px solid var(--border)">
-              <div>
-                <div class="label">Menu shortcuts</div>
-                <div class="desc" id="keys-status">
-                  Click a shortcut, then press the keys you want — <kbd>Esc</kbd>
-                  cancels, <kbd>⌫</kbd> removes it. Combinations macOS needs
-                  (<kbd>⌘Q</kbd>, <kbd>⌘C</kbd>, <kbd>⌘V</kbd>…) can't be taken.
+              <div class="row" data-keys="identity browser string mobile iphone">
+                <div>
+                  <label class="label" for="uapreset">User agent</label>
+                  <div class="desc">
+                    <span>What Foxlite tells sites it is. Best left on Default.</span>
+                    <details class="more">
+                      <summary>More</summary>
+                      <p>It is sent to every site. Some serve better pages to Safari or Chrome.</p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <select id="uapreset">
+                    <option value="">Default (WebKit)</option>
+                    <option value="safari">Safari</option>
+                    <option value="chrome">Chrome</option>
+                    <option value="firefox">Firefox</option>
+                    <option value="mobile">iPhone Safari</option>
+                    <option value="custom">Custom…</option>
+                  </select>
                 </div>
               </div>
-              <div class="ctl"><button id="keys-reset">Reset all</button></div>
-            </div>
-            <div class="keys" id="keylist"></div>
-            <div class="keys">
-              <div class="key"><span>Middle-click a tab</span><kbd>Close</kbd></div>
+              <div class="row stack" id="uarow" hidden>
+                <input type="text" id="ua" placeholder="Custom user-agent string" aria-label="Custom user agent" />
+              </div>
             </div>
           </div>
         </section>
 
         <!-- ================= About ================= -->
-        <section class="section" id="about">
-          <h2>About</h2>
-          <div class="card">
-            <div class="about">
-              <b>Foxlite</b> · version <span id="appversion">0.1.0</span><br />
-              A minimal, memory-light browser on the system WebView (WKWebView on
-              macOS) — real sites, including streaming video, just work while
-              memory stays low. macOS only for now.
-              <div class="chips" id="aboutchips"></div>
-              <div class="about-links">
-                <button id="about-source" data-url="https://github.com/vivekmishra5699/foxlite" title="Foxlite's source code on GitHub">Source on GitHub</button>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label" id="upd-label">Updates</div>
-                <div class="desc" id="upd-desc">Never checked.</div>
-              </div>
-              <div class="ctl">
-                <button id="upd-download" hidden>Download</button>
-                <button id="upd-notes" hidden>Release notes</button>
-                <button id="upd-check">Check now</button>
-              </div>
-            </div>
-            <div class="row">
-              <div>
-                <div class="label">Check for updates automatically</div>
-                <div class="desc">
-                  Once a day Foxlite asks GitHub for its latest release — nothing
-                  about you or your browsing is sent, and nothing installs by
-                  itself. Never while only private tabs are open.
+        <section class="section" id="about" aria-labelledby="about-title">
+          <h2 id="about-title" tabindex="-1">About</h2>
+          <div class="group">
+            <div class="card">
+              <div class="row about" data-keys="version licence license open source code github">
+                <div class="about-app">
+                  <img src="foxlite.svg" alt="" />
+                  <div>
+                    <div class="label">Foxlite</div>
+                    <div class="desc">Version <span id="appversion">0.1.0</span></div>
+                    <div class="desc">A small, light browser for the Mac, built on WebKit.</div>
+                  </div>
                 </div>
+                <div class="ctl"><button id="about-source" data-url="https://github.com/vivekmishra5699/foxlite" title="Foxlite's source code on GitHub">Source on GitHub</button></div>
               </div>
-              <div class="ctl">
-                <label class="switch">
-                  <input type="checkbox" id="upd-auto" />
-                  <span class="slider"></span>
-                </label>
+              <div class="row" data-keys="version upgrade">
+                <div>
+                  <div class="label">New versions</div>
+                  <div class="desc">Checking for updates is under General.</div>
+                </div>
+                <div class="ctl"><a class="button" href="#updates">Updates</a></div>
               </div>
             </div>
           </div>
         </section>
       </main>
     </div>
-    <div class="saved" id="saved">Saved</div>
+    <div class="saved" id="saved" role="status">Saved</div>
   </body>
 </html>

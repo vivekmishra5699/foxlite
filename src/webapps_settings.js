@@ -74,8 +74,7 @@ export function initWebAppsSettings({ toast }) {
     if (!apps.length) {
       const empty = document.createElement("div");
       empty.className = "muted";
-      empty.textContent =
-        "No web apps yet — on a site you use a lot, choose ☰ ▸ Install Page as App… to give it a window, a Dock icon and a sign-in of its own.";
+      empty.textContent = "No web apps yet.";
       list.replaceChildren(empty);
       return;
     }

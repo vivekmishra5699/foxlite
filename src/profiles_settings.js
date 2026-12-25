@@ -148,6 +148,7 @@ export function initProfilesSettings({ toast }) {
     const on = !!info?.available;
     section.hidden = !on;
     nav.hidden = !on;
+    nav.classList.remove("waiting");
     if (!on) return null;
     here = info.profiles.length > 1 ? info.profiles.find((p) => p.id === info.current) || null : null;
     for (const [id, row] of rows) {

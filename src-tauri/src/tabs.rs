@@ -2199,7 +2199,7 @@ pub fn discard_idle(app: &AppHandle) {
     discard_tabs(app, &ids);
 }
 
-/// Discard every background tab right now (Settings ▸ "Free memory now").
+/// Discard every background tab right now (Settings ▸ Performance ▸ "Sleep background tabs").
 pub fn discard_all_background(app: &AppHandle) {
     let ids: Vec<usize> = {
         let state = state::lock(app);

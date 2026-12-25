@@ -213,13 +213,13 @@ pub fn set_permission(app: &AppHandle, host: &str, what: Permission, value: Opti
     store::touch(app, Dirty::Settings);
 }
 
-/// Forget everything saved for a site (Settings ▸ Sites ▸ Remove).
+/// Forget everything saved for a site (Settings ▸ Site permissions ▸ Remove).
 pub fn forget_site(app: &AppHandle, host: &str) {
     store::lock(app).sites.remove(host);
     store::touch(app, Dirty::Settings);
 }
 
-/// One row of Settings ▸ Sites.
+/// One row of Settings ▸ Site permissions.
 #[derive(serde::Serialize, Clone)]
 pub struct SiteRow {
     pub host: String,

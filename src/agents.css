@@ -2,6 +2,7 @@
    theme.css; rows line up with the web-app and site rows. */
 
 .agents-status {
+  min-height: 1.5em;
   color: var(--text);
 }
 .agents-status.bad {
@@ -15,6 +16,9 @@
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-15) 0;
+}
+.setup-row:has(+ .row) {
+  padding-bottom: var(--space-4);
 }
 .setup-name {
   color: var(--text-dim);
@@ -39,10 +43,6 @@
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-3) 0;
-  border-bottom: 1px solid var(--border);
-}
-.agent-row:last-child {
-  border-bottom: 0;
 }
 .agent-text {
   min-width: 0;

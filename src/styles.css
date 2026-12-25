@@ -208,6 +208,10 @@ body:not(.os-macos) #tabbar {
   color: var(--text);
   box-shadow: var(--lift);
 }
+/* However many there are, one can read what the selected one is. */
+.tab.active:not(.pinned) {
+  min-width: 128px;
+}
 /* A tab that just appeared grows in (chrome.js only ever adds an element for
    a new tab, so this runs once per tab). */
 @keyframes tab-in {
@@ -518,9 +522,15 @@ body.private #private-badge {
 body.private #address-box:not(:focus-within) {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent);
 }
-#address {
+#address-text {
+  position: relative;
   flex: 1;
   min-width: 0;
+  height: 100%;
+}
+#address {
+  display: block;
+  width: 100%;
   height: 100%;
   padding: 0 var(--space-2) 0 0;
   border: 0;
@@ -534,6 +544,55 @@ body.private #address-box:not(:focus-within) {
 }
 #address::placeholder {
   color: var(--text-dim);
+}
+/* Nobody types in it: whose page this is, over the input (which stays there
+   to be clicked and read out). The path gives way first, at its end; then
+   the host, at its start. */
+#address-rest {
+  position: absolute;
+  inset: 0;
+  display: none;
+  align-items: center;
+  padding-right: var(--space-2);
+  overflow: hidden;
+  white-space: pre;
+  font-size: var(--text-md);
+  font-feature-settings: var(--features-url);
+  color: var(--text-dim);
+  pointer-events: none;
+}
+.resting #address-rest {
+  display: flex;
+}
+.resting #address {
+  opacity: 0;
+}
+.ar-host {
+  flex: 0 1 auto;
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
+  overflow: hidden;
+}
+.ar-host > span {
+  flex: none;
+}
+.ar-host.cut {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--space-5));
+  mask-image: linear-gradient(to right, transparent, #000 var(--space-5));
+}
+.ar-host b {
+  font-weight: var(--weight-medium);
+  color: var(--text);
+}
+.ar-scheme {
+  font-style: normal;
+}
+.ar-path {
+  flex: 0 100000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Padlock / site info, first in the field: a circle on the left cap. */
@@ -781,6 +840,10 @@ body.vertical #dl-panel {
 .dl-row:hover {
   background: var(--bg-hover);
 }
+/* (A click opens the file.) */
+.dl-row.done {
+  cursor: pointer;
+}
 .dl-icon {
   grid-column: 1;
   grid-row: 1 / span 2;
@@ -801,13 +864,6 @@ body.vertical #dl-panel {
   text-overflow: ellipsis;
   font-size: var(--text-md);
   font-weight: var(--weight-medium);
-}
-.dl-row.done .dl-name {
-  cursor: pointer;
-}
-.dl-row.done .dl-name:hover {
-  text-decoration: underline;
-  text-underline-offset: 2px;
 }
 .dl-status {
   grid-column: 2;

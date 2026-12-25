@@ -7,10 +7,6 @@
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-3) 0;
-  border-bottom: 1px solid var(--border);
-}
-.webapp-row:last-child {
-  border-bottom: 0;
 }
 .webapp-icon {
   display: grid;

@@ -1,0 +1,383 @@
+/* The new-tab page (newtab.html): clock, search box and the site tiles, on the
+   wallpaper. Tokens from theme.css; the suggestions under the box are
+   suggest.css.
+
+   Nothing moves once the page is up: the search box sits at a height that
+   depends on the window only (--box-top), and the tiles fade in below it.
+   A page without tiles (`bare`: private tabs, a first run, tiles switched
+   off) keeps the box nearer to the middle; newtab.js picks that before the
+   first paint, from what the page showed last time.
+
+   Text on the wallpaper is white. How far the picture is dimmed for it
+   depends on the wallpaper (--scrim, and --scrim-low towards the bottom, set
+   by newtab.js): enough for 4.5:1 under every tile name. */
+
+html,
+body {
+  overflow: hidden;
+  background: var(--bg-sink);
+  background-size: cover;
+  background-position: center;
+}
+#scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  background: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, var(--scrim, 0.26)) 40%,
+    rgba(0, 0, 0, var(--scrim-low, 0.4)) 90%
+  );
+}
+
+body {
+  --clock: clamp(40px, 9vh, 72px);
+  --clock-gap: clamp(12px, 3.2vh, 28px);
+  --box-top: max(36vh - 56px, var(--clock) + var(--clock-gap) + var(--space-3));
+  --box-h: 52px;
+  --tile: 56px;
+  --col: 80.5px; /* 8 of them: the outer tiles end where the search box does */
+}
+.bare body {
+  --box-top: max(42vh - 26px, var(--clock) + var(--clock-gap) + var(--space-3));
+}
+main {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  height: 100%;
+  padding: calc(var(--box-top) - var(--clock) - var(--clock-gap)) var(--space-3) 0;
+  color: #fff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 1px 12px rgba(0, 0, 0, 0.25);
+}
+
+/* The clock: Geist, light and tight, figures of one width so the minutes
+   don't jiggle. AM/PM is a small mark beside them. */
+#clock {
+  flex: none;
+  height: var(--clock);
+  margin-bottom: var(--clock-gap);
+  font-size: var(--clock);
+  font-weight: 300;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--tracking-display);
+  line-height: 1;
+  white-space: nowrap;
+}
+#clock .ampm {
+  margin: 0 0.35em;
+  font-size: max(0.27em, 13px);
+  font-weight: var(--weight-medium);
+  letter-spacing: 0;
+}
+
+/* Search box: a glass capsule (solid enough to read on any wallpaper —
+   no backdrop blur). Glyph centre 24px in (15 + 18/2), text 42px in
+   (15 + 18 + 9); the suggestion rows match (.suggest.home below). */
+form {
+  flex: none;
+  width: min(620px, 100%);
+}
+#q-box {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: var(--box-h);
+  padding: 0 var(--space-5) 0 15px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--bg-elev) 92%, transparent);
+  color: var(--text-dim);
+  text-shadow: none;
+  box-shadow: var(--shadow);
+  /* (Only the halo: a colour in transition would show the change from the
+     default theme to the chosen one on every new page.) */
+  transition: box-shadow var(--dur) var(--ease-out);
+}
+/* The box has the focus whenever the page opens. An accent ring would clash
+   with one wallpaper or another, so the halo is plain light, and the accent
+   marks the glyph and the caret inside. */
+#q-box:focus-within {
+  background: var(--bg-elev);
+  box-shadow: var(--shadow), 0 0 0 4px rgba(255, 255, 255, 0.42);
+}
+#q-box:focus-within svg.icon {
+  color: var(--accent);
+}
+#q-box svg.icon {
+  width: 18px;
+  height: 18px;
+}
+#q {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  caret-color: var(--accent);
+  font-size: var(--text-lg);
+  text-overflow: ellipsis;
+  outline: none;
+}
+#q::placeholder {
+  color: var(--text-dim);
+}
+/* Rows under this box: panel 6 + row 10 → icon centre 24, text 42. In a low
+   window the list ends inside the window and scrolls. */
+.suggest.home {
+  --sg-row-pad: var(--space-25);
+  max-height: min(400px, 100vh - var(--box-top) - var(--box-h) - var(--space-4));
+  overflow-y: auto;
+}
+
+/* ---- Site tiles (home_sites.js) ----
+   The area below the box scrolls by itself when the window is too low for
+   all of them, so the box stays in view; its lower edge fades out. */
+#sites {
+  flex: 0 1 auto;
+  align-self: stretch;
+  min-height: 0;
+  margin-top: var(--space-3);
+  padding: var(--space-3) 0 var(--space-8);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-mask-image: linear-gradient(transparent, #000 var(--space-2), #000 calc(100% - var(--space-8)), transparent);
+  mask-image: linear-gradient(transparent, #000 var(--space-2), #000 calc(100% - var(--space-8)), transparent);
+  animation: fx-fade var(--dur-slow) var(--ease-out);
+}
+#sites::-webkit-scrollbar {
+  display: none;
+}
+.sites-group + .sites-group {
+  margin-top: var(--space-5);
+}
+.sites-group h2 {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  line-height: 16px;
+  text-align: center;
+}
+.sites-group ul {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  row-gap: var(--space-4);
+  max-width: calc(8 * var(--col));
+  margin: 0 auto;
+  padding: 0;
+  list-style: none;
+}
+.site {
+  position: relative;
+  flex: none;
+  width: var(--col);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.site a {
+  display: block;
+  border-radius: var(--radius-lg);
+  color: inherit;
+  text-decoration: none;
+  cursor: default;
+  outline: none;
+}
+/* Site icons are drawn for light backgrounds (many are plain black), so the
+   tile is light glass in the dark theme too: it carries the light theme
+   (home_sites.js sets the attributes), and the tokens in it follow. */
+.site .tile {
+  --plate: var(--bg-elev);
+  display: grid;
+  place-items: center;
+  width: var(--tile);
+  height: var(--tile);
+  margin: 0 auto;
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--plate) 88%, transparent);
+  box-shadow: var(--shadow-pop);
+  text-shadow: none;
+  transition: background-color var(--dur-fast) var(--ease-out), transform var(--dur) var(--ease-spring);
+}
+.site a:hover .tile {
+  background: var(--plate);
+  transform: scale(1.05);
+}
+[data-theme="dark"] .site .tile {
+  background: color-mix(in srgb, var(--plate) 84%, transparent);
+}
+[data-theme="dark"] .site a:hover .tile {
+  background: color-mix(in srgb, var(--plate) 94%, transparent);
+}
+.site a:active .tile {
+  transform: scale(0.97);
+}
+.site a:focus-visible .tile {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+.site .tile img {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  object-fit: contain;
+}
+/* No icon: the first letter, in one of the tab-group colours, on glass
+   tinted with it. */
+.site .tile[data-g] {
+  --plate: color-mix(in srgb, var(--tone) 13%, var(--bg-elev));
+  color: color-mix(in srgb, var(--tone) 66%, var(--text));
+  font-size: 22px;
+  font-weight: var(--weight-strong);
+}
+.tile[data-g="blue"] { --tone: var(--group-blue); }
+.tile[data-g="purple"] { --tone: var(--group-purple); }
+.tile[data-g="pink"] { --tone: var(--group-pink); }
+.tile[data-g="red"] { --tone: var(--group-red); }
+.tile[data-g="orange"] { --tone: var(--group-orange); }
+.tile[data-g="yellow"] { --tone: var(--group-yellow); }
+.tile[data-g="green"] { --tone: var(--group-green); }
+.tile[data-g="grey"] { --tone: var(--group-grey); }
+.site .name {
+  display: block;
+  margin-top: var(--space-15);
+  padding: 0 3px;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  line-height: 16px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Take a frequent site off the page: on the tile's corner, shown on hover and
+   for the keyboard. */
+.site .rm {
+  position: absolute;
+  top: -6px;
+  left: calc(50% + var(--tile) / 2 - 14px);
+  display: grid;
+  place-items: center;
+  width: var(--h-xs);
+  height: var(--h-xs);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-pop);
+  color: var(--text-dim);
+  cursor: default;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.site .rm svg.icon {
+  width: 12px;
+  height: 12px;
+}
+.site:hover .rm,
+.site a:focus-visible + .rm,
+.site .rm:focus-visible {
+  opacity: 1;
+}
+.site .rm:hover {
+  color: var(--text);
+}
+.site .rm:focus-visible {
+  outline-color: #fff;
+  outline-offset: 1px;
+}
+/* Nothing saved and nothing visited yet. */
+.sites-hint {
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-md);
+  line-height: 1.5;
+  text-align: center;
+}
+
+/* Low or narrow windows (split view): smaller tiles, closer together. */
+@media (max-height: 600px) {
+  body {
+    --tile: 48px;
+  }
+  .site .tile {
+    border-radius: 14px;
+  }
+  .site .tile img {
+    width: 28px;
+    height: 28px;
+  }
+  .sites-group ul {
+    row-gap: var(--space-25);
+  }
+  .sites-group + .sites-group {
+    margin-top: var(--space-3);
+  }
+  .sites-group h2 {
+    margin-bottom: var(--space-2);
+  }
+  #sites {
+    margin-top: var(--space-1);
+  }
+}
+@media (max-width: 680px) {
+  body {
+    --col: 78px;
+  }
+}
+@media (max-width: 400px) {
+  #q {
+    font-size: var(--text-base);
+  }
+}
+/* Hardly any height left: the box and the tiles matter more than the time. */
+@media (max-height: 280px) {
+  body,
+  .bare body {
+    --box-top: var(--space-4);
+  }
+  main {
+    padding-top: var(--box-top);
+  }
+  #clock {
+    display: none;
+  }
+}
+
+/* Private: a quiet glass note under the box. */
+#private {
+  display: none;
+  max-width: 480px;
+  margin-top: var(--space-6);
+  padding: var(--space-4) var(--space-5);
+  border-radius: var(--radius-lg);
+  background: rgba(0, 0, 0, 0.34);
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.14);
+  text-align: center;
+  text-shadow: none;
+  font-size: var(--text-md);
+  line-height: 1.55;
+}
+#private .priv-head {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-1);
+  font-size: var(--text-base);
+  font-weight: var(--weight-strong);
+}
+#private .priv-head svg.icon {
+  width: 18px;
+  height: 18px;
+}
+#private p {
+  margin: 0;
+  opacity: 0.9;
+  text-wrap: pretty;
+}
+body.incognito #private {
+  display: block;
+}

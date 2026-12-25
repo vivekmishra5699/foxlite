@@ -95,7 +95,6 @@ body.collapsed:not(.shown) #toolbar > #profile-badge:not([hidden]) {
   align-items: center;
   gap: var(--space-2) var(--space-3);
   padding: var(--space-3) 0;
-  border-bottom: 1px solid var(--border);
 }
 .profile-row .profile-dot {
   width: 14px;
@@ -108,6 +107,14 @@ body.collapsed:not(.shown) #toolbar > #profile-badge:not([hidden]) {
 .profile-acts {
   display: flex;
   gap: var(--space-15);
+}
+/* No buttons (the profile you are in, and can't delete): the name takes their
+   room. */
+.profile-row:not(:has(.profile-acts button:not([hidden]))) input {
+  grid-column: 2 / -1;
+}
+.profile-acts:not(:has(button:not([hidden]))) {
+  display: none;
 }
 /* Second line: colours, then which windows are open. */
 .profile-more {

@@ -17,6 +17,7 @@
       .head h1 {
         flex: 1;
         margin: 0;
+        padding-left: var(--space-3); /* in line with the rows' text */
       }
       /* Search field: a capsule with its glyph inside. */
       .search-box {
@@ -41,37 +42,74 @@
         flex: none;
         min-width: 0;
       }
-      /* Day heading, aligned with the rows' favicons. */
-      .day {
-        margin: var(--space-6) var(--space-3) var(--space-1);
-        font-size: var(--text-md);
+      /* A day: its heading stays at the top while its visits scroll by, and
+         is pushed out by the next one. Aligned with the rows' favicons. */
+      html {
+        scroll-padding-top: 48px; /* a row reached by keyboard: below it */
+      }
+      .day + .day {
+        margin-top: var(--space-4);
+      }
+      .day h2 {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        display: flex;
+        align-items: baseline;
+        gap: var(--space-2);
+        margin: 0;
+        padding: var(--space-3) var(--space-3) var(--space-2);
+        font-size: var(--text-base);
         font-weight: var(--weight-strong);
-        color: var(--text);
+        line-height: 20px;
       }
-      .day:first-child {
-        margin-top: var(--space-2);
+      .day h2 span {
+        font-size: var(--text-sm);
+        font-weight: var(--weight-regular);
+        color: var(--text-dim);
       }
-      /* A visit: a capsule row that lights up under the pointer. */
+      /* While it covers rows (`stuck`, history.js): solid, right across the
+         window. */
+      .day h2.stuck {
+        /* (A border image: unlike a wider box it can't make the page scroll
+           sideways.) */
+        border-image: linear-gradient(var(--bg) calc(100% - 1px), var(--border) 0) fill 0 / 0 / 0 100vw;
+      }
+      .day ul {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      /* A visit: a capsule row that lights up under the pointer. The link fills
+         it; the remove button sits beside the link. */
       .item {
         display: flex;
         align-items: center;
-        gap: var(--space-3);
         height: var(--h-xl);
-        padding: 0 var(--space-1) 0 var(--space-3);
+        padding-right: var(--space-1);
         border-radius: var(--radius-pill);
-        color: inherit;
-        font-size: var(--text-md);
-        text-decoration: none;
-        cursor: default;
         transition: background-color var(--dur-fast) var(--ease-out);
       }
       .item:hover {
         background: var(--bg-hover);
       }
-      .item:active {
+      .item:has(a:active) {
         background: var(--bg-active);
       }
-      .item:focus-visible {
+      .item a {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        min-width: 0;
+        height: 100%;
+        padding: 0 var(--space-2) 0 var(--space-3);
+        border-radius: var(--radius-pill);
+        color: inherit;
+        font-size: var(--text-md);
+        text-decoration: none;
+        cursor: default;
+      }
+      .item a:focus-visible {
         outline-offset: -2px;
       }
       .item .fav {
@@ -80,6 +118,7 @@
         place-items: center;
         width: var(--icon-size);
         height: var(--icon-size);
+        margin-right: var(--space-3);
         border-radius: var(--radius-xs);
         overflow: hidden;
         color: var(--text-dim);
@@ -88,26 +127,30 @@
         width: var(--icon-size);
         height: var(--icon-size);
       }
-      .item .t {
-        flex: 1;
+      /* The title first; the site after it, quietly. */
+      .item .t,
+      .item .u {
         min-width: 0;
         overflow: hidden;
         white-space: nowrap;
         text-overflow: ellipsis;
+      }
+      .item .t {
+        flex: 0 1 auto;
         font-weight: var(--weight-medium);
       }
       .item .u {
-        max-width: 38%;
-        overflow: hidden;
-        white-space: nowrap;
-        text-overflow: ellipsis;
+        flex: none;
+        max-width: 40%;
+        margin-left: var(--space-2);
         font-size: var(--text-sm);
         font-feature-settings: var(--features-url);
         color: var(--text-dim);
       }
       .item .time {
         flex: none;
-        min-width: 64px;
+        margin-left: auto;
+        padding-left: var(--space-4);
         text-align: right;
         font-size: var(--text-sm);
         font-variant-numeric: tabular-nums;
@@ -116,33 +159,53 @@
       /* Remove one visit: shown on hover / keyboard focus. */
       .item .del {
         flex: none;
-        width: var(--h-md);
-        height: var(--h-md);
-        padding: 0;
-        border: 0;
-        border-radius: var(--radius-pill);
-        box-shadow: none;
-        background: transparent;
-        color: var(--text-dim);
         opacity: 0;
         transition: opacity var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
       }
       .item:hover .del,
-      .item:focus-within .del,
+      .item a:focus-visible + .del,
       .item .del:focus-visible {
         opacity: 1;
-      }
-      .item .del:hover {
-        background: var(--bg-active);
-        color: var(--text);
       }
       .more {
         height: 1px;
       }
+      /* Nothing to list: no visits yet, or none that match. */
       .empty {
-        padding: 60px 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        padding: 14vh var(--space-4) 0;
         text-align: center;
         color: var(--text-dim);
+        font-size: var(--text-md);
+        --icon-size: 28px;
+      }
+      .empty h2 {
+        max-width: 100%;
+        margin: var(--space-3) 0 var(--space-1);
+        font-size: var(--text-lg);
+        font-weight: var(--weight-strong);
+        color: var(--text);
+        overflow-wrap: anywhere;
+      }
+      .empty p {
+        max-width: 44ch;
+        margin: 0;
+      }
+      .empty button {
+        margin-top: var(--space-4);
+      }
+      @media (max-width: 560px) {
+        .wrap {
+          padding: var(--space-6) var(--space-3) var(--space-10);
+        }
+        .head h1 {
+          font-size: var(--text-xl);
+        }
+        #clear-range {
+          width: 96px;
+        }
       }
     </style>
     <script type="module" src="history.js"></script>

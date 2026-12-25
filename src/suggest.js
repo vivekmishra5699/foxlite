@@ -32,6 +32,35 @@ function prettyUrl(url) {
     .slice(0, 80);
 }
 
+/// `text` in `el`, with what the typed words found in it in bold: a word's
+/// start first, else anywhere.
+function mark(el, text, words) {
+  const low = text.toLowerCase();
+  // (Lower case can be longer, "İ": then the places wouldn't fit.)
+  const hits = low.length === text.length ? words.map((w) => {
+    let at = low.indexOf(w);
+    for (let i = at; i >= 0; i = low.indexOf(w, i + 1)) {
+      if (i === 0 || !/[\p{L}\p{N}]/u.test(low[i - 1])) {
+        at = i;
+        break;
+      }
+    }
+    return [at, at + w.length];
+  }).filter(([at]) => at >= 0).sort((a, b) => a[0] - b[0]) : [];
+  let done = 0;
+  const parts = [];
+  for (const [from, to] of hits) {
+    if (from < done) continue;
+    const b = document.createElement("b");
+    b.textContent = text.slice(from, to);
+    parts.push(text.slice(done, from), b);
+    done = to;
+  }
+  el.replaceChildren(...parts, text.slice(done));
+}
+
+let panels = 0;
+
 /**
  * @param {HTMLInputElement} input
  * @param {object} opts
@@ -47,6 +76,7 @@ function prettyUrl(url) {
  * @param {Element} [opts.anchor]    box the dropdown hangs from (default: the
  *        input) — its left edge and width; see suggest.css for row alignment
  * @param {string} [opts.className]  extra class on the dropdown panel
+ * @param {() => string} [opts.engine]  name of the search engine ↵ asks
  * @param {boolean} [opts.inline]    inline host completion while typing
  * @param {boolean} [opts.showOnFocus]  open the recent list on focus (off for a
  *        box that is auto-focused on load — it then opens on click / typing)
@@ -62,10 +92,19 @@ export function attachSuggest(
     showOnFocus = true,
     anchor = input,
     className = "",
+    engine = () => "",
   }
 ) {
   const panel = document.createElement("div");
   panel.className = className ? `suggest ${className}` : "suggest";
+  // For VoiceOver: a list that belongs to the field.
+  panel.id = `suggest-${++panels}`;
+  panel.setAttribute("role", "listbox");
+  panel.setAttribute("aria-label", "Suggestions");
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-autocomplete", inline ? "both" : "list");
+  input.setAttribute("aria-controls", panel.id);
+  input.setAttribute("aria-expanded", "false");
   document.body.appendChild(panel);
 
   let open = false;
@@ -110,6 +149,8 @@ export function attachSuggest(
     rows = [];
     panel.classList.remove("show");
     panel.replaceChildren();
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
     reported = "";
     onLayout?.(null);
   }
@@ -118,6 +159,10 @@ export function attachSuggest(
     const el = document.createElement("div");
     el.className = "sg-row" + (i === sel ? " sel" : "");
     el.dataset.i = i;
+    el.id = `${panel.id}-${i}`;
+    el.setAttribute("role", "option");
+    el.setAttribute("aria-selected", String(i === sel));
+    const words = typed.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const glyph = document.createElement("span");
     glyph.className = "sg-icon";
     const title = document.createElement("span");
@@ -126,7 +171,8 @@ export function attachSuggest(
     sub.className = "sg-url";
     const subText = document.createElement("span");
     sub.append(subText);
-    let star = null;
+    const extra = [];
+    let starred = null;
     if (row.kind === "typed" && row.bang) {
       // A `!bang`: say where ↵ goes ("Search Wikipedia for rust"), with the
       // site's brand mark when Simple Icons has one (loaded on first use).
@@ -148,17 +194,21 @@ export function attachSuggest(
       const url = looksLikeUrl(row.query);
       glyph.innerHTML = icon(url ? "arrow-right" : "search");
       title.textContent = row.query;
-      subText.textContent = url ? "Go to address" : "Search";
+      subText.textContent = url ? "Go to address" : `Search with ${engine()}`.replace(/ with $/, "");
     } else if (row.kind === "search") {
       glyph.innerHTML = icon("search");
-      title.textContent = row.query;
+      mark(title, row.query, words);
       subText.textContent = "Search again";
     } else if (row.kind === "tab") {
       if (row.favicon) paintFavicon(glyph, row.favicon);
       else glyph.innerHTML = icon("app-window");
-      title.textContent = row.title || hostOf(row.url);
-      subText.textContent = "Switch to tab";
-      el.classList.add("sg-tab");
+      mark(title, row.title || hostOf(row.url), words);
+      // (A page's title can say anything: whose it is stands beside it.)
+      mark(subText, hostOf(row.url).replace(/^www\./, ""), words);
+      const go = document.createElement("span");
+      go.className = "sg-do";
+      go.textContent = "Switch to tab";
+      extra.push(go);
       // An open tab in a group: "· ● Name" in the group's colour
       // ([name, colour]).
       if (row.group) {
@@ -174,16 +224,17 @@ export function attachSuggest(
     } else {
       if (row.favicon) paintFavicon(glyph, row.favicon);
       else glyph.innerHTML = icon(row.kind === "bookmark" ? "star" : "globe");
-      title.textContent = row.title || hostOf(row.url);
-      subText.textContent = prettyUrl(row.url);
+      mark(title, row.title || hostOf(row.url), words);
+      mark(subText, prettyUrl(row.url), words);
       if (row.kind === "bookmark") {
-        star = document.createElement("span");
+        const star = document.createElement("span");
         star.className = "sg-star";
         star.title = "Bookmark";
         star.innerHTML = icon("star", { filled: true });
+        starred = star;
       }
     }
-    el.append(glyph, title, ...(star ? [star] : []), sub);
+    el.append(glyph, title, ...(starred ? [starred] : []), sub, ...extra);
     return el;
   }
 
@@ -197,10 +248,13 @@ export function attachSuggest(
     }
     rows.forEach((r, i) => kids.push(rowEl(r, i)));
     panel.replaceChildren(...kids);
+    panel.classList.toggle("found", !!typed.trim());
     if (!open) {
       open = true;
       panel.classList.add("show");
+      input.setAttribute("aria-expanded", "true");
     }
+    tellSel();
     place();
   }
 
@@ -208,9 +262,17 @@ export function attachSuggest(
   function paintSel() {
     for (const el of panel.children) {
       if (el.dataset.i !== undefined) {
-        el.classList.toggle("sel", parseInt(el.dataset.i, 10) === sel);
+        const on = parseInt(el.dataset.i, 10) === sel;
+        el.classList.toggle("sel", on);
+        el.setAttribute("aria-selected", String(on));
       }
     }
+    tellSel();
+  }
+
+  function tellSel() {
+    if (sel < 0) input.removeAttribute("aria-activedescendant");
+    else input.setAttribute("aria-activedescendant", `${panel.id}-${sel}`);
   }
 
   /// Text a row stands for (what ↵ opens / the box shows when arrowed onto).

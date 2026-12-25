@@ -84,6 +84,17 @@ body.vertical .suggest {
   text-overflow: ellipsis;
   font-weight: var(--weight-medium);
 }
+/* While typing, what matches stands out. */
+.suggest.found .sg-title {
+  font-weight: var(--weight-regular);
+}
+.suggest.found .sg-row[data-i="0"] .sg-title {
+  font-weight: var(--weight-medium);
+}
+.sg-title b,
+.sg-url b {
+  font-weight: var(--weight-strong);
+}
 .sg-url {
   flex: 1 1 auto;
   display: flex;
@@ -121,10 +132,16 @@ body.vertical .suggest {
   width: 13px;
   height: 13px;
 }
-/* "Switch to tab": an action, so in the accent colour. */
-.sg-row.sg-tab .sg-url {
+/* "Switch to tab": what ↵ does here, at the end of the row. */
+.sg-do {
+  flex: none;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--accent);
+  font-size: var(--text-xs);
   font-weight: var(--weight-medium);
+  line-height: var(--h-xs);
 }
 /* A `!bang` row: the site's mark, in its own colour when it has one. */
 .sg-row.sg-bang .sg-icon {

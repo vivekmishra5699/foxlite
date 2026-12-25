@@ -67,13 +67,13 @@ pub fn show_site_menu(app: AppHandle, webview: tauri::Webview, x: f64, y: f64) {
     crate::sites::show_site_menu(&app, x, y);
 }
 
-/// Settings ▸ Sites: every site with saved permissions, zoom or blocking.
+/// Settings ▸ Site permissions: every site with saved permissions, zoom or blocking.
 #[tauri::command]
 pub fn get_sites(app: AppHandle) -> Vec<crate::sites::SiteRow> {
     crate::sites::site_rows(&app)
 }
 
-/// Settings ▸ Sites: change one permission ("camera" | "microphone" |
+/// Settings ▸ Site permissions: change one permission ("camera" | "microphone" |
 /// "location"; `null` = ask).
 #[tauri::command]
 pub fn set_site_permission(app: AppHandle, host: String, what: String, value: Option<bool>) {
@@ -82,13 +82,13 @@ pub fn set_site_permission(app: AppHandle, host: String, what: String, value: Op
     }
 }
 
-/// Settings ▸ Sites: block ads and trackers on a site, or let them through.
+/// Settings ▸ Site permissions: block ads and trackers on a site, or let them through.
 #[tauri::command]
 pub fn set_site_blocking(app: AppHandle, host: String, on: bool) {
     crate::blocking::set(&app, &host, on, false);
 }
 
-/// Settings ▸ Sites: forget everything saved for a site.
+/// Settings ▸ Site permissions: forget everything saved for a site.
 #[tauri::command]
 pub fn forget_site(app: AppHandle, host: String) {
     crate::sites::forget_site(&app, &host);
@@ -136,7 +136,7 @@ pub fn open_downloads_folder(app: AppHandle) {
     crate::downloads::open_folder(&app);
 }
 
-/// Settings ▸ Downloads: pick the folder (native panel). Returns the chosen
+/// Settings ▸ General ▸ Downloads: pick the folder (native panel). Returns the chosen
 /// path, or null when cancelled.
 #[tauri::command]
 pub fn choose_download_dir() -> Option<String> {
@@ -597,6 +597,7 @@ const BACKEND_OWNED_SETTINGS: &[&str] = &[
     "update_latest",
     // "Always Allow" answers are given in Foxlite's own prompt only.
     "agents_trusted",
+    "home_hidden",
 ];
 
 /// `current` with the fields a settings page changed (`patch`: field name →
@@ -627,6 +628,12 @@ pub(crate) fn merge_settings_patch(
     merged.update_checked_at = current.update_checked_at;
     merged.update_latest = current.update_latest.clone();
     merged.agents_trusted = current.agents_trusted.clone();
+    // (Switched on again: with the sites that were taken off.)
+    merged.home_hidden = if merged.home_sites && !current.home_sites {
+        Vec::new()
+    } else {
+        current.home_hidden.clone()
+    };
     merged.agents_max_tabs = merged.agents_max_tabs.clamp(1, 40);
     Ok(merged)
 }
@@ -933,13 +940,13 @@ pub fn export_bookmarks(app: AppHandle) -> Option<String> {
     crate::bookmarks::export(&app)
 }
 
-/// Settings ▸ Import: browsers with data on this Mac.
+/// Settings ▸ Bookmarks ▸ Import: browsers with data on this Mac.
 #[tauri::command]
 pub fn import_sources(app: AppHandle) -> Vec<crate::import::Source> {
     crate::import::sources(&app)
 }
 
-/// Settings ▸ Import: bring in bookmarks + history from `source` ("html" =
+/// Settings ▸ Bookmarks ▸ Import: bring in bookmarks + history from `source` ("html" =
 /// pick an exported bookmarks file); the history into the profile of the
 /// window that asks.
 #[tauri::command]
@@ -1007,10 +1014,13 @@ pub fn clear_range(app: &AppHandle, profile: u64, range: &str) -> usize {
     };
     let n = store::lock(app).clear_history_since(profile, since);
     store::touch(app, Dirty::History);
+    if since == 0 {
+        store::touch(app, Dirty::Settings); // `home_hidden`
+    }
     n
 }
 
-/// Settings ▸ Clear history: all of it.
+/// Settings ▸ Privacy & security ▸ Clear history: all of it.
 #[tauri::command]
 pub fn clear_history(app: AppHandle, webview: tauri::Webview) {
     clear_history_range(app, webview, "all".into());
@@ -1067,6 +1077,25 @@ mod tests {
         assert_eq!(merged.shortcuts, now.shortcuts);
         assert_eq!(merged.update_checked_at, 42);
         assert!(merged.wallpaper == now.wallpaper);
+    }
+
+    #[test]
+    fn switching_the_home_sites_on_brings_back_all() {
+        let one = crate::home::Hidden {
+            profile: 0,
+            host: "a.example".into(),
+        };
+        let now = Settings {
+            home_hidden: vec![one],
+            ..Default::default()
+        };
+        let set = |s: &Settings, v: serde_json::Value| merge_settings_patch(s, &patch(v)).unwrap();
+        let same = set(&now, json!({ "home_hidden": [], "home_sites": true }));
+        assert_eq!(same.home_hidden, now.home_hidden);
+        let off = set(&now, json!({ "home_sites": false }));
+        assert_eq!(off.home_hidden, now.home_hidden);
+        let on = set(&off, json!({ "home_sites": true }));
+        assert!(on.home_sites && on.home_hidden.is_empty());
     }
 
     #[test]

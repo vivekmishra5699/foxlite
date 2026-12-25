@@ -82,7 +82,7 @@ fn clear_store_parts(app: &AppHandle, s: &Settings, keep_session: bool) {
             st.clear_history();
             // Icons of visited sites are history too; bookmarks keep theirs.
             st.prune_favicons();
-            dirty.extend([Dirty::History, Dirty::Favicons]);
+            dirty.extend([Dirty::History, Dirty::Favicons, Dirty::Settings]);
             if !keep_session && s.startup != "restore" {
                 for w in &mut st.session {
                     w.tabs.clear();

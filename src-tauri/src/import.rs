@@ -1,4 +1,4 @@
-//! Import bookmarks and history from other browsers (Settings ▸ Import).
+//! Import bookmarks and history from other browsers (Settings ▸ Bookmarks).
 //!
 //! - Chromium family (Chrome, Brave, Edge, Arc, Vivaldi, Chromium):
 //!   `Bookmarks` (JSON) and `History` (SQLite).

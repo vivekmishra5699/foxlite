@@ -6,6 +6,7 @@ import { initBlocklistSettings } from "./blocklist_settings.js";
 import { brand, icon, loadBrands, paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
 import { initLayoutSettings } from "./layout_settings.js";
+import { initPanes } from "./panes.js";
 import { initPasswordsSettings } from "./passwords_settings.js";
 import { initPrivacySettings } from "./privacy_settings.js";
 import { inThisProfile, initProfilesSettings } from "./profiles_settings.js";
@@ -77,7 +78,9 @@ async function save() {
 // ---- appearance --------------------------------------------------------------
 function renderTheme() {
   for (const b of $("theme").querySelectorAll("button")) {
-    b.classList.toggle("active", b.dataset.v === settings.theme);
+    const on = b.dataset.v === settings.theme;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
   }
 }
 
@@ -165,11 +168,13 @@ function renderSwatches() {
   const wp = settings.wallpaper;
   $("swatches").replaceChildren(
     ...Object.entries(PRESETS).map(([id, css]) => {
-      const el = document.createElement("div");
-      el.className = "swatch";
+      const el = document.createElement("button");
+      const on = wp.kind === "preset" && wp.value === id;
+      el.className = "swatch" + (on ? " sel" : "");
       el.style.background = css;
       el.title = id[0].toUpperCase() + id.slice(1);
-      if (wp.kind === "preset" && wp.value === id) el.classList.add("sel");
+      el.setAttribute("aria-label", el.title);
+      el.setAttribute("aria-pressed", String(on));
       el.addEventListener("click", () => setWallpaper("preset", id));
       return el;
     })
@@ -178,10 +183,10 @@ function renderSwatches() {
   $("wppreview").style.background = wallpaperCss(wp);
   $("wptag").textContent =
     wp.kind === "preset"
-      ? `Preset · ${wp.value}`
+      ? wp.value[0].toUpperCase() + wp.value.slice(1)
       : wp.kind === "image"
-      ? "Uploaded image"
-      : "Image URL";
+      ? "Your picture"
+      : "From the web";
   $("wpurl").value = wp.kind === "url" ? wp.value : "";
 }
 
@@ -202,8 +207,7 @@ async function setWallpaper(kind, value) {
 async function initTransparencyRow() {
   const sys = await invoke("system_reduce_transparency").catch(() => false);
   if (sys) {
-    $("rtdesc").textContent =
-      "Your system accessibility setting already reduces transparency, so Foxlite runs opaque.";
+    $("rtdesc").textContent = "Always on here: your Mac is set to reduce transparency.";
     $("reducetransparency").disabled = true;
     $("reducetransparency").checked = true;
   }
@@ -236,8 +240,8 @@ async function loadBookmarks() {
   const tree = await invoke("get_bookmark_tree");
   const n = countBookmarks(tree);
   $("bm-count").textContent = n
-    ? `${n} bookmark${n === 1 ? "" : "s"}. Drag a bookmark onto a folder to move it; the top level is the bookmarks bar.`
-    : "No bookmarks yet — click the star in the toolbar, or import them below.";
+    ? `${n} bookmark${n === 1 ? "" : "s"}. The top level is the bookmarks bar; drag a bookmark onto a folder to move it.`
+    : "None yet. Click the star in the toolbar, or import them below.";
   const el = $("bmtree");
   el.replaceChildren(...renderNodes(tree, 0));
 }
@@ -251,9 +255,11 @@ function folderEl(f) {
   wrap.className = "bm-folder" + (collapsed.has(f.id) ? " collapsed" : "");
   const head = document.createElement("div");
   head.className = "bm-head";
-  const caret = document.createElement("span");
-  caret.className = "caret";
+  const caret = document.createElement("button");
+  caret.className = "caret ghost";
   caret.innerHTML = icon("chevron-down");
+  caret.setAttribute("aria-label", `Contents of ${f.title || "Untitled folder"}`);
+  caret.setAttribute("aria-expanded", String(!collapsed.has(f.id)));
   const glyph = document.createElement("span");
   glyph.className = "fold-icon";
   glyph.innerHTML = FOLDER_SVG;
@@ -298,9 +304,10 @@ function folderEl(f) {
   );
   head.append(caret, glyph, name, rename, sub, del);
   head.addEventListener("click", (e) => {
-    if (e.target.closest("button, input")) return;
+    if (e.target.closest("button:not(.caret), input")) return;
     collapsed.has(f.id) ? collapsed.delete(f.id) : collapsed.add(f.id);
     wrap.classList.toggle("collapsed");
+    caret.setAttribute("aria-expanded", String(!collapsed.has(f.id)));
   });
   // Drop a bookmark here → into this folder.
   head.addEventListener("dragover", (e) => {
@@ -372,6 +379,7 @@ function bookmarkEl(b, folder) {
   const del = document.createElement("button");
   del.className = "ghost danger";
   del.title = "Delete bookmark";
+  del.setAttribute("aria-label", del.title);
   del.innerHTML = TRASH;
   del.addEventListener("click", async () => {
     await invoke("delete_bookmark", { id: b.id });
@@ -433,7 +441,7 @@ async function initImport() {
   file.append("Bookmarks file (HTML)…");
   file.addEventListener("click", () => run("html", "the file"));
   el.replaceChildren(...buttons, file);
-  if (!sources.length) status.textContent = "No other browsers found — you can still import an exported bookmarks file.";
+  if (!sources.length) status.textContent = "No other browser found. You can still import a bookmarks file.";
 }
 
 // ---- brand marks beside choices --------------------------------------------------
@@ -473,7 +481,7 @@ function initAboutLinks() {
 // ---- downloads -----------------------------------------------------------------
 function renderDownloadDir() {
   $("dl-dir").textContent = settings.download_dir || "Your Downloads folder";
-  $("dl-default").disabled = !settings.download_dir;
+  $("dl-default").hidden = !settings.download_dir;
   $("dl-ask").checked = !!settings.ask_download_location;
 }
 
@@ -485,7 +493,7 @@ async function loadSites() {
     el.replaceChildren(
       Object.assign(document.createElement("div"), {
         className: "muted",
-        textContent: "Nothing yet — sites appear here when they ask for a permission, when you zoom them or when you let their ads through.",
+        textContent: "Nothing yet. Sites appear here once you answer, zoom or let their ads through.",
       })
     );
     return;
@@ -562,7 +570,7 @@ async function refreshMemory() {
   try {
     const r = await invoke("memory_report");
     if (!r.available) {
-      el.textContent = "Per-tab memory is shown on macOS.";
+      el.textContent = "Memory is only shown on macOS.";
       return;
     }
     const n = r.tabs.length;
@@ -573,7 +581,7 @@ async function refreshMemory() {
     total.textContent = fmtMB(r.total_bytes);
     head.append(
       total,
-      ` total · app + UI ${fmtMB(r.app_bytes)} · ${n} loaded tab${n === 1 ? "" : "s"}`
+      ` in total, ${fmtMB(r.app_bytes)} of it for Foxlite itself` + (n ? ` and the rest for ${n} open tab${n === 1 ? "" : "s"}` : "")
     );
     el.appendChild(head);
     if (n) {
@@ -598,32 +606,23 @@ async function initBlocker() {
     invoke("blocklist_info"),
     invoke("blocker_status").catch(() => "unsupported"),
   ]);
-  const n = info.rules.toLocaleString();
-  const chips = $("aboutchips");
-  chips.replaceChildren(); // runs again when the lists were updated
-  for (const t of ["WKWebView", `${n} blocking rules`, "Zero-dependency store", "Native menus"]) {
-    const c = document.createElement("span");
-    c.className = "chip";
-    c.textContent = t;
-    chips.appendChild(c);
-  }
+  // (Runs again when the lists were updated.)
   const byCat = (cat) => info.sources.filter((s) => s.category === cat).map((s) => s.name).join(", ");
   const cnt = (cat) => (info.categories?.[cat]?.rules ?? 0).toLocaleString();
   $("blockdesc").textContent =
-    `${byCat("ads")} + ${byCat("privacy")} (${cnt("ads")} + ${cnt("privacy")} rules, lists dated ${info.generated}) — ` +
-    "the same filter lists uBlock Origin uses, compiled into WebKit's content blocker so ads and trackers are never " +
-    "requested and empty ad slots are hidden. Applies on the next page load.";
+    "Reload a page to see the change. If a site doesn't work without its ads, turn blocking off for just that site " +
+    `from the padlock in the address bar. Lists: ${byCat("ads")} (${cnt("ads")} rules) and ${byCat("privacy")} ` +
+    `(${cnt("privacy")}), the ones uBlock Origin uses.`;
   $("malwaredesc").textContent =
-    `${cnt("security")} known malware and phishing hosts (${byCat("security")}) are never contacted, and WebKit's ` +
-    "fraudulent-site warning (Safe Browsing) is shown before loading flagged pages.";
+    `${cnt("security")} known malware and phishing sites are never contacted (${byCat("security")}). The warning is ` +
+    "WebKit's own (Safe Browsing).";
   $("annoydesc").textContent =
-    `${cnt("annoyances")} rules from ${byCat("annoyances")} remove cookie-consent overlays and similar nag boxes. ` +
-    "Turn off if a site misbehaves.";
+    `Similar boxes that cover the page go too: ${cnt("annoyances")} rules from ${byCat("annoyances")}.`;
   const msg = {
     ready: "",
-    compiling: "Compiling the rule list…",
-    failed: "The blocker could not be compiled on this system, so nothing is blocked.",
-    unsupported: "Content blocking is only available on macOS for now.",
+    compiling: "Getting the rules ready…",
+    failed: "Blocking doesn't work on this Mac: the rules couldn't be prepared. Nothing is blocked.",
+    unsupported: "Blocking is only available on macOS for now.",
   }[status];
   $("blockstatus").textContent = msg || "";
   $("blockstatus").hidden = !msg;
@@ -661,6 +660,7 @@ function wireControls() {
   bind("engine", "change", "search_engine", (t) => t.value);
   bind("zoom", "change", "default_zoom", (t) => parseFloat(t.value));
   bind("bmbar", "change", "show_bookmarks_bar", (t) => t.checked);
+  bind("homesites", "change", "home_sites", (t) => t.checked);
   bind("mrutabs", "change", "mru_tab_switching", (t) => t.checked);
   bind("discard", "change", "discard_after_min", (t) => parseInt(t.value, 10));
   bind("blockads", "change", "block_ads", (t) => t.checked);
@@ -680,6 +680,7 @@ function wireControls() {
     const v = e.target.value.trim();
     if (v) setWallpaper("url", v);
   });
+  $("wpupload").addEventListener("click", () => $("wpfile").click());
   $("wpfile").addEventListener("change", (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -742,27 +743,54 @@ function wireControls() {
     $("ua").value = settings.user_agent;
     save();
   });
+}
 
-  // Sidebar scroll-spy.
-  const navLinks = [...document.querySelectorAll(".nav a")];
-  const spy = new IntersectionObserver(
-    (entries) => {
-      for (const en of entries) {
-        if (en.isIntersecting) {
-          const id = en.target.id;
-          navLinks.forEach((a) =>
-            a.classList.toggle("active", a.getAttribute("href") === `#${id}`)
-          );
-        }
-      }
-    },
-    { rootMargin: "-20% 0px -70% 0px" }
-  );
-  document.querySelectorAll(".section").forEach((s) => spy.observe(s));
+/// The visible sentence of a row is read out with its control, and each
+/// "More" says about what.
+function describeRows() {
+  let n = 0;
+  for (const row of document.querySelectorAll(".row")) {
+    const label = row.querySelector(".label");
+    const desc = row.querySelector(".desc:not(.problem)");
+    const more = row.querySelector(".more summary");
+    if (more && more.textContent === "More") more.setAttribute("aria-label", `More about ${label.textContent}`);
+    if (!label?.htmlFor || !desc) continue;
+    const text = desc.querySelector(":scope > span") || desc;
+    text.id ||= `about-row-${(n += 1)}`;
+    $(label.htmlFor).setAttribute("aria-describedby", text.id);
+  }
+}
+
+/// Memory, measured only while its row is on screen (and the page itself:
+/// background tabs are hidden by the app). A few syscalls every 4 s.
+function initMemory() {
+  let timer = 0;
+  let onScreen = false;
+  const sync = () => {
+    clearInterval(timer);
+    if (!onScreen || document.visibilityState !== "visible") return;
+    refreshMemory();
+    timer = setInterval(refreshMemory, 4000);
+  };
+  new IntersectionObserver((entries) => {
+    onScreen = entries.at(-1).isIntersecting;
+    sync();
+  }).observe($("memdesc"));
+  document.addEventListener("visibilitychange", sync);
 }
 
 async function init() {
   paintIcons(); // <i data-icon> in settings.html → icons
+  describeRows();
+  const panes = initPanes();
+  // Opened for one section (☰ ▸ Profiles ▸ Manage Profiles…, "Manage" in the
+  // password list): asked for once now, and again when the page is open.
+  const asked = () => invoke("settings_section").catch(() => null);
+  const first = listen("settings-section", async () => {
+    const id = await asked();
+    if (id === "find") panes.toSearch(); // ⌘F from the menu
+    else if (id) panes.go(id);
+  }).then(asked);
   wireControls();
   initBrandMarks();
   initAboutLinks();
@@ -771,6 +799,7 @@ async function init() {
     const s = await invoke("get_settings");
     adopt(s);
     $("bmbar").checked = s.show_bookmarks_bar;
+    $("homesites").checked = s.home_sites !== false;
     layoutSettings?.render();
     agentsSettings?.render();
     passwordsSettings?.render();
@@ -784,6 +813,7 @@ async function init() {
   $("engine").brandPaint?.();
   $("zoom").value = String(s.default_zoom);
   $("bmbar").checked = s.show_bookmarks_bar;
+  $("homesites").checked = s.home_sites !== false;
   // Layout (⇧⌘S, ⇧⌘F and the View menu change it too) and toolbar.
   layoutSettings = initLayoutSettings({ get: () => settings, save });
   layoutSettings.render();
@@ -800,14 +830,14 @@ async function init() {
   applyAppearance(settings);
   renderSwatches();
   initTransparencyRow();
-  const lists = [loadBookmarks()];
+  loadBookmarks();
   initImport();
   renderDownloadDir();
-  lists.push(loadSites());
+  loadSites();
   initBlocker();
   // The lists' age, "Update now" and automatic updates.
   initBlocklistSettings({ get: () => settings, save, onNewRules: initBlocker });
-  refreshMemory();
+  initMemory();
   // Default browser, translation, shortcuts, updates (system.js).
   initSystemSettings({ get: () => settings, save, toast });
   // Bangs, HTTPS-first, tracking prevention, fingerprinting, clear on quit.
@@ -815,29 +845,16 @@ async function init() {
   // Saved passwords (passwords_settings.js).
   passwordsSettings = initPasswordsSettings({ get: () => settings, save, toast });
   // Profiles: separate logins and history (profiles_settings.js).
-  lists.push(initProfilesSettings({ toast }).ready);
+  const profiles = initProfilesSettings({ toast }).ready;
   // Sites installed as apps (webapps_settings.js).
   initWebAppsSettings({ toast });
   // Agent control: switch, opt-ins, setup lines, clients, activity.
   agentsSettings = initAgentsSettings({ get: () => settings, save, toast });
-  // Cheap (a few syscalls). Background tabs are hidden by the app, so
-  // `visibilityState` really is "hidden" there and this stays idle.
-  setInterval(() => {
-    if (document.visibilityState === "visible") refreshMemory();
-  }, 4000);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") refreshMemory();
-  });
-  // Opened for one section (☰ ▸ Profiles ▸ Manage Profiles…): go there once
-  // the lists above it have their height.
-  await Promise.allSettled(lists);
-  await listen("settings-section", showAskedSection);
-  showAskedSection();
-}
-
-async function showAskedSection() {
-  const id = await invoke("settings_section").catch(() => null);
-  if (id) $(id)?.scrollIntoView({ behavior: "instant" });
+  // Everything has its value: show the pane the address (or Foxlite) names.
+  // Profiles stays hidden until it is known that this Mac can have them.
+  const id = await first;
+  if (id === "profiles" || panes.wants()?.hidden) await profiles;
+  panes.open(id === "find" ? null : id);
 }
 
 init();

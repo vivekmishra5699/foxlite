@@ -154,7 +154,7 @@ fn bring_forward(app: &AppHandle, win: &str) {
 
 // ---- default browser ----------------------------------------------------------
 
-/// For Settings ▸ System ▸ Default browser.
+/// For Settings ▸ General ▸ Default browser.
 #[derive(Serialize, Clone)]
 pub struct DefaultBrowserStatus {
     /// Foxlite opens http(s) links.

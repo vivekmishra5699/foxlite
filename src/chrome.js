@@ -16,7 +16,7 @@ import { initLayouts } from "./layouts.js";
 import { createProfileBadge } from "./profile_badge.js";
 import { attachSuggest } from "./suggest.js";
 import { actionOf, createToolbar } from "./toolbar.js";
-import { hostOf, paintFavicon } from "./util.js";
+import { engineName, hostOf, paintFavicon } from "./util.js";
 
 const tabsEl = document.getElementById("tabs");
 const addressEl = document.getElementById("address");
@@ -318,6 +318,7 @@ function dragKind(dt) {
 function createTabEl(id) {
   const el = document.createElement("div");
   el.className = "tab";
+  el.setAttribute("role", "tab");
   el.draggable = true;
   el.dataset.id = id;
   const fav = document.createElement("span");
@@ -365,6 +366,15 @@ tabsEl.addEventListener("click", (e) => {
     invoke("select_tab", { id });
   }
 });
+// A mouse wheel goes along the strip, too.
+tabsEl.addEventListener(
+  "wheel",
+  (e) => {
+    if (document.body.classList.contains("vertical") || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+    tabsEl.scrollLeft += e.deltaY * (e.deltaMode === 1 ? 16 : 1);
+  },
+  { passive: true }
+);
 tabsEl.addEventListener("auxclick", (e) => {
   const id = tabIdOf(e.target);
   if (id !== null && e.button === 1) {
@@ -507,7 +517,10 @@ function clearDropMarks() {
 
 function updateTabEl(rec, tab, active) {
   const { el, fav, title, audio } = rec;
-  el.classList.toggle("active", active);
+  if (el.classList.contains("active") !== active || !el.hasAttribute("aria-selected")) {
+    el.classList.toggle("active", active);
+    el.setAttribute("aria-selected", String(active));
+  }
   el.classList.toggle("discarded", !!tab.discarded);
   el.classList.toggle("incognito", !!tab.incognito);
   el.classList.toggle("pinned", !!tab.pinned);
@@ -524,8 +537,10 @@ function updateTabEl(rec, tab, active) {
   }
   const label = tabLabel(tab);
   if (title.textContent !== label) title.textContent = label;
-  const where = tab.discarded ? `${tab.url || label} — asleep (click to reload)` : tab.url || label;
+  const page = tab.url ? `${label}\n${tab.url.slice(0, 300)}` : label;
+  const where = tab.discarded ? `${page}\nAsleep to save memory — click to load it again` : page;
   const tip = tab.agent ? `${tab.agent.name} (agent) — ${where}` : where;
+  if (el.getAttribute("aria-label") !== label) el.setAttribute("aria-label", label);
   if (el.dataset.tip !== tip) {
     el.dataset.tip = tip;
     el.title = tip;
@@ -638,6 +653,7 @@ function updateChipEl(rec, g, count) {
 // What the strip's shape was at the last render (order, groups, folds,
 // pairs): when it changes, everything glides from where it was.
 let stripSig = "";
+let shownTab = null;
 
 function renderTabs() {
   const groups = new Map((current.groups || []).map((g) => [g.id, g]));
@@ -710,9 +726,11 @@ function renderTabs() {
   }
   if (!same) tabsEl.replaceChildren(...order);
   if (first) glideTabs(first, order);
-  // Keep the active tab in view when many are open.
+  // Keep the active tab in view when many are open: when the strip changed,
+  // and when another tab came to the front (⌃⇥, ⌘9, "Switch to tab").
   const act = tabEls.get(activeTab()?.id);
-  if (act && !same) act.el.scrollIntoView({ inline: "nearest", block: "nearest" });
+  if (act && (!same || shownTab !== act)) act.el.scrollIntoView({ inline: "nearest", block: "nearest" });
+  shownTab = act;
   if (current.tabs.length) tabsRendered = true;
   // A name editor asked for before its chip existed (a group just made).
   if (pendingGroupEdit !== null && chipEls.has(pendingGroupEdit)) editGroupName(pendingGroupEdit);
@@ -812,23 +830,54 @@ let addressSent = false;
 let addressTabId = null;
 let addressUrl = null;
 
-/// At rest a host too long for the field shows its end — whose site it is —,
-/// not its start, which can read like any other site's.
-const ruler = document.createElement("canvas").getContext("2d");
-function showHostEnd() {
-  if (addressFocused) return;
-  const upTo = /^https?:\/\/[^/?#]*/i.exec(addressEl.value)?.[0] || "";
-  let left = 0;
-  if (upTo.length > 16) {
-    const s = getComputedStyle(addressEl);
-    ruler.font = `${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
-    const room = addressEl.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
-    left = Math.max(0, Math.ceil(ruler.measureText(upTo).width - room) + 8);
-    if (left <= 8) left = 0;
+// At rest the field says whose page this is: the host, the rest of the
+// address dimmed behind it, without `https://` and `www.` (the padlock tells).
+// It is drawn over the input, which keeps the whole address: that is what one
+// gets on focus. A host too long for the field shows its end — whose site it
+// is —, not its start, which can read like any other site's.
+const restEl = document.getElementById("address-rest");
+const restHost = restEl.querySelector(".ar-host");
+const restScheme = restEl.querySelector(".ar-scheme");
+const restName = restEl.querySelector("b");
+const restPath = restEl.querySelector(".ar-path");
+
+/// The parts of a web address, or null for anything else (shown as it is).
+function restParts(text) {
+  if (!/^https?:\/\//i.test(text)) return null;
+  let u;
+  try {
+    u = new URL(text);
+  } catch {
+    return null;
   }
-  if (addressEl.scrollLeft !== left) addressEl.scrollLeft = left;
+  const path = u.pathname + u.search + u.hash;
+  return {
+    // Plain http says "Not Secure" beside it — for the page that is there.
+    scheme: u.protocol === "http:" && !(siteKey === "insecure" && text === addressUrl) ? "http://" : "",
+    host: u.host.replace(/^www\.(?=[^.]+\.[^.])/, ""),
+    path: path === "/" ? "" : path.slice(0, 500),
+  };
 }
-new ResizeObserver(showHostEnd).observe(addressEl);
+
+function paintRest() {
+  const text = addressEl.value;
+  const parts = addressFocused ? null : restParts(text);
+  addressBox.classList.toggle("resting", !!parts);
+  const tip = parts ? text.slice(0, 500) : "";
+  if (addressEl.title !== tip) addressEl.title = tip;
+  if (!parts) return;
+  if (restScheme.textContent !== parts.scheme) restScheme.textContent = parts.scheme;
+  if (restName.textContent !== parts.host) restName.textContent = parts.host;
+  if (restPath.textContent !== parts.path) restPath.textContent = parts.path;
+  fitRest();
+}
+
+/// A host cut off fades out where it is cut: on the left.
+function fitRest() {
+  if (!addressBox.classList.contains("resting")) return;
+  restHost.classList.toggle("cut", restHost.firstElementChild.offsetWidth > restHost.clientWidth);
+}
+new ResizeObserver(fitRest).observe(restEl);
 
 function renderAddressAndStar() {
   const active = activeTab();
@@ -846,9 +895,9 @@ function renderAddressAndStar() {
   if (active && !addressFocused && !addressEdited) {
     const url = active.url || "";
     if (addressEl.value !== url) addressEl.value = url;
-    showHostEnd();
   }
   renderSite(active);
+  paintRest();
   renderReader(active);
   renderZoom(active);
   renderProgress(active);
@@ -1491,6 +1540,7 @@ window.addEventListener(
 const suggest = attachSuggest(addressEl, {
   // Hang from the whole field so rows line up with its padlock and text.
   anchor: addressBox,
+  engine: () => engineName(chromeData.settings?.search_engine),
   onNavigate: (text, { newTab, typed = false } = {}) => {
     addressEdited = false;
     // The backend hands keyboard focus to the page (or the new tab).
@@ -1530,6 +1580,7 @@ addressEl.addEventListener("keydown", (e) => {
 // Select-all on focus (click or ⌘L), like every browser.
 addressEl.addEventListener("focus", () => {
   addressFocused = true;
+  paintRest();
   // The dropdown is about to open in the overlay the panel holds (⌘L with
   // the downloads panel open): the panel goes first.
   closeDownloads();
@@ -1541,8 +1592,7 @@ addressEl.addEventListener("blur", () => {
   // (Not after ↵: the address it opens is on its way.)
   if (!addressSent) renderAddressAndStar();
   addressSent = false;
-  // (The engine scrolls a field it leaves back to its start.)
-  requestAnimationFrame(showHostEnd);
+  paintRest();
 });
 addressEl.addEventListener("input", () => {
   addressEdited = true;
@@ -1632,19 +1682,49 @@ function fmtBytes(n) {
   return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
 }
 
+function fmtLeft(secs) {
+  if (secs < 60) return `${Math.max(1, Math.round(secs))} s left`;
+  const min = Math.round(secs / 60);
+  return min < 60 ? `${min} min left` : `${Math.floor(min / 60)} h ${min % 60} min left`;
+}
+
+// How fast the running ones are: id -> { at, received, speed } (bytes a
+// second, evened out), from the progress events themselves.
+const dlSpeeds = new Map();
+function measureDownloads() {
+  const now = performance.now();
+  const running = new Set();
+  for (const d of downloads) {
+    if (d.state !== "active") continue;
+    running.add(d.id);
+    const was = dlSpeeds.get(d.id);
+    const secs = was ? (now - was.at) / 1000 : 0;
+    if (!was || d.received < was.received) dlSpeeds.set(d.id, { at: now, received: d.received, speed: 0 });
+    else if (secs >= 0.9) {
+      const just = (d.received - was.received) / secs;
+      dlSpeeds.set(d.id, { at: now, received: d.received, speed: was.speed ? was.speed * 0.6 + just * 0.4 : just });
+    }
+  }
+  for (const id of dlSpeeds.keys()) if (!running.has(id)) dlSpeeds.delete(id);
+}
+
 function dlStatus(d) {
+  const sofar = d.total > 0 ? `${fmtBytes(d.received)} of ${fmtBytes(d.total)}` : fmtBytes(d.received);
   if (d.state === "active") {
-    return d.total > 0
-      ? `${fmtBytes(d.received)} of ${fmtBytes(d.total)}`
-      : `${fmtBytes(d.received)}…`;
+    const speed = dlSpeeds.get(d.id)?.speed || 0;
+    const parts = [sofar];
+    if (speed > 0) parts.push(`${fmtBytes(speed)}/s`);
+    if (speed > 0 && d.total > d.received) parts.push(fmtLeft((d.total - d.received) / speed));
+    return parts.join(" · ");
   }
   if (d.state === "done") return fmtBytes(d.total > 0 ? d.total : d.received);
   if (d.state === "cancelled") return "Cancelled";
-  return "Failed";
+  return d.resumable && d.received > 0 ? `Stopped at ${sofar}` : "Failed";
 }
 
 function renderDownloads(list) {
   downloads = Array.isArray(list) ? list : [];
+  measureDownloads();
   if (dlBtn.classList.contains("show") !== downloads.length > 0) {
     dlBtn.classList.toggle("show", downloads.length > 0);
     fitToolbar();
@@ -1662,63 +1742,87 @@ function renderDownloads(list) {
     ring.style.strokeDashoffset = String(100 - Math.min(1, frac) * 100);
     ring.style.opacity = active.length ? "1" : "0";
   }
-  dlBtn.title = active.length ? `Downloads — ${active.length} in progress` : "Downloads";
+  const done = known.length === active.length && active.length
+    ? `, ${Math.floor((100 * known.reduce((a, d) => a + d.received, 0)) / known.reduce((a, d) => a + d.total, 0))}%`
+    : "";
+  dlBtn.title = active.length ? `Downloads — ${active.length} in progress${done}` : "Downloads";
   // Cancelled, failed or done (perhaps noticed in another window): a
   // "Downloading…" notice has nothing left to say.
   if (!active.length && toastEl.dataset.kind === "dl-started" && toastEl.classList.contains("show")) hideToast();
   if (dlOpen) renderDownloadList();
 }
 
+// The panel's rows by download, kept between progress events: a button
+// stays under the pointer, the bar moves instead of jumping.
+const dlRows = new Map();
+
 function renderDownloadList() {
   if (!downloads.length) {
+    dlRows.clear();
     const empty = document.createElement("div");
     empty.className = "dl-empty";
-    empty.textContent = "No downloads.";
+    empty.textContent = "Files you download will show up here.";
     dlList.replaceChildren(empty);
     return;
   }
-  dlList.replaceChildren(
-    ...downloads.slice(0, 30).map((d) => {
-      const row = document.createElement("div");
-      row.className = `dl-row ${d.state}`;
-      row.dataset.id = d.id;
-      const glyph = document.createElement("span");
-      glyph.className = "dl-icon";
-      glyph.innerHTML = d.state === "active" ? ICONS.download : ICONS.file;
-      const name = document.createElement("div");
-      name.className = "dl-name";
-      name.textContent = d.name;
-      name.title = d.path;
-      const status = document.createElement("div");
-      status.className = "dl-status";
-      status.textContent = dlStatus(d);
-      const acts = document.createElement("div");
-      acts.className = "dl-acts";
-      const act = (iconKey, cmd, title) => {
-        const b = document.createElement("button");
-        b.className = "dl-act";
-        b.innerHTML = ICONS[iconKey];
-        b.dataset.cmd = cmd;
-        b.title = title;
-        b.setAttribute("aria-label", title);
-        acts.appendChild(b);
-      };
-      if (d.state === "active") act("x", "cancel_download", "Cancel");
-      else if (d.state === "done") act("show", "reveal_download", "Show in Finder");
-      else act("retry", "retry_download", d.resumable ? "Retry — continue where it stopped" : "Retry — download again");
-      if (d.state !== "active") act("x", "remove_download", "Remove from the list");
-      row.append(glyph, name, acts, status);
-      if (d.state === "active") {
-        const bar = document.createElement("div");
-        bar.className = "dl-bar";
-        const fill = document.createElement("div");
-        fill.style.width = d.total > 0 ? `${Math.round((d.received / d.total) * 100)}%` : "15%";
-        bar.appendChild(fill);
-        row.appendChild(bar);
-      }
-      return row;
-    })
-  );
+  const shown = downloads.slice(0, 30);
+  const rows = shown.map((d) => {
+    const key = `${d.state}|${d.name}|${d.path}|${d.resumable}`;
+    let rec = dlRows.get(d.id);
+    if (rec?.key !== key) dlRows.set(d.id, (rec = { key, ...downloadRow(d) }));
+    const status = dlStatus(d);
+    if (rec.status.textContent !== status) rec.status.textContent = status;
+    if (rec.fill) {
+      const part = d.total > 0 ? Math.round((d.received / d.total) * 100) : 15;
+      rec.fill.style.width = `${part}%`;
+      if (d.total > 0) rec.fill.parentElement.setAttribute("aria-valuenow", String(part));
+    }
+    return rec.row;
+  });
+  const ids = new Set(shown.map((d) => d.id));
+  for (const id of dlRows.keys()) if (!ids.has(id)) dlRows.delete(id);
+  const kids = dlList.children;
+  if (kids.length !== rows.length || rows.some((r, i) => kids[i] !== r)) dlList.replaceChildren(...rows);
+}
+
+function downloadRow(d) {
+  const row = document.createElement("div");
+  row.className = `dl-row ${d.state}`;
+  row.dataset.id = d.id;
+  const glyph = document.createElement("span");
+  glyph.className = "dl-icon";
+  glyph.innerHTML = d.state === "active" ? ICONS.download : ICONS.file;
+  const name = document.createElement("div");
+  name.className = "dl-name";
+  name.textContent = d.name;
+  name.title = d.path;
+  const status = document.createElement("div");
+  status.className = "dl-status";
+  const acts = document.createElement("div");
+  acts.className = "dl-acts";
+  const act = (iconKey, cmd, title) => {
+    const b = document.createElement("button");
+    b.className = "dl-act";
+    b.innerHTML = ICONS[iconKey];
+    b.dataset.cmd = cmd;
+    b.title = title;
+    b.setAttribute("aria-label", `${title}: ${d.name}`);
+    acts.appendChild(b);
+  };
+  if (d.state === "active") act("x", "cancel_download", "Cancel");
+  else if (d.state === "done") act("show", "reveal_download", "Show in Finder");
+  else act("retry", "retry_download", d.resumable ? "Continue where it stopped" : "Download again");
+  if (d.state !== "active") act("x", "remove_download", "Remove from the list");
+  row.append(glyph, name, acts, status);
+  if (d.state !== "active") return { row, status };
+  const bar = document.createElement("div");
+  bar.className = "dl-bar";
+  bar.setAttribute("role", "progressbar");
+  bar.setAttribute("aria-label", d.name);
+  const fill = document.createElement("div");
+  bar.appendChild(fill);
+  row.appendChild(bar);
+  return { row, status, fill };
 }
 
 function placeDownloads() {
@@ -1779,7 +1883,7 @@ dlList.addEventListener("click", (e) => {
   const id = parseInt(row.dataset.id, 10);
   const btn = e.target.closest(".dl-act");
   if (btn) invoke(btn.dataset.cmd, { id });
-  else if (row.classList.contains("done") && e.target.closest(".dl-name")) invoke("open_download", { id });
+  else if (row.classList.contains("done")) invoke("open_download", { id });
 });
 document.getElementById("dl-folder").addEventListener("click", () => invoke("open_downloads_folder"));
 document.getElementById("dl-clear").addEventListener("click", () => invoke("clear_downloads"));

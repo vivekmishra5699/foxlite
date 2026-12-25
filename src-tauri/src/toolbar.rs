@@ -1,4 +1,4 @@
-//! Toolbar customisation (Settings ▸ Appearance ▸ Toolbar).
+//! Toolbar customisation (Settings ▸ Tabs & layout ▸ Toolbar).
 //!
 //! The toolbar is an ordered list of item ids in `Settings::toolbar`. The
 //! address field (`"address"`) is always in it — the user only chooses where

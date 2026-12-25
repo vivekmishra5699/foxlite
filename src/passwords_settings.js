@@ -403,7 +403,8 @@ export function initPasswordsSettings({ get, save, toast }) {
       seen.disconnect();
       load();
     }
-  });
+    // (Below the edge of a small window counts too.)
+  }, { rootMargin: "0px 0px 2000px" });
   seen.observe(list);
   return { render };
 }

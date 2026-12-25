@@ -1,4 +1,4 @@
-// Settings ▸ Performance: how old the blocklists are, "Update now", and
+// Settings ▸ Privacy & security: how old the blocklists are, "Update now", and
 // whether Foxlite keeps them fresh by itself (blocklist/refresh.rs). Wired
 // like system.js: settings.js owns the settings object and save().
 
@@ -12,12 +12,12 @@ function describe(st) {
   if (st.updating) return "Downloading the latest lists…";
   const day = new Date(`${st.generated}T00:00`).toLocaleDateString();
   const why = (st.error || st.note).replace(/\.$/, "");
-  const text = [`The lists in use are from ${day}.`];
+  const text = [`From ${day}.`];
   text.push(st.checked_at ? `Last checked ${ago(st.checked_at)}.` : "Not updated since Foxlite was installed.");
   if (st.error) {
     text.push(`The last try, ${ago(st.tried_at)}, failed (${why}); you keep the lists you have.`);
   } else if (st.note) {
-    text.push(`Some couldn't be updated, so their previous copy is used (${why}).`);
+    text.push(`Some couldn't be updated and stay as they were (${why}).`);
   }
   return text.join(" ");
 }
@@ -44,7 +44,7 @@ export function initBlocklistSettings({ get, save, onNewRules }) {
   $("lists-update").addEventListener("click", async () => {
     if (await invoke("update_blocklists_now").catch(() => false)) return;
     $("lists-desc").textContent =
-      "Can't update right now: the blocker isn't ready, or only private tabs are open.";
+      "Can't update now: blocking isn't ready yet, or only private tabs are open.";
   });
   $("lists-auto").addEventListener("change", async (e) => {
     get().update_blocklists = e.target.checked;

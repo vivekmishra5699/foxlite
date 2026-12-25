@@ -31,7 +31,7 @@
     <!-- Tab bar shares the title-bar row with the macOS traffic lights, so it
          is the window's drag region. -->
     <div id="tabbar" data-tauri-drag-region>
-      <div id="tabs"></div>
+      <div id="tabs" role="tablist" aria-label="Tabs"></div>
       <button id="newtab" class="icon" title="New tab (⌘T)" aria-label="New tab"><i data-icon="plus"></i></button>
       <div id="tabbar-spacer" data-tauri-drag-region></div>
     </div>
@@ -45,13 +45,18 @@
       <div id="address-box">
         <!-- Padlock / site info: connection, certificate, permissions. -->
         <button id="site" title="Site information"></button>
-        <input
-          id="address"
-          type="text"
-          placeholder="Search or enter address"
-          spellcheck="false"
-          autocomplete="off"
-        />
+        <div id="address-text">
+          <input
+            id="address"
+            type="text"
+            placeholder="Search or enter address"
+            aria-label="Address and search"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <!-- The address while nobody types in the field (chrome.js paintRest). -->
+          <div id="address-rest" aria-hidden="true"><span class="ar-host"><span><i class="ar-scheme"></i><b></b></span></span><span class="ar-path"></span></div>
+        </div>
         <!-- The reader, on pages that look like an article. -->
         <button id="reader" title="Show reader" aria-label="Reader" aria-pressed="false"></button>
         <!-- Page zoom when it isn't 100% (click resets). -->

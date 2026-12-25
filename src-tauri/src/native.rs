@@ -2746,7 +2746,7 @@ mod imp {
         true
     }
 
-    /// A folder picker (Settings ▸ Downloads). App-modal; returns the path.
+    /// A folder picker (Settings ▸ General ▸ Downloads). App-modal; returns the path.
     pub fn choose_folder() -> Option<String> {
         unsafe {
             let panel: Option<Retained<AnyObject>> = msg_send![class!(NSOpenPanel), openPanel];
@@ -4505,6 +4505,21 @@ mod imp {
 
     // ---- system preferences -------------------------------------------------
 
+    /// Does this Mac show 13:00 or 1 PM? (The region, or the owner's own
+    /// choice in System Settings.)
+    pub fn hour24() -> Option<bool> {
+        unsafe {
+            let here: Retained<AnyObject> = msg_send![class!(NSLocale), currentLocale];
+            let format: Option<Retained<NSString>> = msg_send![
+                class!(NSDateFormatter),
+                dateFormatFromTemplate: ns_string!("j"),
+                options: 0usize,
+                locale: &*here
+            ];
+            format.map(|f| !f.to_string().contains('a'))
+        }
+    }
+
     /// The user's "Reduce transparency" accessibility setting.
     pub fn system_reduce_transparency() -> bool {
         unsafe {
@@ -4758,6 +4773,9 @@ mod imp {
     }
     pub fn system_reduce_transparency() -> bool {
         false
+    }
+    pub fn hour24() -> Option<bool> {
+        None
     }
     /// (Untested stub: "system" stays dark, as before.)
     pub fn system_dark() -> bool {

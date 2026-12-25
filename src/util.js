@@ -12,6 +12,18 @@ export function hostOf(url) {
   }
 }
 
+/// Names of the search engines (ids as in the settings, `url_util::to_url`).
+const ENGINES = {
+  duckduckgo: "DuckDuckGo",
+  google: "Google",
+  bing: "Bing",
+  brave: "Brave",
+  ecosia: "Ecosia",
+  startpage: "Startpage",
+  yahoo: "Yahoo",
+};
+export const engineName = (id) => ENGINES[id] || ENGINES.duckduckgo;
+
 /// Built-in wallpaper presets (id -> CSS background).
 export const PRESETS = {
   aurora: "linear-gradient(135deg,#1e3c72,#2a5298 45%,#6dd5ed)",
