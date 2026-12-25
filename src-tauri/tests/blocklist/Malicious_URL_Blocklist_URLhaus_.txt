@@ -1,0 +1,8 @@
+! Title: Malicious URL Blocklist
+! Updated: 2026-08-18T12:11:10Z
+plain.example
+UPPER.example
+1.2.3.4
+host.example/with/path
+xn--mnchen-3ya.example
+münchen.example

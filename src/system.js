@@ -250,7 +250,7 @@ function initShortcuts(toast) {
 }
 
 // ---- updates ---------------------------------------------------------------------
-function ago(secs) {
+export function ago(secs) {
   const d = Math.max(0, Date.now() / 1000 - secs);
   if (d < 90) return "just now";
   if (d < 3600) return `${Math.round(d / 60)} minutes ago`;

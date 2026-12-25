@@ -8,6 +8,13 @@
 //   node tools/blocklist/build.mjs            # standard lists (see SOURCES)
 //   node tools/blocklist/build.mjs --ubo      # + uBlock Origin's own lists (GPLv3)
 //   node tools/blocklist/build.mjs --offline  # reuse tools/blocklist/cache/*.txt
+//   node tools/blocklist/build.mjs --offline --cache DIR --out FILE
+//                                             # lists from DIR, plain JSON lines to
+//                                             # FILE, no notices (converter tests)
+//
+// The app refreshes the lists itself between builds with a Rust port of this
+// conversion, src-tauri/src/blocklist/convert.rs. Same lists in, same bytes
+// out: change both together (the tests there compare them).
 //
 // Rules are grouped into categories the user can toggle separately:
 //   ads         EasyList
@@ -35,7 +42,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const cacheDir = join(here, "cache");
+const option = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : null);
+const cacheDir = option("--cache") || join(here, "cache");
+const testOut = option("--out");
 const outFile = join(here, "../../src-tauri/blocklist/rules.jsonl.br");
 const CHUNK = 50_000;
 
@@ -504,6 +513,10 @@ const meta = {
   sources: used,
 };
 let out = JSON.stringify(meta) + "\n" + chunkLines.join("\n") + "\n";
+if (testOut) {
+  writeFileSync(testOut, out);
+  process.exit(0);
+}
 const br = brotliCompressSync(Buffer.from(out), {
   params: { [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_SIZE_HINT]: out.length },
 });

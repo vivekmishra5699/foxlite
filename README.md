@@ -87,7 +87,11 @@ rest of the system, and the app itself is a ~5 MB binary.
   URLhaus, phishing lists and the EasyList Cookie List compiled into ~180k
   WebKit content-blocker rules (ads & trackers, malware/phishing, cookie
   banners — each toggleable), plus WebKit's pop-up blocker and Safe Browsing
-  warnings.
+  warnings. **The lists stay fresh by themselves**: every three days Foxlite
+  downloads them straight from their publishers (no server of ours, nothing
+  about you sent, never while only private tabs are open), checks them and
+  swaps the rules in open tabs. *Update now* and the off switch are in
+  Settings ▸ Performance.
 - **Memory saver** — background tabs are *hidden* (WebKit throttles them),
   idle ones are put to sleep (page closed, process terminated when nothing
   else shares it) and reload on click; per-tab memory in the tab tooltip and
@@ -420,7 +424,7 @@ src/                          chrome UI + bundled internal pages
   suggest.js / suggest.css    address-bar & home-search suggestion dropdown
   newtab, settings, history, source (.html/.js)   internal pages
   settings.css, layout_settings.js, privacy_settings.js, system.js,
-  webapps_settings.js / webapps.css,
+  blocklist_settings.js, webapps_settings.js / webapps.css,
   agents_settings.js / agents.css                 settings page sections
   icons.js · brands.js        generated: Phosphor icons; Simple Icons marks (loaded lazily)
   fonts/geist.woff2           the interface typeface (subset)
@@ -458,7 +462,12 @@ src-tauri/src/
                               js/ (page helpers, capture scripts)
   cli/                        `foxlite mcp` (MCP over stdio) and `foxlite ctl`: clients of
                               the control socket, run before any GUI
-  menu.rs · commands.rs · url_util.rs · blocklist.rs · watchdog.rs
+  blocklist.rs                the content blocker's rule sets: embedded, stored, fallback
+  blocklist/                  keeping them fresh: refresh.rs (when, checks, files, swap),
+                              fetch.rs (downloads), convert.rs (lists → rules, the twin
+                              of tools/blocklist/build.mjs), text.rs (big buffers whose
+                              memory goes back to the system)
+  menu.rs · commands.rs · url_util.rs · watchdog.rs
   selftest.rs · selftest/ · selftest_privacy.rs   scripted self-tests (debug builds)
 src-tauri/Info.plist          http/https + HTML document types (default-browser choice)
 src-tauri/capabilities/       IPC scopes for the chrome and the internal pages
@@ -501,6 +510,10 @@ tools/agent-tests/            page-helper tests in headless WebKit (saved fixtur
 - **The update check rides the housekeeping tick** — at most one automatic
   request a day, through the system's `NSURLSession`; no thread or timer of
   its own.
+- **So do blocklist updates** — conditional requests every three days, so
+  unchanged lists cost no download; lists are streamed to disk and converted
+  a line at a time on a low-priority thread that ends when it's done. At
+  launch only the first line of the stored rules is read.
 - **Agent control costs nothing off, and next to nothing idle** — off: no
   socket, no thread, nothing in any page. On: one thread blocked in
   `accept`; scripts only in agent tabs, page helpers loaded only when a tool
@@ -634,6 +647,20 @@ Guardrails (from the 2026-08 audit and since — please keep them):
   (WebKit raises if it's dropped) — see `native::run_dialog`.
 - The blocklist is generated, not hand-edited: `npm run blocklist` → commit
   `src-tauri/blocklist/rules.jsonl.br`.
+- `tools/blocklist/build.mjs` and `blocklist/convert.rs` turn the same lists
+  into the same rules, byte for byte. Change them together, then regenerate
+  `src-tauri/tests/blocklist/expected.jsonl` (the command is with the
+  test in `convert.rs` that compares against it).
+- Downloaded lists are untrusted: they pass `refresh.rs`'s checks (header,
+  size, rules per category) or the last good copy is used, and the converter
+  only emits `block`, `css-display-none` and `ignore-previous-rules`, never a
+  rule that matches everything.
+- New rules replace the old ones only once WebKit has compiled *all* of them
+  (compile → store → swap → prune, `refresh::refresh`); until then, and on any
+  failure, the old lists stay attached. An installed web app never refreshes
+  or prunes: it looks up the browser's current set.
+- Blocklist bookkeeping lives in the data folder's `blocklist/state.json`, not
+  in `settings.json`.
 - Chrome and page geometry come only from `layout::geometry` (split panes
   from `panes.rs`, starting at its page area), and only `layout.rs` moves a
   webview. A new layout or overlay is a change there, not frame maths

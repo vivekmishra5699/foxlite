@@ -96,6 +96,9 @@ pub struct Settings {
     pub block_malware: bool,
     /// Hide cookie banners and other consent pop-ups.
     pub block_annoyances: bool,
+    /// Download fresh blocklists every few days (`blocklist/refresh.rs`,
+    /// which keeps its bookkeeping in a file of its own).
+    pub update_blocklists: bool,
     /// Refuse `window.open` pop-ups that aren't user-initiated.
     pub block_popups: bool,
     /// Developer: enable the Web Inspector (⌥⌘I, right-click ▸ Inspect Element).
@@ -188,6 +191,7 @@ impl Default for Settings {
             block_ads: true,
             block_malware: true,
             block_annoyances: true,
+            update_blocklists: true,
             block_popups: true,
             devtools: true,
             user_agent: String::new(),
@@ -1550,6 +1554,14 @@ fn starts_with_ci(haystack: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_from_before_blocklist_updates_turn_them_on() {
+        let s: Settings = serde_json::from_str(r#"{"block_ads":false}"#).unwrap();
+        assert!(s.update_blocklists && !s.block_ads);
+        let s: Settings = serde_json::from_str(r#"{"update_blocklists":false}"#).unwrap();
+        assert!(!s.update_blocklists);
+    }
 
     #[test]
     fn private_downloads_are_never_written() {

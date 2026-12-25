@@ -777,10 +777,10 @@ pub fn menu_action(app: AppHandle, webview: tauri::Webview, id: String) {
     }
 }
 
-/// Rule count + sources of the built-in blocklist (for the settings page).
+/// Rule count + sources of the blocklist in use (for the settings page).
 #[tauri::command]
 pub fn blocklist_info() -> blocklist::Meta {
-    blocklist::meta().clone()
+    blocklist::refresh::current_meta()
 }
 
 #[tauri::command]

@@ -1,0 +1,10 @@
+[Adblock Plus 1.1]
+! CRLF line ends
+||crlf.example^$third-party
+  ||padded.example^  
+site.example##.crlf
+
+||ads.example.com^
+||innercr.example^
+site.example##.a.b
+||last.example^
