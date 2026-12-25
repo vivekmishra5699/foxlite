@@ -98,6 +98,7 @@ pub fn init(app: &AppHandle) {
     );
     native::set_download_hooks(DownloadHooks {
         destination: Box::new(move |_id, url, suggested| destination(&a, url, suggested)),
+        place: Box::new(place),
         started: Box::new(move |id, url, path, store| started(&b, id, url, path, store)),
         finished: Box::new(move |id| finished(&c, id)),
         failed: Box::new(move |id, resumable| failed(&d, id, resumable)),
@@ -183,6 +184,54 @@ fn destination(app: &AppHandle, url: &str, suggested: &str) -> DownloadDest {
     }
 }
 
+/// Downloads that replace a file the owner chose in the save panel: id →
+/// where they are written until complete. WebKit won't write over a file,
+/// and a download that fails must not cost the old one.
+static REPLACING: Mutex<Option<HashMap<u64, PathBuf>>> = Mutex::new(None);
+
+fn replacing() -> std::sync::MutexGuard<'static, Option<HashMap<u64, PathBuf>>> {
+    REPLACING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where download `id`, meant for `path`, is written: there, or — when it
+/// replaces a file — beside it under a name that says so.
+pub(crate) fn place(id: u64, path: PathBuf) -> PathBuf {
+    let (Some(dir), Some(name), true) = (path.parent(), path.file_name(), path.exists()) else {
+        return path;
+    };
+    let temporary = unique_path(dir, &format!("{}.unfinished", name.to_string_lossy()));
+    let before = replacing()
+        .get_or_insert_with(HashMap::new)
+        .insert(id, temporary.clone());
+    if let Some(before) = before {
+        let _ = std::fs::remove_file(before);
+    }
+    temporary
+}
+
+/// Download `id` is complete: put it in the old file's place — or beside it
+/// if that can't be. Returns where it is when that isn't `path`.
+pub(crate) fn put_in_place(id: u64, path: &Path) -> Option<PathBuf> {
+    let temporary = replacing().as_mut()?.remove(&id)?;
+    if std::fs::rename(&temporary, path).is_ok() {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let beside = unique_path(path.parent()?, &name);
+    Some(match std::fs::rename(&temporary, &beside) {
+        Ok(()) => beside,
+        Err(_) => temporary,
+    })
+}
+
+/// Download `id` won't be completed: what there is of it goes.
+fn drop_unfinished(id: u64) {
+    let temporary = replacing().as_mut().and_then(|m| m.remove(&id));
+    if let Some(t) = temporary {
+        let _ = std::fs::remove_file(t);
+    }
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -240,9 +289,19 @@ fn started(app: &AppHandle, id: u64, url: String, path: String, origin: StoreKin
 }
 
 fn finished(app: &AppHandle, id: u64) {
+    let path = store::lock(app)
+        .downloads
+        .iter()
+        .find(|d| d.id == id)
+        .map(|d| PathBuf::from(&d.path));
+    let elsewhere = path.and_then(|p| put_in_place(id, &p));
     forget_login(id);
     let done = update(app, id, |d| {
         d.state = "done".into();
+        if let Some(p) = elsewhere {
+            d.path = p.to_string_lossy().into_owned();
+            d.name = name_of(&d.path);
+        }
         if d.total > 0 {
             d.received = d.total;
         } else if let Ok(meta) = std::fs::metadata(&d.path) {
@@ -256,6 +315,9 @@ fn finished(app: &AppHandle, id: u64) {
 }
 
 fn failed(app: &AppHandle, id: u64, resumable: bool) {
+    if !resumable {
+        drop_unfinished(id);
+    }
     let cancelled = CANCELLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -447,6 +509,7 @@ fn drop_where(app: &AppHandle, gone: impl Fn(&DownloadRecord) -> bool) -> Vec<u6
 fn forget_retry(ids: &[u64]) {
     for id in ids {
         native::forget_resume_data(*id);
+        drop_unfinished(*id);
         forget_login(*id);
     }
 }
@@ -503,6 +566,41 @@ mod tests {
         assert_eq!(unique_path(&dir, "b.txt"), dir.join("b.txt"));
         std::fs::write(dir.join("noext"), "x").unwrap();
         assert_eq!(unique_path(&dir, "noext"), dir.join("noext (1)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_never_costs_the_old_file() {
+        let dir = std::env::temp_dir().join(format!("foxlite-dl-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        let list = dir.join("list.csv");
+        // Nothing there: straight to it.
+        assert_eq!(place(901, list.clone()), list);
+        assert_eq!(put_in_place(901, &list), None);
+        std::fs::write(&list, "old").unwrap();
+        // Failed for good: the old file stays, the rest goes.
+        let t = place(902, list.clone());
+        assert_eq!(t, dir.join("list.csv.unfinished"));
+        std::fs::write(&t, "ne").unwrap();
+        drop_unfinished(902);
+        assert!(read(&list) == "old" && !t.exists());
+        // Complete: swapped.
+        let t = place(903, list.clone());
+        std::fs::write(&t, "new").unwrap();
+        assert_eq!(read(&list), "old");
+        assert_eq!(put_in_place(903, &list), None);
+        assert!(read(&list) == "new" && !t.exists());
+        // Its place can't be taken (a folder): beside it.
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(folder.join("in")).unwrap();
+        let t = place(904, folder.clone());
+        std::fs::write(&t, "file").unwrap();
+        let beside = put_in_place(904, &folder).unwrap();
+        assert_eq!(
+            (beside.clone(), read(&beside)),
+            (dir.join("folder (1)"), "file".into())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

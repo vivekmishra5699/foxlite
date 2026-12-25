@@ -928,9 +928,10 @@
                 <div>
                   <label class="label" for="discard">Sleep idle tabs</label>
                   <div class="desc">
-                    <span>Frees the memory of unused tabs. They reload when you return.</span>
+                    <span>Frees the memory of unused tabs. They come back where you left them.</span>
                     <details class="more">
                       <summary>More</summary>
+                      <p>Pinned and private tabs stay awake. So does a tab in a call, with a download running, or with something typed that wasn't sent.</p>
                       <p>Rest the pointer on a tab to see how much memory it uses.</p>
                     </details>
                   </div>
@@ -942,6 +943,7 @@
                     <option value="5">After 5 minutes</option>
                     <option value="15">After 15 minutes</option>
                     <option value="30">After 30 minutes</option>
+                    <option value="60">After 1 hour</option>
                   </select>
                 </div>
               </div>
@@ -1200,14 +1202,13 @@
                     <span>What Foxlite tells sites it is. Best left on Default.</span>
                     <details class="more">
                       <summary>More</summary>
-                      <p>It is sent to every site. Some serve better pages to Safari or Chrome.</p>
+                      <p>It is sent to every site. Some work only in browsers they know.</p>
                     </details>
                   </div>
                 </div>
                 <div class="ctl">
                   <select id="uapreset">
-                    <option value="">Default (WebKit)</option>
-                    <option value="safari">Safari</option>
+                    <option value="">Default (same as Safari)</option>
                     <option value="chrome">Chrome</option>
                     <option value="firefox">Firefox</option>
                     <option value="mobile">iPhone Safari</option>

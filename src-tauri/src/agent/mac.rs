@@ -158,6 +158,26 @@ unsafe fn world() -> Retained<AnyObject> {
     msg_send![worlds, worldWithName: &*name]
 }
 
+/// `webkit_probe`: `view` counts as the agent tab `label`, or no longer.
+#[cfg(debug_assertions)]
+pub(crate) fn mark_view(view: &WKWebView, label: Option<&str>) {
+    VIEWS.with(|v| {
+        let mut v = v.borrow_mut();
+        match label {
+            Some(label) => v.insert(
+                key(view),
+                ViewInfo {
+                    label: label.to_string(),
+                    view: objc2::rc::Weak::new(view),
+                    owner_session: false,
+                    saved: None,
+                },
+            ),
+            None => v.remove(&key(view)),
+        }
+    });
+}
+
 unsafe fn page_world() -> Retained<AnyObject> {
     msg_send![class!(WKContentWorld), pageWorld]
 }

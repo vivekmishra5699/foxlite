@@ -65,6 +65,10 @@ pub struct Tab {
     /// hidden (`layout.rs`). Not sent to the UI.
     #[serde(skip)]
     pub viewport: Option<(f64, f64)>,
+    /// Asleep: its history and scroll position (`native_page::page_state`),
+    /// for when it wakes. In memory only, and never sent to the UI.
+    #[serde(skip)]
+    pub slept: Option<Vec<u8>>,
     /// `url` is a page a site made up (`url_util::made_up`): address and
     /// title of the last real one before it (see [`Tab::lasting`]). Not sent
     /// to the UI.
@@ -185,6 +189,8 @@ pub struct ClosedTab {
     /// The profile of the window it was in: only that profile's windows
     /// reopen it.
     pub profile: u64,
+    /// `Tab::slept` as it was closed.
+    pub slept: Option<Vec<u8>>,
 }
 
 /// A pop-up window ("Sign in with …"): it isn't one of `windows`, but its
@@ -194,6 +200,7 @@ pub struct Popup {
     pub profile: u64,
     /// Opened by a private tab.
     pub private: bool,
+    pub zoom: f64,
 }
 
 /// Split view: two tabs of one window shown side by side. `left` / `right`
@@ -476,6 +483,7 @@ impl BrowserState {
             page: tab.page.clone(),
             group: tab.group,
             profile,
+            slept: tab.slept.clone(),
         });
         let of_profile = |c: &ClosedTab| c.profile == profile;
         if self
@@ -703,6 +711,7 @@ mod tests {
             group: None,
             agent: None,
             viewport: None,
+            slept: None,
             behind: None,
             first_load: None,
         }

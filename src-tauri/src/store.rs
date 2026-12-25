@@ -108,7 +108,7 @@ pub struct Settings {
     pub block_popups: bool,
     /// Developer: enable the Web Inspector (⌥⌘I, right-click ▸ Inspect Element).
     pub devtools: bool,
-    /// Developer: custom User-Agent string ("" = the WebView's default).
+    /// Developer: custom User-Agent string ("" = Safari's, `user_agent.rs`).
     pub user_agent: String,
     /// Appearance: opaque window instead of the frosted-glass vibrancy (less
     /// GPU/compositing work). Takes effect on the next launch.
@@ -205,7 +205,7 @@ impl Default for Settings {
             wallpaper: Wallpaper::default(),
             startup: "home".into(),
             default_zoom: 1.0,
-            discard_after_min: 5,
+            discard_after_min: 30,
             block_ads: true,
             block_malware: true,
             block_annoyances: true,
@@ -1392,6 +1392,11 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
     // Old default accent → new default (only if the user never changed it).
     if store.settings.accent.eq_ignore_ascii_case(LEGACY_ACCENT) {
         store.settings.accent = DEFAULT_ACCENT.into();
+        migrated = true;
+    }
+    // The "Safari" choice of before is what Default sends now, up to date.
+    if store.settings.user_agent == crate::user_agent::OLD_SAFARI {
+        store.settings.user_agent.clear();
         migrated = true;
     }
     // Migrate an old store that embedded the uploaded wallpaper as a data URL.

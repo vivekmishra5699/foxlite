@@ -109,6 +109,9 @@ impl StoreKind {
 pub struct DownloadHooks {
     /// A download starts: (id, URL, suggested file name) → where it goes.
     pub destination: DownloadDestination,
+    /// The owner chose this path in the save panel: where to write until
+    /// it is complete (`downloads::place`).
+    pub place: Box<dyn Fn(u64, std::path::PathBuf) -> std::path::PathBuf>,
     /// Bytes are on their way to `path`: (id, URL, path, the store of the
     /// tab or pop-up it started in — a private one's is kept off disk).
     pub started: Box<dyn Fn(u64, String, String, StoreKind)>,
@@ -176,6 +179,12 @@ pub struct PageHooks {
     pub reveal_tab: Box<dyn Fn(&str)>,
     /// Context menu "Open Link in Split View": (tab label, URL).
     pub open_link_split: LinkHandler,
+    /// The web view of a sleeping tab (label) is there: give it the page it
+    /// slept with (`tabs::tab_wakes`).
+    pub tab_wakes: Box<dyn Fn(&str)>,
+    /// A tab or pop-up (label) was opened for a file only and shows
+    /// nothing; the file is on its way.
+    pub empty_page: Box<dyn Fn(&str)>,
 }
 
 /// A link for tab (label): (label, URL).
@@ -265,7 +274,10 @@ mod imp {
     /// (the address WebKit gives the view — while something loads, that
     /// one's —, the address of the page on screen).
     pub(crate) fn addresses(view: &WKWebView) -> (String, String) {
-        let url = text(unsafe { view.URL() });
+        let mut url = text(unsafe { view.URL() });
+        if url == crate::native_page::WAKE {
+            url.clear(); // a tab waking up: no address yet
+        }
         let page = if shows_interstitial(view) {
             // It stands for a site's address: its history entry has that.
             unsafe {
@@ -279,7 +291,7 @@ mod imp {
         (url, page)
     }
 
-    fn committed(view: &WKWebView) -> Option<String> {
+    pub(crate) fn committed(view: &WKWebView) -> Option<String> {
         view.respondsToSelector(sel!(_committedURL))
             .then(|| text(unsafe { msg_send![view, _committedURL] }))
     }
@@ -348,6 +360,8 @@ mod imp {
         /// The owner did: the address bar, Reload — or a click or a key in
         /// the page.
         user: bool,
+        /// It brings back a page the tab was on (`comes_back`): no visit.
+        again: bool,
     }
 
     /// A load Foxlite is about to start itself.
@@ -379,6 +393,7 @@ mod imp {
                 to: to.to_string(),
                 by_page: false,
                 user: true,
+                again: false,
             },
         );
     }
@@ -392,6 +407,21 @@ mod imp {
                 to: to.to_string(),
                 by_page: true,
                 user: true,
+                again: false,
+            },
+        );
+    }
+
+    /// The same for a tab that was asleep or closed and goes back to the
+    /// page it was on: the owner was there before, so it is no new visit.
+    pub fn comes_back(label: &str, to: &str) {
+        announce(
+            label,
+            Start {
+                to: to.to_string(),
+                by_page: false,
+                user: true,
+                again: true,
             },
         );
     }
@@ -425,13 +455,15 @@ mod imp {
     /// (HTTPS-first): whoever started that.
     pub(crate) fn repeat_start(label: &str, to: &str) {
         let start = STARTS.with(|s| s.borrow().get(label).cloned());
-        let (by_page, user) = start.map_or((false, true), |s| (s.by_page, s.user));
+        let (by_page, user, again) =
+            start.map_or((false, true, false), |s| (s.by_page, s.user, s.again));
         announce(
             label,
             Start {
                 to: to.to_string(),
                 by_page,
                 user,
+                again,
             },
         );
     }
@@ -465,12 +497,13 @@ mod imp {
             to,
             by_page: true,
             user: user_initiated(action),
+            again: false,
         });
         // (A new tab's first page: somebody opened the tab.)
         let list: Retained<AnyObject> = msg_send![view, backForwardList];
         let current: *mut AnyObject = msg_send![&*list, currentItem];
         OWNERS.with(|o| {
-            if start.user || current.is_null() {
+            if (start.user || current.is_null()) && !start.again {
                 o.borrow_mut().insert(label.clone())
             } else {
                 o.borrow_mut().remove(&label)
@@ -1402,6 +1435,15 @@ mod imp {
     ) {
         if let Some(v) = view.as_ref() {
             crate::agent::mac::note_response(v, response);
+            // "Export CSV": a file to save, even one WebKit could show (it
+            // would take the page's place).
+            if let Some(h) = handler
+                .as_ref()
+                .filter(|_| crate::native_page::to_be_saved(v, response))
+            {
+                h.call((2,)); // WKNavigationResponsePolicyDownload
+                return;
+            }
         }
         match WRY_RESPONSE.get() {
             Some(wry) => wry(this, sel, view, response, handler),
@@ -1496,7 +1538,7 @@ mod imp {
     /// Did the user start this navigation (a real click or key), rather than
     /// a page's script — even one dispatching a click "with ⌘ held"?
     /// WebKit's `_isUserInitiated`; when this WebKit doesn't say, no.
-    unsafe fn user_initiated(action: &WKNavigationAction) -> bool {
+    pub(crate) unsafe fn user_initiated(action: &WKNavigationAction) -> bool {
         action.respondsToSelector(sel!(_isUserInitiated)) && {
             let user: bool = msg_send![action, _isUserInitiated];
             user
@@ -1713,6 +1755,22 @@ mod imp {
         (name as *const NSString).as_ref().map(|n| n.to_string())
     }
 
+    /// A history that was put back (`native_page::restore_in`) has new
+    /// entries. Each page of ours in it will be loaded anew from its own
+    /// address, so that is what it is.
+    pub(crate) unsafe fn name_entries(view: &WKWebView) {
+        let list: Retained<AnyObject> = msg_send![view, backForwardList];
+        let back: Retained<objc2_foundation::NSArray<AnyObject>> = msg_send![&*list, backList];
+        let forward: Retained<objc2_foundation::NSArray<AnyObject>> =
+            msg_send![&*list, forwardList];
+        let current: Option<Retained<AnyObject>> = msg_send![&*list, currentItem];
+        for entry in back.iter().chain(forward.iter()).chain(current) {
+            if let Some(page) = crate::own_pages::page_at(&text(msg_send![&*entry, URL])) {
+                set_maker(&entry, page);
+            }
+        }
+    }
+
     unsafe fn set_maker(entry: &AnyObject, page: &str) {
         objc2::ffi::objc_setAssociatedObject(
             entry as *const AnyObject as *mut AnyObject,
@@ -1820,6 +1878,15 @@ mod imp {
                 h.call((CANCEL,));
                 return;
             }
+            // A tab waking up: its view takes the state it slept with.
+            if crate::native_page::wakes(a) {
+                h.call((CANCEL,));
+                let label = label_of(v).filter(|_| crate::native_page::blank(v));
+                if let (Some(label), Some(hk)) = (label, hooks()) {
+                    (hk.tab_wakes)(&label);
+                }
+                return;
+            }
             // Any web view: Foxlite's own pages only when Foxlite opens them.
             if app_scheme_blocked(v, a) {
                 h.call((CANCEL,));
@@ -1843,6 +1910,30 @@ mod imp {
             }
             if !agent && web_app_link_leaves(v, a) {
                 h.call((CANCEL,));
+                return;
+            }
+            // Back to the answer of a form that WebKit would have to send
+            // once more: an order could be placed twice.
+            if !agent && crate::native_page::sends_again(a) {
+                let label = label_of(v).filter(|_| crate::native_page::blank(v));
+                if let (Some(label), Some(hk)) = (label, hooks()) {
+                    // Only waking up: its address, without the form.
+                    h.call((CANCEL,));
+                    (hk.tab_wakes)(&label);
+                    return;
+                }
+                let h = h.copy();
+                let done = Box::new(move |ok: bool, _: Option<Retained<NSString>>| {
+                    h.call((if ok { ALLOW } else { CANCEL },))
+                });
+                run_dialog(
+                    v,
+                    null_mut(),
+                    null_mut(),
+                    Dialog::SendAgain,
+                    null_mut(),
+                    done,
+                );
                 return;
             }
             // HTTPS-first: a tab's main-frame http:// navigation is retried
@@ -1869,6 +1960,8 @@ mod imp {
         Prompt,
         /// `beforeunload`: "Leave this page?"
         LeavePage,
+        /// Going back would send a form a second time.
+        SendAgain,
     }
 
     /// Show a JavaScript dialog as a sheet on the page's window. `done` runs
@@ -1891,6 +1984,7 @@ mod imp {
                 Dialog::Confirm => "confirm",
                 Dialog::Prompt => "prompt",
                 Dialog::LeavePage => "beforeunload",
+                Dialog::SendAgain => "resend", // (never asked of an agent)
             };
             let text = |p: *mut NSString| p.as_ref().map(|m| m.to_string()).unwrap_or_default();
             let agent_done: Box<dyn FnOnce(bool, Option<String>)> =
@@ -1933,6 +2027,8 @@ mod imp {
         }
         let title = if kind == Dialog::LeavePage {
             "Leave this page?".to_string()
+        } else if kind == Dialog::SendAgain {
+            "Send the form again?".to_string()
         } else if host.is_empty() {
             "This page says".to_string()
         } else {
@@ -1952,6 +2048,13 @@ mod imp {
                 msg_send![&*alert, addButtonWithTitle: ns_string!("Leave Page")];
             let _: *mut AnyObject =
                 msg_send![&*alert, addButtonWithTitle: ns_string!("Stay on Page")];
+        } else if kind == Dialog::SendAgain {
+            let info = "The page you are going back to is the answer to a form. Showing it \
+                        again sends the form once more, which could repeat an order or a payment.";
+            let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(info)];
+            let _: *mut AnyObject =
+                msg_send![&*alert, addButtonWithTitle: ns_string!("Send Again")];
+            let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: ns_string!("Cancel")];
         } else {
             if let Some(m) = message.as_ref() {
                 let _: () = msg_send![&*alert, setInformativeText: m];
@@ -2400,6 +2503,9 @@ mod imp {
         static DL_NEXT: Cell<u64> = const { Cell::new(1) };
         /// id → the data store of the view it started in.
         static DL_STORE: RefCell<HashMap<u64, StoreKind>> = RefCell::new(HashMap::new());
+        /// id → the tab or pop-up it started in, and whether that has never
+        /// shown a page.
+        static DL_FROM: RefCell<HashMap<u64, (String, bool)>> = RefCell::new(HashMap::new());
     }
 
     fn dl_hooks() -> Option<Rc<DownloadHooks>> {
@@ -2478,9 +2584,35 @@ mod imp {
         })
     }
 
+    /// Is a download that started in tab `label` still running?
+    pub fn downloading(label: &str) -> bool {
+        DL_FROM.with(|m| m.borrow().values().any(|(from, _)| from == label))
+    }
+
+    /// Where download `id` goes is settled, or it is `over`: a tab or
+    /// pop-up opened only for it has nothing to show. (Not before: the save
+    /// panel hangs on its window — and a private session ends with its last
+    /// page, the download with it.)
+    fn close_if_empty(id: u64, over: bool) {
+        let private = DL_STORE.with(|s| s.borrow().get(&id).is_some_and(|s| s.private));
+        if private && !over {
+            return;
+        }
+        let empty = DL_FROM.with(|m| {
+            let mut m = m.borrow_mut();
+            let (label, empty) = m.get_mut(&id)?;
+            std::mem::take(empty).then(|| label.clone())
+        });
+        if let (Some(label), Some(hk)) = (empty, hooks()) {
+            (hk.empty_page)(&label);
+        }
+    }
+
     fn forget_download(download: &AnyObject) -> Option<u64> {
         let key = download as *const AnyObject as usize;
         let id = DL_IDS.with(|m| m.borrow_mut().remove(&key))?;
+        close_if_empty(id, true);
+        DL_FROM.with(|m| m.borrow_mut().remove(&id));
         DL_LIVE.with(|m| m.borrow_mut().remove(&id));
         Some(id)
     }
@@ -2564,12 +2696,14 @@ mod imp {
         let deliver = move |path: Option<std::path::PathBuf>| {
             let Some(path) = path else {
                 handler.call((null_mut(),)); // cancels the download
+                close_if_empty(id, true);
                 return;
             };
             let ns = NSString::from_str(&path.to_string_lossy());
             let file: Retained<objc2_foundation::NSURL> =
                 msg_send![class!(NSURL), fileURLWithPath: &*ns];
             handler.call((Retained::as_ptr(&file) as *mut objc2_foundation::NSURL,));
+            close_if_empty(id, false);
         };
         match (hooks.destination)(id, &url, &suggested.to_string()) {
             DownloadDest::Save(path) => {
@@ -2606,13 +2740,15 @@ mod imp {
                             .map(|p| std::path::PathBuf::from(p.to_string()))
                     });
                     let path = path.flatten();
-                    if let (Some(p), Some(h), Some(u)) =
-                        (&path, dl_hooks(), url.borrow_mut().take())
+                    let mut to = path.clone();
+                    if let (Some(p), Some(h), Some(u)) = (path, dl_hooks(), url.borrow_mut().take())
                     {
-                        (h.started)(id, u, p.to_string_lossy().into_owned(), store);
+                        let shown = p.to_string_lossy().into_owned();
+                        to = Some((h.place)(id, p));
+                        (h.started)(id, u, shown, store);
                     }
                     if let Some(deliver) = deliver.take() {
-                        deliver(path);
+                        deliver(to);
                     }
                 });
                 let _: () = msg_send![
@@ -2659,7 +2795,13 @@ mod imp {
             }
         }
         let store = view.as_ref().map(store_kind).unwrap_or_default();
-        adopt_download(download, None, store);
+        let id = adopt_download(download, None, store);
+        if let (Some(id), Some(v)) = (id, view.as_ref()) {
+            if let Some(label) = view_label(v) {
+                let empty = crate::native_page::never_showed(v);
+                DL_FROM.with(|m| m.borrow_mut().insert(id, (label, empty)));
+            }
+        }
     }
 
     /// The web view of tab or pop-up `label` (never another one: a download
@@ -2703,7 +2845,13 @@ mod imp {
             msg_send![class!(NSURL), URLWithString: &*ns];
         let Some(nsurl) = nsurl else { return };
         let request: Retained<AnyObject> = msg_send![class!(NSURLRequest), requestWithURL: &*nsurl];
-        let done = RcBlock::new(move |download: *mut AnyObject| took_over(download, id, store));
+        let from = view_label(view).filter(|_| id.is_none());
+        let done = RcBlock::new(move |download: *mut AnyObject| {
+            let new = took_over(download, id, store);
+            if let (Some(new), Some(from)) = (new, &from) {
+                DL_FROM.with(|m| m.borrow_mut().insert(new, (from.clone(), false)));
+            }
+        });
         let _: () = msg_send![
             view,
             startDownloadUsingRequest: &*request,
@@ -2712,12 +2860,16 @@ mod imp {
     }
 
     /// A download asked for by [`request_download`] or resumed is there.
-    unsafe fn took_over(download: *mut AnyObject, id: Option<u64>, store: StoreKind) {
-        if let (Some(_), Some(id)) = (adopt_download(download, id, store), id) {
-            if let Some(h) = dl_hooks() {
-                (h.resumed)(id);
-            }
+    unsafe fn took_over(
+        download: *mut AnyObject,
+        id: Option<u64>,
+        store: StoreKind,
+    ) -> Option<u64> {
+        let adopted = adopt_download(download, id, store)?;
+        if let (Some(id), Some(h)) = (id, dl_hooks()) {
+            (h.resumed)(id);
         }
+        Some(adopted)
     }
 
     /// Retry download `id`: resume where it stopped when WebKit kept resume
@@ -2966,7 +3118,7 @@ mod imp {
     }
 
     /// Take over wry's download handling on its navigation-delegate class.
-    unsafe fn install_download_hooks(nav_class: *mut AnyClass) {
+    pub(crate) unsafe fn install_download_hooks(nav_class: *mut AnyClass) {
         for sel in [
             sel!(webView:navigationAction:didBecomeDownload:),
             sel!(webView:navigationResponse:didBecomeDownload:),
@@ -3475,6 +3627,17 @@ mod imp {
         );
     }
 
+    /// The User-Agent WebKit gives this view when nobody chose one ("" if it
+    /// doesn't say).
+    pub(crate) unsafe fn own_user_agent(view: &WKWebView) -> String {
+        let answers: bool = msg_send![view, respondsToSelector: sel!(_userAgent)];
+        if !answers {
+            return String::new();
+        }
+        let ua: Option<Retained<NSString>> = msg_send![view, _userAgent];
+        ua.map(|s| s.to_string()).unwrap_or_default()
+    }
+
     /// Install the page hooks, once, on the main thread. `webview` is any
     /// wry webview (the chrome): its delegates tell us wry's classes — their
     /// runtime names embed wry's module path and version, so looking them up
@@ -3486,9 +3649,11 @@ mod imp {
         if WRY_POLICY.get().is_some() {
             return; // already installed (a second swizzle would recurse)
         }
-        HOOKS.with(|h| *h.borrow_mut() = Some(Rc::new(page_hooks)));
+        set_page_hooks(page_hooks);
         with_view(webview, |view| unsafe {
+            crate::user_agent::learn(&own_user_agent(view));
             install_menu_hook(view);
+            crate::native_page::install_view_methods(view);
             let ui: *mut AnyObject = msg_send![view, UIDelegate];
             let nav: *mut AnyObject = msg_send![view, navigationDelegate];
             match ui.as_ref() {
@@ -3501,16 +3666,8 @@ mod imp {
                     nav.class() as *const AnyClass as *mut AnyClass
                 );
             }
-            // Agent tabs' document responses (status codes for `network`).
-            let response = nav.as_ref().and_then(|nav| {
-                nav.class().instance_method(
-                    sel!(webView:decidePolicyForNavigationResponse:decisionHandler:),
-                )
-            });
-            if let Some(m) = response {
-                let ours = std::mem::transmute::<ResponseImp, Imp>(decide_response as ResponseImp);
-                let wry = m.set_implementation(ours);
-                let _ = WRY_RESPONSE.set(std::mem::transmute::<Imp, ResponseImp>(wry));
+            if let Some(nav) = nav.as_ref() {
+                guard_responses(nav.class());
             }
             match nav.as_ref().map(|nav| nav.class()) {
                 Some(class) if guard_navigations(class) => crate::dbg_log!(
@@ -3520,6 +3677,24 @@ mod imp {
                 _ => crate::dbg_log!("page hooks: no navigation-policy method to wrap"),
             }
         });
+    }
+
+    pub(crate) fn set_page_hooks(page_hooks: PageHooks) {
+        HOOKS.with(|h| *h.borrow_mut() = Some(Rc::new(page_hooks)));
+    }
+
+    /// Put `decide_response` in front of the response policy of `class`
+    /// (as [`guard_navigations`]).
+    ///
+    /// # Safety
+    /// `class` is a live navigation delegate's; nothing was wrapped yet.
+    pub(crate) unsafe fn guard_responses(class: &AnyClass) {
+        let method = sel!(webView:decidePolicyForNavigationResponse:decisionHandler:);
+        if let Some(m) = class.instance_method(method) {
+            let ours = std::mem::transmute::<ResponseImp, Imp>(decide_response as ResponseImp);
+            let wry = m.set_implementation(ours);
+            let _ = WRY_RESPONSE.set(std::mem::transmute::<Imp, ResponseImp>(wry));
+        }
     }
 
     /// Put `decide_policy` in front of the navigation policy of `class`,
@@ -3656,6 +3831,7 @@ mod imp {
             "page hooks: file chooser wrapped (wry had one: {})",
             WRY_OPEN_PANEL.get().is_some()
         );
+        crate::native_page::install_ui_methods(cls);
     }
 
     /// Trackpad niceties every Mac browser has: two-finger swipe for
@@ -4044,11 +4220,15 @@ mod imp {
 
     pub fn go_forward(webview: &Webview) -> bool {
         let label = webview.label().to_string();
-        with_view(webview, move |v| unsafe {
-            owner_goes_to_item(&label, v, sel!(forwardItem));
-            let _ = v.goForward();
-        });
+        with_view(webview, move |v| go_forward_in(v, &label));
         true
+    }
+
+    pub(crate) fn go_forward_in(view: &WKWebView, label: &str) {
+        unsafe {
+            owner_goes_to_item(label, view, sel!(forwardItem));
+            let _ = view.goForward();
+        }
     }
 
     pub fn stop_loading(webview: &Webview) -> bool {
@@ -4067,6 +4247,7 @@ mod imp {
 
     /// Change the User-Agent of a live webview ("" restores the default).
     pub fn set_user_agent(webview: &Webview, ua: String) {
+        let ua = crate::user_agent::or_default(&ua);
         with_view(webview, move |v| unsafe {
             let ns = (!ua.is_empty()).then(|| NSString::from_str(&ua));
             v.setCustomUserAgent(ns.as_deref());
@@ -4564,6 +4745,9 @@ mod imp {
 
     pub fn observe_nav(_webview: &Webview, _handler: NavHandler) {}
     pub fn install_page_hooks(_webview: &Webview, _hooks: PageHooks) {}
+    pub fn downloading(_label: &str) -> bool {
+        false
+    }
     pub fn enable_page_gestures(_webview: &Webview) {}
     pub fn clipboard_text() -> Option<String> {
         None
@@ -4715,6 +4899,7 @@ mod imp {
     }
     pub fn owner_goes(_label: &str, _to: &str) {}
     pub fn owner_follows(_label: &str, _to: &str) {}
+    pub fn comes_back(_label: &str, _to: &str) {}
     /// (Nothing tells there whose doing a load was.)
     pub fn owner_arrived(_label: &str) -> bool {
         true

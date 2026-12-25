@@ -38,6 +38,7 @@ mod incoming;
 mod layout;
 mod menu;
 mod native;
+mod native_page;
 mod native_panel;
 mod native_privacy;
 mod native_split;
@@ -63,6 +64,7 @@ mod toolbar;
 mod translate;
 mod update;
 mod url_util;
+mod user_agent;
 mod watchdog;
 mod webapp;
 #[cfg(all(debug_assertions, target_os = "macos"))]
@@ -456,6 +458,8 @@ pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
     let elsewhere_app = handle.clone();
     let reveal_app = handle.clone();
     let split_app = handle.clone();
+    let wakes_app = handle.clone();
+    let empty_app = handle.clone();
     // Per-site blocking: asked for every page a tab or pop-up loads.
     let blocking_app = handle.clone();
     native_privacy::set_blocking_lookup(Box::new(move |host, private| {
@@ -506,6 +510,8 @@ pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
                 });
             }),
             reveal_tab: Box::new(move |label| tabs::reveal(&reveal_app, label)),
+            tab_wakes: Box::new(move |label| tabs::tab_wakes(&wakes_app, label)),
+            empty_page: Box::new(move |label| tabs::close_empty(&empty_app, label)),
             open_link_split: Box::new(move |label, url| {
                 let Ok(url) = url::Url::parse(&url) else {
                     return;

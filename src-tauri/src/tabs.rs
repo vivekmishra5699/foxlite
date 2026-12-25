@@ -11,6 +11,7 @@
 //! (KVO URL/back/forward, title, load start/finish, favicon…) landed in the
 //! meantime.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -25,6 +26,8 @@ use crate::blocklist;
 use crate::layout;
 use crate::menu;
 use crate::native::{self, NavState};
+use crate::native_page;
+use crate::page_world;
 use crate::state::{self, label_for, Tab, SOURCE_CAP};
 use crate::store::{
     self, BookmarkView, Dirty, SessionGroup, SessionSplit, SessionTab, SessionWindow, Settings,
@@ -296,6 +299,7 @@ fn new_tab_record(default_zoom: f64, id: usize, url: String, page: String, incog
         group: None,
         agent: None,
         viewport: None,
+        slept: None,
         behind: None,
     }
 }
@@ -347,12 +351,18 @@ fn register_tab_with(
 ) -> Option<usize> {
     let default_zoom = store::lock(app).settings.default_zoom;
     let zoom = crate::sites::zoom_for(app, &url, incognito).unwrap_or(default_zoom);
-    let record = !url.is_empty() && !incognito;
+    // (One that was closed comes back: no visit.)
+    let reopened = REOPENING.with(Cell::take);
+    let record = !url.is_empty() && !incognito && reopened.is_none();
     let mut state = state::lock(app);
     let id = state.allocate_id();
     let w = state.win_mut(win)?;
     let profile = w.profile;
     let mut tab = new_tab_record(zoom, id, url, page, incognito);
+    if let Some(slept) = reopened {
+        native::comes_back(&tab.label(), &tab.url);
+        tab.slept = slept;
+    }
     tab.opener = place.opener;
     if place.activate {
         w.deactivate_current(); // the tab being backgrounded starts its idle clock
@@ -475,6 +485,9 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         let agent = tab.agent.is_some();
         let target = if agent {
             WebviewUrl::External("about:blank".parse().expect("about:blank parses"))
+        } else if tab.slept.is_some() {
+            // Its history first, which brings the page (`tab_wakes`).
+            WebviewUrl::External(native_page::WAKE.parse().expect("WAKE parses"))
         } else {
             let url = with_login.as_ref().unwrap_or(&tab.url);
             target_for(url, &tab.page, tab.incognito)
@@ -495,7 +508,7 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         let s = store::lock(app);
         (
             s.settings.devtools,
-            s.settings.user_agent.clone(),
+            crate::user_agent::or_default(&s.settings.user_agent),
             crate::windows::reduce_transparency(&s.settings),
         )
     };
@@ -534,7 +547,12 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
                 }
                 return NewWindowResponse::Deny;
             }
-            if features.size().is_some() && matches!(url.scheme(), "http" | "https" | "about") {
+            // (So does a blank one or a `blob:` that the owner's click
+            // opened. Foxlite's own pages open no windows: one would be
+            // on their address.)
+            let (sized, by_owner) = (features.size().is_some(), native_page::opened_by_owner());
+            let ours = crate::own_pages::shown(&label_for(id)).is_some();
+            if !ours && native_page::keeps_opener(&url, sized, by_owner) {
                 return match open_popup(&nw_app, &url, features, incognito, id, profile) {
                     Some(window) => NewWindowResponse::Create { window },
                     None => NewWindowResponse::Deny,
@@ -553,6 +571,11 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         // our manager (`downloads.rs` / `native.rs`), so this never runs.
         .on_download(|_webview, _event| true)
         .devtools(devtools);
+    if !agent_tab {
+        // Files, text and links dropped on a page are the page's (Tauri's
+        // own handler takes every drop, and nothing here uses it).
+        builder = builder.disable_drag_drop_handler();
+    }
     if incognito {
         builder = builder.incognito(true);
     } else if let (Some(store), false) = (store_id, agent_tab) {
@@ -1686,6 +1709,9 @@ pub const POPUP_PREFIX: &str = "popup-";
 /// Smallest page area of a pop-up: its title bar has to have room.
 const POPUP_MIN: (f64, f64) = (380.0, 160.0);
 
+/// Page area of one whose page asked for no size.
+const POPUP_SIZE: (f64, f64) = (960.0, 720.0);
+
 static POPUP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Build the pop-up window WebKit asked for (see `build_tab`'s new-window
@@ -1704,7 +1730,7 @@ fn open_popup(
         "{POPUP_PREFIX}{}",
         POPUP_SEQ.fetch_add(1, Ordering::Relaxed)
     );
-    let user_agent = store::lock(app).settings.user_agent.clone();
+    let user_agent = crate::user_agent::or_default(&store::lock(app).settings.user_agent);
     let link_app = app.clone();
     let commit_label = label.clone();
     let load_app = app.clone();
@@ -1737,6 +1763,9 @@ fn open_popup(
         let finished = matches!(payload.event(), PageLoadEvent::Finished);
         crate::passwords::on_load(&load_app, &commit_label, finished);
     })
+    // As in tabs (`build_tab`): downloads are our manager's, drops the page's.
+    .on_download(|_webview, _event| true)
+    .disable_drag_drop_handler()
     // Links a pop-up opens in turn become tabs in a window of its profile.
     .on_new_window(move |url, _features| {
         if matches!(url.scheme(), "http" | "https") {
@@ -1751,13 +1780,12 @@ fn open_popup(
     // Never too small to read there whose page it is.
     let (min_w, min_h) = POPUP_MIN;
     builder = builder.min_inner_size(min_w, min_h);
-    if let Some(s) = size {
-        builder = builder.inner_size(s.width.max(min_w), s.height.max(min_h));
-    }
+    let (w, h) = size.map_or(POPUP_SIZE, |s| (s.width, s.height));
+    builder = builder.inner_size(w.max(min_w), h.max(min_h));
     if !user_agent.is_empty() {
         builder = builder.user_agent(&user_agent);
     }
-    match builder.build() {
+    match native_page::making_popup(|| builder.build()) {
         Ok(window) => {
             crate::dbg_log!("opened pop-up {label} for {url}");
             state::lock(app).popups.insert(
@@ -1765,6 +1793,7 @@ fn open_popup(
                 state::Popup {
                     profile,
                     private: incognito,
+                    zoom: 1.0,
                 },
             );
             // Hooks that work per web view (HTTPS-first, permissions) know
@@ -1801,6 +1830,10 @@ fn focused_popup(app: &AppHandle) -> Option<(String, tauri::WebviewWindow)> {
     app.webview_windows().into_iter().find(|(label, window)| {
         label.starts_with(POPUP_PREFIX) && window.is_focused().unwrap_or(false)
     })
+}
+
+pub fn popup_in_front(app: &AppHandle) -> bool {
+    focused_popup(app).is_some()
 }
 
 /// ⌘W while a pop-up is the front window closes the pop-up, not a tab.
@@ -2168,10 +2201,18 @@ fn teardown_webview(app: &AppHandle, id: usize, external: bool, incognito: bool)
     }
 }
 
+/// May the memory saver take tab `t` at all? Not a private one (its session
+/// would be lost), nor a pinned one (kept open on purpose), nor a page a
+/// site made up (it couldn't be loaded again). What only its page knows is
+/// asked right before (`discard_tabs`).
+fn may_sleep(t: &Tab) -> bool {
+    !t.incognito && !t.discarded && !t.pinned && !url_util::made_up(&t.url)
+}
+
 /// Memory saver: free background tabs idle longer than the configured threshold
 /// by closing their webview (and terminating its WebContent process when
-/// safe). The tab reloads when re-selected. Active, incognito (their session
-/// would be lost), and already-discarded tabs are never discarded.
+/// safe). The tab comes back as it was when re-selected: page, history and
+/// scroll position.
 pub fn discard_idle(app: &AppHandle) {
     let threshold_min = store::lock(app).settings.discard_after_min;
     if threshold_min == 0 {
@@ -2183,9 +2224,7 @@ pub fn discard_idle(app: &AppHandle) {
         let state = state::lock(app);
         state
             .all_tabs()
-            .filter(|t| !state.is_shown(t.id) && !t.incognito && !t.discarded && !t.audible)
-            // A made-up page couldn't be loaded again.
-            .filter(|t| !url_util::made_up(&t.url))
+            .filter(|t| !state.is_shown(t.id) && may_sleep(t) && !t.audible)
             .filter(|t| {
                 t.last_active
                     .is_some_and(|la| now.duration_since(la) >= threshold)
@@ -2205,8 +2244,7 @@ pub fn discard_all_background(app: &AppHandle) {
         let state = state::lock(app);
         state
             .all_tabs()
-            .filter(|t| !state.is_shown(t.id) && !t.incognito && !t.discarded)
-            .filter(|t| !url_util::made_up(&t.url))
+            .filter(|t| !state.is_shown(t.id) && may_sleep(t))
             .filter(|t| t.agent.is_none() || !crate::agent::busy(t.id))
             .map(|t| t.id)
             .collect()
@@ -2214,31 +2252,139 @@ pub fn discard_all_background(app: &AppHandle) {
     discard_tabs(app, &ids);
 }
 
+/// Tabs whose page was asked `page_world::unsent` and hasn't answered.
+static ASKED: std::sync::Mutex<Option<HashSet<usize>>> = std::sync::Mutex::new(None);
+
+fn asked() -> std::sync::MutexGuard<'static, Option<HashSet<usize>>> {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Put background tabs to sleep — not one that is in a call, has a download
+/// running, or has something typed in it that wasn't sent.
 fn discard_tabs(app: &AppHandle, ids: &[usize]) {
-    if ids.is_empty() {
-        return;
-    }
-    for id in ids {
-        // Mark first so a concurrent process-sharing check sees it as gone.
-        let (external, ephemeral) = {
-            let mut state = state::lock(app);
-            let Some(tab) = state.tab_mut(*id) else {
-                continue;
-            };
-            tab.discarded = true;
-            tab.loading = false;
-            tab.can_back = false;
-            tab.can_forward = false;
-            tab.audible = false;
-            tab.progress = 0.0;
-            tab.reader = "";
-            (!tab.is_internal(), tab.ephemeral())
+    for id in ids.iter().copied() {
+        let label = label_for(id);
+        let view = app.get_webview(&label);
+        let (Some(view), false) = (view, label.starts_with(state::AGENT_LABEL_PREFIX)) else {
+            sleep(app, id); // (an agent's pages hold nothing of the owner's)
+            continue;
         };
-        // (Private tabs are never discarded — see the callers' filters; an
-        // agent's temporary store is wiped like theirs.)
-        teardown_webview(app, *id, external, ephemeral);
+        if native::downloading(&label) || native_page::capturing(&view) {
+            continue;
+        }
+        if !asked().get_or_insert_with(HashSet::new).insert(id) {
+            continue; // still waiting for its answer
+        }
+        // Nothing typed: the answer is there before this returns.
+        let now = std::sync::Arc::new(AtomicBool::new(true));
+        let (h, at_once) = (app.clone(), now.clone());
+        page_world::unsent(
+            &view,
+            Box::new(move |unsent| {
+                asked().as_mut().map(|s| s.remove(&id));
+                if unsent {
+                    crate::dbg_log!("tab {id} stays awake: something typed wasn't sent");
+                } else if at_once.load(Ordering::SeqCst) {
+                    sleep(&h, id);
+                } else {
+                    // Inside WebKit's callout, and time has passed.
+                    defer_main(&h, move |app| {
+                        let still = {
+                            let state = state::lock(app);
+                            state
+                                .tab(id)
+                                .is_some_and(|t| !state.is_shown(id) && may_sleep(t))
+                        };
+                        if still {
+                            sleep(app, id);
+                        }
+                    });
+                }
+            }),
+        );
+        now.store(false, Ordering::SeqCst);
     }
+}
+
+/// Free tab `id`'s page, keeping what it takes to bring it back.
+fn sleep(app: &AppHandle, id: usize) {
+    let slept = keep_state(app, id);
+    // Mark first so a concurrent process-sharing check sees it as gone.
+    let (external, ephemeral) = {
+        let mut state = state::lock(app);
+        let Some(tab) = state.tab_mut(id) else {
+            return;
+        };
+        tab.discarded = true;
+        tab.slept = slept;
+        tab.loading = false;
+        tab.can_back = false;
+        tab.can_forward = false;
+        tab.audible = false;
+        tab.progress = 0.0;
+        tab.reader = "";
+        (!tab.is_internal(), tab.ephemeral())
+    };
+    // (Private tabs are never discarded — see `may_sleep`; an agent's
+    // temporary store is wiped like theirs.)
+    teardown_webview(app, id, external, ephemeral);
     emit_current(app);
+}
+
+/// History and scroll position of the owner's tab `id`, about to lose its
+/// web view. A private tab's are never kept, nor a made-up page's (it is
+/// gone with its site's tab).
+fn keep_state(app: &AppHandle, id: usize) -> Option<Vec<u8>> {
+    let wanted = state::lock(app)
+        .tab(id)
+        .is_some_and(|t| t.owners() && !t.discarded && !url_util::made_up(&t.url));
+    let view = app.get_webview(&label_for(id)).filter(|_| wanted)?;
+    native_page::page_state(&view)
+}
+
+/// The web view of tab `label`, which was asleep, is there (`WAKE`): it
+/// takes its history back, which loads the page it was on. Without one — or
+/// when that page can only be had by sending a form again — it loads the
+/// address.
+pub fn tab_wakes(app: &AppHandle, label: &str) {
+    let Some(id) = id_of_label(app, label) else {
+        return;
+    };
+    defer_main(app, move |app| {
+        let Some(view) = app.get_webview(&label_for(id)) else {
+            return;
+        };
+        let (slept, url, page) = {
+            let mut state = state::lock(app);
+            let Some(t) = state.tab_mut(id) else {
+                return;
+            };
+            (t.slept.take(), t.url.clone(), t.page.clone())
+        };
+        if slept.is_some_and(|s| native_page::restore(&view, s)) {
+            return;
+        }
+        let url = if url.is_empty() {
+            let base = app
+                .get_webview(&focused_chrome_label(app))
+                .and_then(|c| native::page_url(&c));
+            let page = if page.is_empty() {
+                url_util::NEW_TAB_PAGE
+            } else {
+                &page
+            };
+            base.and_then(|b| b.join(page).ok())
+        } else {
+            Url::parse(&url).ok()
+        };
+        if let Some(url) = url {
+            if url_util::is_app_scheme(url.scheme()) {
+                native::expect_app_load(view.label(), &url);
+            }
+            native::comes_back(view.label(), url.as_str());
+            let _ = view.navigate(url);
+        }
+    });
 }
 
 /// Close the active tab (used by the menu's Close Tab item).
@@ -2397,6 +2543,50 @@ pub fn open_link_elsewhere(app: &AppHandle, opener_label: &str, url: Url, privat
 /// `teardown_webview`). A window that loses its last tab closes — unless it
 /// is the only window, which gets a fresh home tab instead.
 pub fn close_tab_now(app: &AppHandle, id: usize) {
+    close_tab_as(app, id, true);
+}
+
+/// The tab or pop-up `label` was opened for a file only (`native::
+/// did_become_download`): it never had a page, so it goes, and the page the
+/// link was on is back in front.
+pub fn close_empty(app: &AppHandle, label: &str) {
+    let label = label.to_string();
+    defer_main(app, move |app| {
+        if label.starts_with(POPUP_PREFIX) {
+            if let Some(window) = app.get_webview_window(&label) {
+                let _ = window.close();
+            }
+            return;
+        }
+        let Some(id) = id_of_label(app, &label) else {
+            return;
+        };
+        // An installed web app's only page: closing it would end the app.
+        let (opener, last) = {
+            let state = state::lock(app);
+            let Some(w) = state.windows.iter().find(|w| w.index_of(id).is_some()) else {
+                return;
+            };
+            let front = w.active_tab().is_some_and(|t| t.id == id);
+            let opener = w.tab(id).and_then(|t| t.opener);
+            (
+                opener.filter(|o| front && w.index_of(*o).is_some()),
+                w.tabs.len() == 1,
+            )
+        };
+        if last && crate::webapp::active() {
+            return;
+        }
+        if let Some(opener) = opener {
+            select_tab(app, opener);
+        }
+        close_tab_as(app, id, false);
+    });
+}
+
+/// `remember`: Reopen Closed Tab can bring it back.
+fn close_tab_as(app: &AppHandle, id: usize, remember: bool) {
+    let slept = if remember { keep_state(app, id) } else { None };
     let closed = {
         let mut state = state::lock(app);
         let windows = state.windows.len();
@@ -2413,8 +2603,13 @@ pub fn close_tab_now(app: &AppHandle, id: usize) {
             was_active,
             windows > 1,
         );
-        tab.map(|tab| {
-            state.remember_closed(&tab, profile);
+        tab.map(|mut tab| {
+            if slept.is_some() {
+                tab.slept = slept; // (one closed asleep has its own)
+            }
+            if remember {
+                state.remember_closed(&tab, profile);
+            }
             (tab.discarded, !tab.is_internal(), tab.ephemeral(), info)
         })
     };
@@ -2509,7 +2704,7 @@ pub fn wake(app: &AppHandle, id: usize) {
     emit_current(app);
 }
 
-/// Rebuild an asleep tab's webview (it reloads its page). Leaves it asleep
+/// Rebuild an asleep tab's webview (it goes back to its page). Leaves it asleep
 /// when that fails.
 fn revive_tab(app: &AppHandle, id: usize) {
     let revive = {
@@ -2518,6 +2713,9 @@ fn revive_tab(app: &AppHandle, id: usize) {
             Some(t) if t.discarded => {
                 t.discarded = false;
                 t.loading = true;
+                if t.agent.is_none() {
+                    native::comes_back(&t.label(), &t.url);
+                }
                 true
             }
             _ => false,
@@ -2566,6 +2764,27 @@ pub fn toggle_muted(app: &AppHandle, id: usize) {
     emit_current(app);
 }
 
+thread_local! {
+    /// The next tab registered is one being reopened, with this history.
+    static REOPENING: Cell<Option<Option<Vec<u8>>>> = const { Cell::new(None) };
+}
+
+/// `REOPENING` for as long as this lives (it may switch to a tab instead).
+struct Reopening;
+
+impl Reopening {
+    fn new(slept: Option<Vec<u8>>) -> Self {
+        REOPENING.with(|r| r.set(Some(slept)));
+        Reopening
+    }
+}
+
+impl Drop for Reopening {
+    fn drop(&mut self) {
+        REOPENING.with(|r| r.set(None));
+    }
+}
+
 /// Reopen the tab most recently closed in the focused window's profile
 /// (⌘⇧T) — back into its group when that group is still open in the focused
 /// window (at its end).
@@ -2583,6 +2802,7 @@ pub fn reopen_closed(app: &AppHandle) {
             .focused()
             .and_then(|w| w.group_members(g).last().copied())
     });
+    let _reopening = Reopening::new(closed.slept);
     if let Some(last) = last_of_group {
         let url = Url::parse(&closed.url)
             .map(|u| u.to_string())
@@ -2674,7 +2894,7 @@ pub fn run_js_active(app: &AppHandle, js: &str) {
 }
 
 pub fn go_back(app: &AppHandle) {
-    with_active(app, |v| {
+    with_front(app, |v| {
         if !native::go_back(v) {
             let _ = v.eval("history.back()");
         }
@@ -2682,7 +2902,7 @@ pub fn go_back(app: &AppHandle) {
 }
 
 pub fn go_forward(app: &AppHandle) {
-    with_active(app, |v| {
+    with_front(app, |v| {
         if !native::go_forward(v) {
             let _ = v.eval("history.forward()");
         }
@@ -2690,14 +2910,14 @@ pub fn go_forward(app: &AppHandle) {
 }
 
 pub fn reload(app: &AppHandle) {
-    with_active(app, |v| {
+    with_front(app, |v| {
         native::owner_reloads(v);
         let _ = v.reload();
     });
 }
 
 pub fn stop_loading(app: &AppHandle) {
-    with_active(app, |v| {
+    with_front(app, |v| {
         if !native::stop_loading(v) {
             let _ = v.eval("window.stop()");
         }
@@ -2705,13 +2925,13 @@ pub fn stop_loading(app: &AppHandle) {
 }
 
 pub fn print_active(app: &AppHandle) {
-    with_active(app, |v| {
+    with_front(app, |v| {
         let _ = v.print();
     });
 }
 
 pub fn reload_ignoring_cache(app: &AppHandle) {
-    with_active(app, |v| {
+    with_front(app, |v| {
         if !native::reload_from_origin(v) {
             let _ = v.eval("location.reload(true)");
         }
@@ -2794,6 +3014,14 @@ pub(crate) fn tab_webviews(app: &AppHandle) -> Vec<tauri::Webview> {
         .filter(|(label, _)| state::is_tab_label(label))
         .map(|(_, v)| v)
         .collect()
+}
+
+/// The page the keys go to: the front pop-up's, else the active tab's.
+fn with_front(app: &AppHandle, f: impl FnOnce(&tauri::Webview)) {
+    match focused_popup(app) {
+        Some((_, window)) => f(window.as_ref()),
+        None => with_active(app, f),
+    }
 }
 
 fn with_active(app: &AppHandle, f: impl FnOnce(&tauri::Webview)) {
@@ -2885,22 +3113,37 @@ fn active_view(app: &AppHandle) -> Option<tauri::Webview> {
     app.get_webview(&label)
 }
 
+/// A zoom level as it is kept: whole percents, within what WebKit does well.
+fn zoom_step(zoom: f64) -> f64 {
+    ((zoom * 100.0).round() / 100.0).clamp(0.3, 3.0)
+}
+
 /// Zoom the focused window's active page: `reset` goes back to the default
 /// zoom, otherwise add `delta` (clamped). The level is remembered for the
 /// site and applied to every open tab of that site, like other browsers.
 pub fn zoom_active(app: &AppHandle, delta: f64, reset: bool) {
+    // A pop-up in front has its own level, for as long as it is open.
+    if let Some((label, window)) = focused_popup(app) {
+        let zoom = state::lock(app).popups.get_mut(&label).map(|p| {
+            p.zoom = zoom_step(if reset { 1.0 } else { p.zoom + delta });
+            p.zoom
+        });
+        if let Some(zoom) = zoom {
+            let _ = window.set_zoom(zoom);
+        }
+        return;
+    }
     let default_zoom = store::lock(app).settings.default_zoom;
     let found = {
         let mut state = state::lock(app);
         state.focused_mut().and_then(|w| {
             let i = w.active;
             w.tabs.get_mut(i).map(|tab| {
-                tab.zoom = if reset {
+                tab.zoom = zoom_step(if reset {
                     default_zoom
                 } else {
-                    ((tab.zoom + delta) * 100.0).round() / 100.0
-                }
-                .clamp(0.3, 3.0);
+                    tab.zoom + delta
+                });
                 (tab.id, tab.url.clone(), tab.zoom, tab.incognito)
             })
         })
@@ -3179,6 +3422,32 @@ mod tests {
         assert!(!opens_private(None, None, Some(false)));
         // Nothing known: a normal tab.
         assert!(!opens_private(None, None, None));
+    }
+
+    #[test]
+    fn what_the_memory_saver_leaves_alone() {
+        let mut t = Tab::for_test(1);
+        t.url = "https://example.org/".into();
+        assert!(may_sleep(&t));
+        t.pinned = true;
+        assert!(!may_sleep(&t));
+        t.pinned = false;
+        t.incognito = true;
+        assert!(!may_sleep(&t));
+        t.incognito = false;
+        t.discarded = true;
+        assert!(!may_sleep(&t));
+        t.discarded = false;
+        t.url = "blob:https://example.org/1-2".into();
+        assert!(!may_sleep(&t));
+    }
+
+    #[test]
+    fn zoom_stays_in_whole_percents_and_within_bounds() {
+        assert_eq!(zoom_step(1.0 + 0.1), 1.1);
+        assert_eq!(zoom_step(1.1 + 0.1 + 0.1), 1.3);
+        assert_eq!(zoom_step(0.1), 0.3);
+        assert_eq!(zoom_step(9.0), 3.0);
     }
 
     #[test]

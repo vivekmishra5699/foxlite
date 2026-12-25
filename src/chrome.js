@@ -538,7 +538,7 @@ function updateTabEl(rec, tab, active) {
   const label = tabLabel(tab);
   if (title.textContent !== label) title.textContent = label;
   const page = tab.url ? `${label}\n${tab.url.slice(0, 300)}` : label;
-  const where = tab.discarded ? `${page}\nAsleep to save memory — click to load it again` : page;
+  const where = tab.discarded ? `${page}\nAsleep to save memory. Click to bring it back where you left it.` : page;
   const tip = tab.agent ? `${tab.agent.name} (agent) — ${where}` : where;
   if (el.getAttribute("aria-label") !== label) el.setAttribute("aria-label", label);
   if (el.dataset.tip !== tip) {

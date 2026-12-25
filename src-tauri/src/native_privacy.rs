@@ -489,8 +489,13 @@ mod imp {
     const FINGERPRINTING_PROTECTIONS: usize = 1 << 6;
 
     fn macos_major() -> u32 {
-        static MAJOR: OnceLock<u32> = OnceLock::new();
-        *MAJOR.get_or_init(|| {
+        macos_version().0
+    }
+
+    /// The macOS version, major and minor (0.0 if it can't be read).
+    pub fn macos_version() -> (u32, u32) {
+        static VERSION: OnceLock<(u32, u32)> = OnceLock::new();
+        *VERSION.get_or_init(|| {
             let mut buf = [0u8; 32];
             let mut len = buf.len();
             let rc = unsafe {
@@ -503,12 +508,11 @@ mod imp {
                 )
             };
             if rc != 0 {
-                return 0;
+                return (0, 0);
             }
-            std::str::from_utf8(&buf[..len.saturating_sub(1)])
-                .ok()
-                .and_then(|s| s.split('.').next()?.parse().ok())
-                .unwrap_or(0)
+            let text = std::str::from_utf8(&buf[..len.saturating_sub(1)]).unwrap_or("");
+            let mut parts = text.split('.').map(|n| n.parse().unwrap_or(0));
+            (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
         })
     }
 
@@ -939,6 +943,9 @@ mod imp {
     #[cfg(debug_assertions)]
     pub fn tracking_prevention(_webview: &Webview) -> Option<bool> {
         None
+    }
+    pub fn macos_version() -> (u32, u32) {
+        (0, 0)
     }
     pub fn fingerprint_supported() -> bool {
         false

@@ -73,10 +73,16 @@ rest of the system, and the app itself is a ~5 MB binary.
   tab's zoom applies to private tabs only and is forgotten when you quit.
 - **Web pages behave** — `alert` / `confirm` / `prompt` dialogs (as sheets;
   background tabs can't pop them); **"Leave this page?"** before closing or
-  leaving a page with unsaved changes; the **link's address shows at the
+  leaving a page with unsaved changes; files, text and pictures can be
+  **dropped into a page** (a file no page wants is refused, it never replaces
+  the page); a page's own **Print button** prints; going back to a page that a
+  form brought asks before it is sent again; Foxlite introduces itself as this
+  Mac's Safari, so sites that check let it in; the **link's address shows at the
   bottom-left** on hover; sign-in and payment pop-ups open as real pop-up
   windows so `window.opener` and `window.close()` work, with the site they show
-  first in the title bar; the page right-click menu says "Open Link in New Tab" and adds "…in New Window" / "…in Private
+  first in the title bar, and so do the empty windows a site opens on your
+  click and fills later ("Open PDF"); print, reload, zoom, back and forward go
+  to the pop-up in front; the page right-click menu says "Open Link in New Tab" and adds "…in New Window" / "…in Private
   Tab"; two-finger swipe back/forward, pinch to zoom.
 - **Find in page** — every match highlighted, "3 of 12", as you type; in
   split view it follows the focused pane.
@@ -84,7 +90,9 @@ rest of the system, and the app itself is a ~5 MB binary.
   have downloaded something), ☰ ▸ Downloads or ⌥⌘L opens the
   downloads list: progress, **cancel**, **retry** (resumes where it
   stopped), open / show in Finder, clear. Choose the folder, or have it
-  **ask where to save** each file (Settings ▸ General).
+  **ask where to save** each file (Settings ▸ General); "Replace" there keeps
+  the old file until the new one is complete. A file a site sends to be saved
+  is downloaded and the page stays; a tab opened only for it closes again.
 - **Bookmarks** — **folders** (nested; folders on the bookmarks bar open as
   menus), edit / move / delete, right-click a bar item for Open in New Tab /
   Window / Private Tab, Edit, Delete. **Import** bookmarks and history from
@@ -131,8 +139,11 @@ rest of the system, and the app itself is a ~5 MB binary.
   swaps the rules in open tabs. *Update now* and the off switch are in
   Settings ▸ Privacy & security.
 - **Memory saver** — background tabs are *hidden* (WebKit throttles them),
-  idle ones are put to sleep (page closed, process terminated when nothing
-  else shares it) and reload on click; per-tab memory in the tab tooltip and
+  idle ones are put to sleep after 30 minutes (page closed, process terminated
+  when nothing else shares it) and come back on click, with their history,
+  where you had scrolled to. Pinned and private tabs never sleep, nor does a
+  tab that uses the camera or microphone, has a download running, or has
+  something typed in it that wasn't sent. Per-tab memory in the tab tooltip and
   Settings ▸ Performance.
 - **Private tabs** (⇧⌘N) — own temporary session wiped on close, no history;
   the downloads list, zoom and site permissions set there are kept in
@@ -521,6 +532,11 @@ src-tauri/src/
                               encrypted file), site.rs (which page gets which login), page.js
                               (runs in the isolated world), mac.rs (Keychain, Touch ID),
                               csv.rs, generate.rs, commands.rs (Settings ▸ Passwords)
+  native_page.rs              what pages ask of the browser: drops, printing, windows
+                              without an address, files to save; a tab's history, kept
+                              while it sleeps
+  typed.js                    in the isolated world: was something typed and not sent?
+  user_agent.rs               Safari's user agent, with the installed Safari's version
   http_auth.rs                HTTP Basic / Digest / NTLM login sheets
   blocking.rs                 blocking on or off per site
   reader/                     the reader: mod.rs, check.js (is there an article?), reader.js +
@@ -552,7 +568,7 @@ src-tauri/src/
                               memory goes back to the system)
   menu.rs · commands.rs · own_pages.rs · url_util.rs · watchdog.rs
   selftest.rs · selftest/ · selftest_privacy.rs   scripted self-tests (debug builds)
-  webkit_probe.rs             windowless tests of the WebKit hooks (tests/webkit.rs)
+  webkit_probe.rs · webkit_probe/   windowless tests of the WebKit hooks (tests/webkit.rs)
 src-tauri/Info.plist          http/https + HTML document types (default-browser choice)
 src-tauri/capabilities/       IPC scopes for the chrome and the internal pages
 tools/blocklist/build.mjs     filter lists → WebKit content-blocker rules (npm run blocklist)
@@ -571,7 +587,8 @@ tools/agent-tests/            page-helper tests in headless WebKit (saved fixtur
   `document.hidden`, throttled timers, no rAF and no compositing.
 - **Idle tabs sleep** — page closed and WebContent process terminated through
   WebKit (we read the exact pid to check sharing). Restored sessions start
-  asleep.
+  asleep. Whether something was typed is asked once, right before; the one
+  small listener behind it (`typed.js`) reports that, never what.
 - **No polling** — SPA URL changes arrive through a native KVO observer.
 - **No extra UI processes** — the ☰ menu is a native popup; overlays reuse the
   chrome webview.
@@ -676,7 +693,8 @@ of who is listening); a release build ignores it.
 
 `cargo test --test webkit` drives the real WebKit hooks — per-site blocking,
 login prompts, what the address bar is told, who may open Foxlite's own pages
-and that no Web Inspector gets into them, downloads, the isolated world,
+and that no Web Inspector gets into them, downloads, drops, printing, pop-ups,
+tabs that sleep and wake, the isolated world,
 filling and saving logins and what a page can try against that, the reader and
 the native panels — in web views that are never put on screen, against a
 server on localhost, with a temporary store and a made-up key (never the
@@ -769,6 +787,21 @@ Guardrails (from the 2026-08 audit and since — please keep them):
 - `native_privacy::remove_data_store` touches the default store first:
   WebKit crashes when removing a store is the first thing a process asks of
   it.
+- A tab that wakes (or is reopened) gets its history back before anything loads
+  (`native_page::WAKE` → `tabs::tab_wakes` → `native_page::restore`). That
+  history (`Tab::slept`) stays in memory, never on disk, and is never kept for
+  a private tab. Its entries are named at once (`native::name_entries`), what
+  it loads passes `decide_policy` like any load, and it is no visit
+  (`native::comes_back`). A page that came from a form is loaded by its
+  address: a form is never sent again without asking.
+- The memory saver takes no tab that would lose something: `tabs::may_sleep`,
+  and what only the page knows right before (`tabs::discard_tabs`). No field's
+  contents leave the page for that.
+- wry loads a new web view's address itself. In a window a page opened that
+  would wipe out what the page puts there, so `native_page::making_popup`
+  leaves that load out. Blank and `blob:` windows only on the owner's click
+  (`native_page::keeps_opener`), and never from Foxlite's own pages.
+- A file replaces another only when it is complete (`downloads::put_in_place`).
 - Closing a tab = `tabs::close_tab` (asks the page: `beforeunload`);
   `close_tab_now` is the teardown after it, or for pages that can't ask.
   Closing a window asks its pages the same way, one at a time

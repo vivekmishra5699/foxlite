@@ -8,6 +8,8 @@
 //! of the owner's tab, and the native panels. `FOXLITE_PROBE_SHOTS=<folder>`
 //! also draws the panels to PNGs.
 
+mod pages;
+
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -57,6 +59,11 @@ define_class!(
     impl Navigation {
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide(&self, _view: &AnyObject, _action: &AnyObject, handler: &Block<dyn Fn(isize)>) {
+            handler.call((1,));
+        }
+
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn response(&self, _view: &AnyObject, _r: &AnyObject, handler: &Block<dyn Fn(isize)>) {
             handler.call((1,));
         }
 
@@ -299,6 +306,9 @@ fn answer(mut s: TcpStream, seen: &Seen) {
             .map(|(_, v)| v.trim().to_string())
             .unwrap_or_default()
     };
+    // (Left unread, a form would cost the answer.)
+    let mut form = vec![0; header("content-length").parse().unwrap_or(0).min(4096)];
+    let _ = s.read_exact(&mut form);
     let (host, auth) = (header("host"), header("authorization"));
     seen.lock().unwrap().push(format!("{host} {path} {auth}"));
     let port = host.rsplit(':').next().unwrap_or("");
@@ -601,7 +611,13 @@ fn answer(mut s: TcpStream, seen: &Seen) {
                  <p>And a needle. {p}</p></article>"
             )
         }
-        _ => "<title>page</title>hello".to_string(),
+        _ => match pages::answer(&head, &path, port, other) {
+            Some(got) => {
+                (status, kind, more) = (got.0, got.1, got.2);
+                got.3
+            }
+            None => "<title>page</title>hello".to_string(),
+        },
     };
     let _ = write!(
         s,
@@ -870,6 +886,8 @@ fn build(mtm: MainThreadMarker) -> Probe {
         // As in the app: before a view gets the delegate.
         assert!(native::guard_navigations(Navigation::class()));
         native_privacy::install_nav_methods(Navigation::class() as *const AnyClass as *mut AnyClass);
+        native::guard_responses(Navigation::class());
+        native::install_download_hooks(Navigation::class() as *const AnyClass as *mut AnyClass);
         let config = WKWebViewConfiguration::new(mtm);
         let store: Retained<AnyObject> =
             msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
@@ -2571,6 +2589,7 @@ fn downloads(p: &mut Probe, dir: &std::path::Path) {
     let (started, failed) = (tell("started"), tell("failed"));
     let to = dir.to_path_buf();
     native::set_download_hooks(native::DownloadHooks {
+        place: Box::new(|_, path| path),
         destination: Box::new(move |id, _, _| native::DownloadDest::Save(to.join(id.to_string()))),
         started: Box::new(move |id, _, _, _| started(id)),
         finished: Box::new(tell("finished")),
@@ -2775,6 +2794,7 @@ pub fn run() -> ! {
         https_first(&mut p);
         login(&mut p);
         downloads(&mut p, &dir);
+        pages::all(&mut p, &dir);
         reader(&mut p);
         panels(&mut p);
     }

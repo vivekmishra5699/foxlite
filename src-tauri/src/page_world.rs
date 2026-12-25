@@ -7,7 +7,9 @@
 //! What arrives here is checked against what WebKit itself knows: the
 //! frame's security origin must be the origin of the page the tab has
 //! committed, so not even a taken-over web process can speak for another
-//! site. Agents' tabs and installed web apps never get this world.
+//! site. (All a frame of another site can say is that something was typed
+//! in it, for the memory saver: `typed.js`.) Agents' tabs and installed web
+//! apps never get this world.
 
 use zeroize::Zeroizing;
 
@@ -38,6 +40,10 @@ pub type Args = Vec<(&'static str, Zeroizing<String>)>;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MAX_MESSAGE: usize = 16 * 1024;
 
+/// Watches for typing, in every page of the owner's (`unsent`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const TYPED_JS: &str = include_str!("typed.js");
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::{Cell, RefCell};
@@ -56,13 +62,16 @@ mod imp {
 
     use zeroize::Zeroizing;
 
-    use super::{Args, FromPage, Handler, Reply, Site, MAX_MESSAGE};
+    use super::{Args, FromPage, Handler, Reply, Site, MAX_MESSAGE, TYPED_JS};
     use crate::native::{is_private_view, view_label, with_view};
 
     const WORLD: &str = "foxlite";
     const HANDLER: &str = "foxlite";
     /// Frames remembered per tab (the last ones that sent something).
     const FRAMES_KEPT: usize = 4;
+
+    /// Frames per tab remembered for having been typed in.
+    const TYPED_KEPT: usize = 8;
 
     /// (its number, WKFrameInfo)
     type Frame = (u64, Retained<AnyObject>);
@@ -72,6 +81,9 @@ mod imp {
         static RECEIVER: RefCell<Option<Retained<Receiver>>> = const { RefCell::new(None) };
         static FRAMES: RefCell<HashMap<String, Vec<Frame>>> = RefCell::new(HashMap::new());
         static SEQ: Cell<u64> = const { Cell::new(0) };
+        /// Tab label → the frames (WKFrameInfo) the owner has typed in.
+        static TYPED: RefCell<HashMap<String, Vec<Retained<AnyObject>>>> =
+            RefCell::new(HashMap::new());
     }
 
     define_class!(
@@ -137,6 +149,17 @@ mod imp {
             return;
         }
         let text = &*(body as *const AnyObject as *const NSString);
+        let said = (text.len() < 8).then(|| text.to_string());
+        if let Some(typed) = said.and_then(|s| match &*s {
+            "typed" => Some(true),
+            "left" => Some(false),
+            _ => None,
+        }) {
+            if let Some(label) = view_label(view) {
+                note_typed(label, frame, typed);
+            }
+            return;
+        }
         if text.len() > MAX_MESSAGE {
             return;
         }
@@ -171,6 +194,71 @@ mod imp {
             frame: seq,
             body: Zeroizing::new(text.to_string()),
         });
+    }
+
+    /// The owner `typed` in the page in `frame`, or that page is gone.
+    fn note_typed(label: String, frame: Retained<AnyObject>, typed: bool) {
+        TYPED.with(|t| {
+            let mut t = t.borrow_mut();
+            let frames = t.entry(label).or_default();
+            // The same frame with another document in it: once is enough.
+            frames.retain(|f| {
+                let same: bool = f.class().responds_to(sel!(_isSameFrame:))
+                    && unsafe { msg_send![&**f, _isSameFrame: &*frame] };
+                !same
+            });
+            if frames.len() >= TYPED_KEPT {
+                frames.remove(0);
+            }
+            if typed {
+                frames.push(frame);
+            }
+        });
+    }
+
+    /// Has the owner typed something in `webview`'s page that wasn't sent?
+    /// The page is asked (`typed.js`) — only if there was any typing, else
+    /// `done` runs right away. Yes or no is all it tells.
+    pub fn unsent(webview: &Webview, done: Box<dyn FnOnce(bool) + Send>) {
+        let label = webview.label().to_string();
+        let done = Arc::new(Mutex::new(Some(done)));
+        let unanswered = done.clone();
+        with_view(webview, move |view| unsafe {
+            unsent_in(view, &label, done)
+        });
+        if Arc::strong_count(&unanswered) == 1 {
+            say(&unanswered, false); // the view is gone
+        }
+    }
+
+    type YesNo = Arc<Mutex<Option<Box<dyn FnOnce(bool) + Send>>>>;
+
+    fn say(done: &YesNo, yes: bool) {
+        let done = done.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(done) = done {
+            done(yes);
+        }
+    }
+
+    pub(crate) unsafe fn unsent_in(view: &WKWebView, label: &str, done: YesNo) {
+        const ASK: &str = "return typeof foxliteUnsent === 'function' && foxliteUnsent()";
+        let frames = TYPED.with(|t| t.borrow().get(label).cloned().unwrap_or_default());
+        let left = Rc::new(Cell::new(frames.len()));
+        if frames.is_empty() {
+            say(&done, false);
+        }
+        for frame in frames {
+            let (done, left) = (done.clone(), left.clone());
+            // (A frame that is gone doesn't answer: nothing to lose there.)
+            run(view, Some(&frame), ASK, &Vec::new(), move |answer| {
+                left.set(left.get() - 1);
+                if answer.as_deref() == Some("true") {
+                    say(&done, true);
+                } else if left.get() == 0 {
+                    say(&done, false);
+                }
+            });
+        }
     }
 
     fn receiver() -> Option<Retained<Receiver>> {
@@ -230,21 +318,23 @@ mod imp {
             name: &*name
         ];
         remove_scripts(&ucc, &world);
-        if script.is_empty() {
-            return;
-        }
-        let src = NSString::from_str(script);
-        let alloc: Allocated<AnyObject> = msg_send![class!(WKUserScript), alloc];
-        // WKUserScriptInjectionTimeAtDocumentStart = 0.
-        let script: Option<Retained<AnyObject>> = msg_send![
-            alloc,
-            initWithSource: &*src,
-            injectionTime: 0isize,
-            forMainFrameOnly: false,
-            inContentWorld: &*world
-        ];
-        if let Some(s) = script {
-            let _: () = msg_send![&*ucc, addUserScript: &*s];
+        for script in [script, TYPED_JS] {
+            if script.is_empty() {
+                continue;
+            }
+            let src = NSString::from_str(script);
+            let alloc: Allocated<AnyObject> = msg_send![class!(WKUserScript), alloc];
+            // WKUserScriptInjectionTimeAtDocumentStart = 0.
+            let script: Option<Retained<AnyObject>> = msg_send![
+                alloc,
+                initWithSource: &*src,
+                injectionTime: 0isize,
+                forMainFrameOnly: false,
+                inContentWorld: &*world
+            ];
+            if let Some(s) = script {
+                let _: () = msg_send![&*ucc, addUserScript: &*s];
+            }
         }
     }
 
@@ -311,11 +401,23 @@ mod imp {
                 found
             }
         };
-        let info = info
-            .as_deref()
-            .map_or(null_mut(), |i| i as *const AnyObject as *mut AnyObject);
+        run(view, info.as_deref(), body, &args, move |r| {
+            answer(&done, r)
+        });
+    }
+
+    /// Run `body` in our world of `view`'s frame `info` (its main one if
+    /// none); `done` gets what it returned.
+    unsafe fn run(
+        view: &WKWebView,
+        info: Option<&AnyObject>,
+        body: &str,
+        args: &Args,
+        done: impl Fn(Option<String>) + 'static,
+    ) {
+        let info = info.map_or(null_mut(), |i| i as *const AnyObject as *mut AnyObject);
         let dict: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
-        for (k, v) in &args {
+        for (k, v) in args {
             let k = NSString::from_str(k);
             let v = NSString::from_str(v);
             let _: () = msg_send![&*dict, setObject: &*v, forKey: &*k];
@@ -326,7 +428,7 @@ mod imp {
             if let Some(e) = error.as_ref() {
                 crate::dbg_log!("page world: {}", e.localizedDescription());
             }
-            answer(&done, result.as_ref().and_then(|r| text_of(r)));
+            done(result.as_ref().and_then(|r| text_of(r)));
         });
         // Without the "user gesture" the public call grants the page.
         let quiet = sel!(_callAsyncJavaScript:arguments:inFrame:inContentWorld:withUserGesture:completionHandler:);
@@ -367,6 +469,7 @@ mod imp {
     /// The tab (or pop-up) `label` is gone.
     pub fn forget(label: &str) {
         FRAMES.with(|f| f.borrow_mut().remove(label));
+        TYPED.with(|t| t.borrow_mut().remove(label));
     }
 }
 
@@ -388,6 +491,9 @@ mod imp {
         done: Reply,
     ) {
         done(None);
+    }
+    pub fn unsent(_webview: &Webview, done: Box<dyn FnOnce(bool) + Send>) {
+        done(false);
     }
     pub fn forget(_label: &str) {}
 }

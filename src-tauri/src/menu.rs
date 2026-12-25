@@ -1053,6 +1053,8 @@ pub fn handle(app: &AppHandle, id: &str) {
         "focus-other-pane" => crate::split::focus_other(app),
         "new-tab-group" => crate::groups::new_group_active(app),
         "remove-from-group" => crate::groups::remove_active(app),
+        // (A pop-up has no find bar, and the page behind isn't meant.)
+        "find" if tabs::popup_in_front(app) => {}
         // In Settings, finding is its own search field.
         "find" if in_settings(app) => {
             crate::profiles::open_settings_at(app, "find");
