@@ -30,7 +30,7 @@ jobs:
       # Frontend: every module must parse and every import must resolve.
       - name: JS syntax + imports
         run: |
-          for f in src/*.js tools/blocklist/build.mjs tools/icons/build.mjs src-tauri/src/agent/js/*.js src-tauri/src/passwords/*.js src-tauri/src/reader/*.js tools/agent-tests/run.mjs; do node --check "$f"; done
+          for f in src/*.js tools/blocklist/build.mjs tools/icons/*.mjs src-tauri/src/agent/js/*.js src-tauri/src/passwords/*.js src-tauri/src/reader/*.js tools/agent-tests/run.mjs; do node --check "$f"; done
           node -e '
             const fs=require("fs");const dir="src/";
             const files=fs.readdirSync(dir).filter(f=>f.endsWith(".js"));

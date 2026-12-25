@@ -549,6 +549,7 @@ src-tauri/Info.plist          http/https + HTML document types (default-browser 
 src-tauri/capabilities/       IPC scopes for the chrome and the internal pages
 tools/blocklist/build.mjs     filter lists → WebKit content-blocker rules (npm run blocklist)
 tools/icons/build.mjs         icon packages → src/icons.js + src/brands.js
+tools/icons/app-icon.mjs      src-tauri/icons/Foxlite.icon → PNGs, icon.icns, src/foxlite.svg
 tools/agent-tests/            page-helper tests in headless WebKit (saved fixture pages)
 ```
 
@@ -694,6 +695,13 @@ icon, add it to the generator's name map and regenerate:
 npm install --prefix /tmp/fx-icons @iconify-json/ph@1.2.2 simple-icons@16.39.0  # once, outside the repo
 node tools/icons/build.mjs --pkgs /tmp/fx-icons/node_modules
 ```
+
+The app icon — a fox's face that is also a navigation arrow — has its source
+in `src-tauri/icons/Foxlite.icon` (open it with Xcode's Icon Composer); `tauri
+build` compiles it for macOS 26 and later, which draw its light, dark, tinted
+and clear versions. `node tools/icons/app-icon.mjs` writes the rest from it:
+the PNGs and `icon.icns` for older systems, and `src/foxlite.svg` for the
+app's own pages.
 
 A different package version or icon set also means updating the notice in
 `tools/blocklist/build.mjs` (it writes `THIRD-PARTY-NOTICES.md`).

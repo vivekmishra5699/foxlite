@@ -73,7 +73,6 @@ const SETS = {
       "sliders-horizontal": ["sliders-horizontal", "sliders-horizontal-fill"],
       keyboard: ["keyboard", "keyboard-fill"],
       monitor: ["monitor", "monitor-fill"],
-      "paw-print": ["paw-print", "paw-print-fill"],
       check: ["check"],
       // Layouts + toolbar customisation.
       sidebar: ["sidebar-simple", "sidebar-simple-fill"],
@@ -142,7 +141,6 @@ const SETS = {
       "sliders-horizontal": ["tuning-2-linear", "tuning-2-bold"],
       keyboard: ["keyboard-linear", "keyboard-bold"],
       monitor: ["monitor-linear", "monitor-bold"],
-      "paw-print": ["cat-linear", "cat-bold"],
       check: ["check-read-linear"],
       sidebar: ["sidebar-minimalistic-linear", "sidebar-minimalistic-bold"],
       split: ["columns-2-linear", "columns-2-bold"],
@@ -208,7 +206,6 @@ const SETS = {
       "sliders-horizontal": ["settings-6-line", "settings-6-fill"],
       keyboard: ["keyboard-line", "keyboard-fill"],
       monitor: ["computer-line", "computer-fill"],
-      "paw-print": ["paw-line", "paw-fill"],
       check: ["check-line"],
       sidebar: ["layout-left-line", "layout-left-fill"],
       split: ["columns-2-line"],
@@ -239,7 +236,7 @@ const SETS = {
         "moon", "pin", "venetian-mask", "lock", "lock-open", "info", "zoom-in", "zoom-out", "chevron-up",
         "chevron-down", "search", "app-window", "link", "globe", "house", "settings", "history", "code", "folder",
         "folder-open", "file", "rotate-ccw", "list-x", "trash-2", "palette", "gauge", "shield",
-        "sliders-horizontal", "keyboard", "monitor", "paw-print", "check", "languages", "printer",
+        "sliders-horizontal", "keyboard", "monitor", "check", "languages", "printer",
         "chevron-left", "chevron-right", "minus"].map((n) => [n, [n]])
     ),
   },
