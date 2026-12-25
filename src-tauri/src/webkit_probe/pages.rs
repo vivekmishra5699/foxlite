@@ -410,6 +410,8 @@ fn hooks() -> native::PageHooks {
         open_link_elsewhere: Box::new(|_, _, _| ()),
         reveal_tab: Box::new(|_| ()),
         open_link_split: Box::new(|_, _| ()),
+        search_engine: Box::new(|| ""),
+        search: Box::new(|_, _| ()),
         tab_wakes: tell("wakes"),
         empty_page: tell("empty"),
     }
@@ -424,6 +426,7 @@ pub(super) fn all(p: &mut Probe, dir: &Path) {
     sleeping(p);
     own_pages_again(p);
     forms(p);
+    failures(p);
     files(p, dir);
     windows(p);
     printing(p);
@@ -724,6 +727,80 @@ fn forms(p: &mut Probe) {
     t.load("/w/post");
     let ok = t.p.titled("asked") && POSTS.load(Ordering::SeqCst) == 1;
     p.check("forms: its address loads instead", ok);
+    t.close();
+}
+
+/// Asleep on the page about an address that failed; and a form that failed.
+fn failures(p: &mut Probe) {
+    native_privacy::set_https_hooks(native_privacy::HttpsHooks {
+        policy: Box::new(|_, _| false),
+        failed: Box::new(|_, _, _, _, _| false),
+    });
+    crate::error_page::on_again(Box::new(|_| {
+        AGAIN.fetch_add(1, Ordering::SeqCst);
+    }));
+    // (As in the app: Try Again is Reload.)
+    let try_again = |t: &Tab| {
+        AGAIN.store(0, Ordering::SeqCst);
+        t.p.eval("document.getElementById('again').click()");
+        let pressed = wait(3.0, || AGAIN.swap(0, Ordering::SeqCst) > 0);
+        native::retry_in(&t.p.view, t.label);
+        pause(0.8);
+        pressed
+    };
+    let refused = "Can’t connect to the site";
+    let (there, shut) = passing("127.0.0.1:0");
+    let at = there.split('/').nth(2).unwrap_or_default().to_string();
+    let news = format!("http://{at}/w/tall?news");
+    shut();
+    let t = Tab::new(p, "tab-3");
+    t.load("/w/tall?1");
+    t.p.go(&news);
+    let ok = t.p.titled(refused);
+    let list = t.list();
+    let state = t.sleep().unwrap_or_default();
+    let t = Tab::new(p, "tab-4");
+    let ok = ok && t.wake(&state) && t.p.titled(refused) && t.at() == news;
+    p.check(
+        "sleep: a failed address is tried again",
+        ok && t.list() == list,
+    );
+    let ok = try_again(&t) && t.p.titled(refused) && t.list() == list;
+    p.check("sleep: its Try Again works, in vain", ok);
+    let (_, shut) = passing(&at);
+    let ok = try_again(&t) && t.p.titled("tall news") && t.list() == list;
+    p.check("sleep: and opens the site when it is back", ok);
+    t.close();
+    let t = Tab::new(p, "tab-3");
+    let ok = t.wake(&state) && t.p.titled("tall news") && t.list() == list;
+    p.check("sleep: so does waking up", ok);
+
+    // The order that never arrived.
+    shut();
+    POSTS.store(0, Ordering::SeqCst);
+    let send = |t: &Tab| {
+        t.load("/w/order");
+        t.p.eval(&format!(
+            "document.forms[0].action = 'http://{at}/w/post'; document.forms[0].submit(); 0"
+        ));
+    };
+    send(&t);
+    let ok = t.p.titled(refused);
+    let (_, shut) = passing(&at);
+    let ok = ok && try_again(&t) && t.p.titled("asked");
+    p.check(
+        "forms: Try Again doesn't send one that failed",
+        ok && POSTS.load(Ordering::SeqCst) == 0,
+    );
+    send(&t);
+    let ok = t.p.titled("ordered");
+    // (Asked "Send the form again?", which is No off screen.)
+    native::owner_goes(t.label, &t.at());
+    let _ = unsafe { t.p.view.reload() };
+    pause(0.8);
+    let ok = ok && t.p.titled("ordered") && POSTS.load(Ordering::SeqCst) == 1;
+    p.check("forms: Reload doesn't send one again unasked", ok);
+    shut();
     t.close();
 }
 

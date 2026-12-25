@@ -917,6 +917,15 @@ fn made_was_sent(label: &str, pass: &Secret) {
     });
 }
 
+/// Foxlite's page about a failed load came instead of an answer: whether the
+/// login sent from `label` is right, nobody knows.
+pub fn not_taken(label: &str) {
+    let sent = locked(&SENT).as_mut().and_then(|s| s.remove(label));
+    if let Some(sent) = sent {
+        made_was_sent(label, &sent.pass);
+    }
+}
+
 /// The login sent from `label` seems to have worked: save it?
 fn settle(app: &AppHandle, label: &str) {
     let sent = locked(&SENT).as_mut().and_then(|s| s.remove(label));

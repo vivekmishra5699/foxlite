@@ -1168,9 +1168,24 @@ function toggleFind(show) {
   }
 }
 
+let lastFind = "";
 function runFind(forward) {
   const query = findInput.value;
-  if (query) invoke("find_in_page", { query, forward });
+  if (!query) return;
+  lastFind = query;
+  invoke("find_in_page", { query, forward });
+}
+
+/// ⌘G / ⇧⌘G: on to the next match — also once the find bar is closed, of
+/// what it looked for last. The keyboard stays in the page.
+function findAgain(forward) {
+  if (!findVisible) {
+    if (!lastFind) return invoke("menu_action", { id: "find" });
+    findVisible = true;
+    document.body.classList.add("show-find");
+    findInput.value = lastFind;
+  }
+  runFind(forward);
 }
 
 /// Split view: the focused pane is the active tab, and find acts on it. When
@@ -1245,7 +1260,10 @@ function zenNavToast() {
 let toastTimer;
 let zenToastTimer;
 /// `kind` tags the notice ("dl-started": dropped once nothing downloads).
-function showToast(text, { action, onAction, brief, kind = "", icon: iconKey = "download" } = {}) {
+function showToast(
+  text,
+  { action, onAction, brief, long, kind = "", icon: iconKey = "download" } = {}
+) {
   clearTimeout(zenToastTimer);
   toastEl.dataset.kind = kind;
   toastEl.replaceChildren();
@@ -1275,7 +1293,7 @@ function showToast(text, { action, onAction, brief, kind = "", icon: iconKey = "
   toastEl.classList.add("show");
   placeZenToast();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(hideToast, brief ? 1800 : 6000);
+  toastTimer = setTimeout(hideToast, brief ? 1800 : long ? 20000 : 6000);
 }
 /// Zen with the chrome hidden: the notice gets a box of its own over the
 /// page, top centre (layout.rs) — the webview is only the frame's edge.
@@ -1426,6 +1444,8 @@ async function init() {
     }),
     listen("menu-action", (event) => {
       if (event.payload === "find") toggleFind(true);
+      else if (event.payload === "find-next") findAgain(true);
+      else if (event.payload === "find-previous") findAgain(false);
       else if (event.payload === "focus-address" || event.payload === "search-tabs") focusAddress();
       else if (event.payload === "downloads") toggleDownloads();
     }),
@@ -1466,6 +1486,19 @@ async function init() {
   ]);
   invoke("request_state");
   invoke("get_downloads").then(renderDownloads, () => {});
+  // After a crash or a forced quit (once).
+  invoke("last_session_offered").then(
+    (offered) => {
+      if (!offered) return;
+      showToast("Foxlite didn’t close properly last time", {
+        icon: "history",
+        action: "Reopen Tabs",
+        onAction: () => invoke("reopen_last_session"),
+        long: true,
+      });
+    },
+    () => {}
+  );
   reportHeight();
 }
 init();
@@ -1474,6 +1507,41 @@ init();
 document.getElementById("newtab").addEventListener("click", () => invoke("new_tab"));
 backEl.addEventListener("click", () => invoke("go_back"));
 forwardEl.addEventListener("click", () => invoke("go_forward"));
+// Right-click them, or press and hold: the pages they go to (reopen.rs).
+for (const [el, forward] of [[backEl, false], [forwardEl, true]]) {
+  let timer = 0;
+  let held = false;
+  const list = () => {
+    const r = el.getBoundingClientRect();
+    popMenu("show_page_list", { forward, x: r.left, y: r.bottom + 4 });
+  };
+  el.addEventListener("pointerdown", (e) => {
+    held = false;
+    clearTimeout(timer);
+    if (e.button !== 0 || e.ctrlKey) return;
+    timer = setTimeout(() => {
+      held = true;
+      list();
+    }, 450);
+  });
+  for (const end of ["pointerup", "pointerleave", "pointercancel"]) {
+    el.addEventListener(end, () => clearTimeout(timer));
+  }
+  // Letting go after the list came up isn't a click.
+  el.addEventListener(
+    "click",
+    (e) => {
+      if (held && e.detail) e.stopImmediatePropagation();
+      held = false;
+    },
+    true
+  );
+  el.addEventListener("contextmenu", () => {
+    clearTimeout(timer);
+    held = true;
+    list();
+  });
+}
 reloadEl.addEventListener("click", () =>
   invoke(reloadEl.dataset.loading ? "stop_loading" : "reload")
 );

@@ -114,6 +114,7 @@ const SETTINGS_CALLS: &[&str] = &[
     "set_profile_color",
     "set_settings",
     "set_shortcut",
+    "set_site_app",
     "set_site_blocking",
     "set_site_permission",
     "set_wallpaper",

@@ -27,6 +27,19 @@ fn search_template(engine: &str) -> &'static str {
     }
 }
 
+/// What an engine is called (as in `src/util.js`).
+pub fn engine_name(engine: &str) -> &'static str {
+    match engine {
+        "google" => "Google",
+        "bing" => "Bing",
+        "brave" => "Brave",
+        "ecosia" => "Ecosia",
+        "startpage" => "Startpage",
+        "yahoo" => "Yahoo",
+        _ => "DuckDuckGo",
+    }
+}
+
 /// Are these the same page, whatever their queries and fragments say?
 pub fn same_page(a: &str, b: &str) -> bool {
     let path = |u: &str| u.split(['?', '#']).next().map(str::to_string);

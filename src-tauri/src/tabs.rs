@@ -151,6 +151,7 @@ pub fn emit_now(app: &AppHandle) {
     crate::translate::sync_menu(app);
     // File ▸ Install Page as App… / Open in App (a web app: its title).
     crate::webapp::sync(app);
+    crate::reopen::sync_menu(app);
 }
 
 /// The session as it should be persisted: every window with its non-private
@@ -292,6 +293,7 @@ fn new_tab_record(default_zoom: f64, id: usize, url: String, page: String, incog
         progress: 0.0,
         security: "",
         reader: "",
+        failed: false,
         audible: false,
         muted: false,
         last_active: Some(Instant::now()),
@@ -722,6 +724,19 @@ pub fn open_link_from(app: &AppHandle, opener_label: &str, url: Url, foreground:
     };
     if let Some(id) = open_new_with(app, &win, url.to_string(), String::new(), incognito, place) {
         crate::https_first::inherit(opener_label, &label_for(id));
+    }
+}
+
+/// Search for `text`, selected in the page of `opener_label`, with the
+/// owner's engine: in a new tab in front (private if that one is).
+pub fn search_from(app: &AppHandle, opener_label: &str, text: &str) {
+    // (Nobody searches for a whole chapter.)
+    const LONGEST: usize = 1000;
+    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = text.chars().take(LONGEST).collect();
+    let engine = store::lock(app).settings.search_engine.clone();
+    if let Some(url) = url_util::search_url(&engine, &text) {
+        open_link_from(app, opener_label, url, true);
     }
 }
 
@@ -1185,9 +1200,9 @@ fn show_made_up(tab: &mut Tab, url: &str) -> bool {
 
 /// Apply a main-frame URL to the tab: internal pages keep the address bar
 /// blank (and remember which page they are); web pages update `url`, drop the
-/// favicon when the site changes, and get recorded in history (unless
-/// incognito). Returns whether the tab's URL changed.
-fn apply_url(app: &AppHandle, id: usize, url: &str) -> bool {
+/// favicon when the site changes, and get recorded in history (if it is a
+/// visit — it `came` —, and not incognito). Returns whether the tab's URL changed.
+fn apply_url(app: &AppHandle, id: usize, url: &str, came: bool) -> bool {
     if url_util::made_up(url) {
         return state::lock(app)
             .tab_mut(id)
@@ -1232,7 +1247,7 @@ fn apply_url(app: &AppHandle, id: usize, url: &str) -> bool {
             }
             tab.url = url.to_string();
             tab.page.clear();
-            if tab.owners() {
+            if tab.owners() && came {
                 visit = profile.map(|p| (p, tab.url.clone()));
             }
             true
@@ -1245,6 +1260,21 @@ fn apply_url(app: &AppHandle, id: usize, url: &str) -> bool {
         store::touch(app, Dirty::History);
     }
     changed
+}
+
+/// Tab `id` shows the page about `url`, which failed: typed, it went into the
+/// history when it was opened, and a mistyped name would be suggested from
+/// then on.
+fn never_opened(app: &AppHandle, id: usize, url: &str) {
+    let profile = {
+        let state = state::lock(app);
+        let owners = state.tab(id).is_some_and(|t| t.owners());
+        owners.then(|| state.profile_of_tab(id)).flatten()
+    };
+    let gone = profile.is_some_and(|p| store::lock(app).never_opened(p, url));
+    if gone {
+        store::touch(app, Dirty::History);
+    }
 }
 
 /// Tab `id` has a new page, and the owner took it there: `apply_url`'s visit
@@ -1274,7 +1304,8 @@ fn on_title(app: &AppHandle, id: usize, title: String) {
             return;
         }
         tab.title = title.clone();
-        if !tab.url.is_empty() && tab.owners() {
+        // ("You're offline" is no page's title.)
+        if !tab.url.is_empty() && tab.owners() && !tab.failed {
             visit = profile.map(|p| (p, tab.url.clone()));
         }
     }
@@ -1297,14 +1328,26 @@ fn on_nav_state(app: &AppHandle, id: usize, nav: NavState) {
                 // Progress in 5 % steps: smooth enough for a 2 px bar,
                 // without a state push per network event.
                 let progress = (nav.progress * 20.0).round() / 20.0;
-                let security = security_of(&nav.url, nav.secure_content);
+                // (Nothing came from an address that failed.)
+                let security = match nav.failed {
+                    true => "",
+                    false => security_of(&nav.url, nav.secure_content),
+                };
+                // (Agents wait for their pages as `on_page_loaded` tells.)
+                let loading = match tab.agent {
+                    Some(_) => tab.loading,
+                    None => nav.loading,
+                };
                 let changed = tab.can_back != nav.can_back
                     || tab.can_forward != nav.can_forward
+                    || tab.loading != loading
                     || (tab.progress - progress).abs() > f64::EPSILON
                     || tab.security != security
                     || tab.audible != nav.audible;
                 tab.can_back = nav.can_back;
                 tab.can_forward = nav.can_forward;
+                tab.loading = loading;
+                tab.failed = nav.failed;
                 tab.progress = progress;
                 tab.security = security;
                 tab.audible = nav.audible;
@@ -1314,13 +1357,16 @@ fn on_nav_state(app: &AppHandle, id: usize, nav: NavState) {
         }
     };
     if !nav.url.is_empty() {
-        let url_changed = apply_url(app, id, &nav.url);
+        // (Nor is it a visit when the bar goes back to the page on screen,
+        // because the load it told of was stopped or failed.)
+        let came = nav.page_before.is_some() || nav.url != nav.page;
+        let url_changed = apply_url(app, id, &nav.url, came && !nav.failed);
         if url_changed {
             crate::agent::on_url_changed(id);
         }
         changed |= url_changed;
     }
-    if let Some(before) = nav.page_before {
+    if let Some(before) = nav.page_before.filter(|p| !p.is_empty()) {
         crate::reader::moved(app, id, &before, &nav.page);
     }
     if changed {
@@ -1390,9 +1436,14 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
             native::allow_inspector(&view, devtools);
         }
     }
+    let failed = native::error_page_in(&label_for(id));
     // Main-frame URL: "started" is WebKit's commit, the page is there.
-    apply_url(app, id, &url);
-    if !finished && native::owner_arrived(&label_for(id)) {
+    apply_url(app, id, &url, !failed);
+    let owners_doing = !finished && native::owner_arrived(&label_for(id));
+    if failed && !finished {
+        never_opened(app, id, &url);
+        crate::passwords::not_taken(&label_for(id));
+    } else if owners_doing {
         count_visit(app, id);
     }
     // Was a login sent from this tab accepted? (Free while none was.)
@@ -1409,14 +1460,17 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
         if tab.discarded {
             return;
         }
-        tab.loading = !finished;
+        // (On a Mac WebKit says so itself, and sooner: `on_nav_state`.)
+        if cfg!(not(target_os = "macos")) || tab.agent.is_some() {
+            tab.loading = !finished;
+        }
         if !finished {
             tab.reader = ""; // until `reader::check` below says otherwise
             if !url_util::made_up(&url) {
                 tab.behind = None; // a real page is there
             }
         }
-        if finished && !tab.url.is_empty() {
+        if finished && !tab.url.is_empty() && !failed {
             fetch_favicon = Some(tab.label());
         }
         // Re-apply this tab's zoom on every finished load: the site's zoom
@@ -1431,7 +1485,7 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
             let _ = view.set_zoom(factor);
         }
     }
-    if finished {
+    if finished && !failed {
         crate::reader::check(app, id);
     }
     if let Some(label) = fetch_favicon {
@@ -1594,6 +1648,9 @@ pub fn paste_and_go(app: &AppHandle) {
         return;
     };
     let text = text.replace(['\r', '\n'], "");
+    if crate::external_links::open_typed(app, &text) {
+        return;
+    }
     // Pasted, not typed: an `http://` in it is no choice of plain http.
     if let Some(url) = url_util::from_address_bar(app, &text, crate::https_first::Source::Other) {
         navigate_active(app, url);
@@ -1605,8 +1662,7 @@ pub fn paste_and_go(app: &AppHandle) {
 /// it loads fresh when selected anyway.
 pub fn reload_tab(app: &AppHandle, id: usize) {
     if let Some(view) = app.get_webview(&label_for(id)) {
-        native::owner_reloads(&view);
-        let _ = view.reload();
+        native::reload(&view);
     }
 }
 
@@ -1761,6 +1817,9 @@ fn open_popup(
             let _ = window.set_title(&url_util::popup_title(url, ""));
         }
         let finished = matches!(payload.event(), PageLoadEvent::Finished);
+        if !finished && native::error_page_in(&commit_label) {
+            crate::passwords::not_taken(&commit_label);
+        }
         crate::passwords::on_load(&load_app, &commit_label, finished);
     })
     // As in tabs (`build_tab`): downloads are our manager's, drops the page's.
@@ -2334,7 +2393,7 @@ fn sleep(app: &AppHandle, id: usize) {
 /// History and scroll position of the owner's tab `id`, about to lose its
 /// web view. A private tab's are never kept, nor a made-up page's (it is
 /// gone with its site's tab).
-fn keep_state(app: &AppHandle, id: usize) -> Option<Vec<u8>> {
+pub(crate) fn keep_state(app: &AppHandle, id: usize) -> Option<Vec<u8>> {
     let wanted = state::lock(app)
         .tab(id)
         .is_some_and(|t| t.owners() && !t.discarded && !url_util::made_up(&t.url));
@@ -2499,10 +2558,17 @@ pub fn close_cancelled(app: &AppHandle, label: &str) {
     }
 }
 
-/// Bring tab `label` forward (a background tab asking "Leave this page?").
+/// Bring tab `label` forward, and its window (one behind the others, or in
+/// the Dock, asking "Leave this page?").
 pub fn reveal(app: &AppHandle, label: &str) {
     if let Some(id) = id_of_label(app, label) {
-        defer_main(app, move |app| select_tab(app, id));
+        defer_main(app, move |app| {
+            select_tab(app, id);
+            let win = state::lock(app).window_of(id);
+            if let Some(win) = win {
+                crate::incoming::bring_forward(app, &win);
+            }
+        });
     }
 }
 
@@ -2794,9 +2860,24 @@ pub fn reopen_closed(app: &AppHandle) {
         let profile = state.focused().map(|w| w.profile);
         profile.and_then(|p| state.take_closed(p))
     };
-    let Some(closed) = closed else {
-        return;
+    if let Some(closed) = closed {
+        open_closed(app, closed);
+    }
+}
+
+/// One of History ▸ Recently Closed.
+pub fn reopen_closed_tab(app: &AppHandle, id: usize) {
+    let closed = {
+        let mut state = state::lock(app);
+        let profile = state.focused().map(|w| w.profile);
+        profile.and_then(|p| state.take_closed_tab(id, p))
     };
+    if let Some(closed) = closed {
+        open_closed(app, closed);
+    }
+}
+
+fn open_closed(app: &AppHandle, closed: state::ClosedTab) {
     let last_of_group = closed.group.and_then(|g| {
         state::lock(app)
             .focused()
@@ -2910,10 +2991,7 @@ pub fn go_forward(app: &AppHandle) {
 }
 
 pub fn reload(app: &AppHandle) {
-    with_front(app, |v| {
-        native::owner_reloads(v);
-        let _ = v.reload();
-    });
+    with_front(app, native::reload);
 }
 
 pub fn stop_loading(app: &AppHandle) {
@@ -3504,6 +3582,23 @@ mod tests {
         win.tabs.swap(2, 3);
         win.active = 3;
         assert_eq!(session_of(&state)[0].active, 1);
+    }
+
+    #[test]
+    fn what_a_sleeping_tab_keeps_stays_in_memory() {
+        let mut state = state::BrowserState::new();
+        let (w, _) = state.add_window();
+        let mut t = Tab::for_test(1);
+        t.url = "https://a.example/".into();
+        state.win_mut(&w).unwrap().tabs.push(t);
+        // The session file (the last session comes out of it), the chrome.
+        let written = |state: &state::BrowserState| {
+            serde_json::to_string(&(session_of(state), &state.win(&w).unwrap().tabs)).unwrap()
+        };
+        let awake = written(&state);
+        assert!(awake.contains("a.example"));
+        state.win_mut(&w).unwrap().tabs[0].slept = Some(vec![7; 99]);
+        assert_eq!(written(&state), awake);
     }
 
     #[test]

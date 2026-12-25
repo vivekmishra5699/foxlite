@@ -185,12 +185,11 @@ fn finish_delete(app: &AppHandle, gone: Profile) {
             tabs::defer_main(app, |app| switch_to(app, DEFAULT))
         });
     }
-    state::lock(app)
-        .recently_closed
-        .retain(|t| t.profile != gone.id);
+    state::lock(app).forget_closed(gone.id);
     store::lock(app).drop_profile_history(gone.id);
     store::touch(app, Dirty::History);
     store::touch(app, Dirty::Favicons);
+    store::touch(app, Dirty::Session); // the last one
     changed(app);
     // Signed out everywhere right away, not only at the next launch — once
     // its pages are closed (they go on the next run-loop turn).

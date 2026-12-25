@@ -19,7 +19,7 @@
 //! The same thread also drives a periodic tick (used for the memory saver) so
 //! the app runs one housekeeping thread instead of several.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -389,6 +389,10 @@ pub struct SiteSettings {
     /// Ads and trackers: `Some(false)` = let them through here (see
     /// `blocking`).
     pub blocking: Option<bool>,
+    /// Schemes of links it may open in another app without a question
+    /// (`external_links`).
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub apps: BTreeSet<String>,
 }
 
 impl SiteSettings {
@@ -472,6 +476,14 @@ pub struct Store {
     /// Open windows (non-private tabs) for "restore tabs on startup", and
     /// their frames (restored always).
     pub session: Vec<SessionWindow>,
+    /// The session before this one, for "Reopen Last Session" (`reopen.rs`).
+    pub last_session: Vec<SessionWindow>,
+    /// The session file says "still running" until Foxlite quits.
+    pub running: bool,
+    /// It said so at launch: Foxlite didn't get to quit last time.
+    pub crashed: bool,
+    /// Nothing was saved yet: Foxlite is new here.
+    pub fresh: bool,
     /// host → favicon URL (http(s) only).
     pub favicons: HashMap<String, String>,
     /// host → per-site settings (zoom, permissions).
@@ -627,6 +639,7 @@ impl Store {
         self.url_counts.clear();
         self.settings.home_hidden.clear();
         self.history_saved = 0;
+        self.last_session.clear();
         self.flag_rewrite();
     }
 
@@ -648,10 +661,25 @@ impl Store {
         true
     }
 
+    /// The visit of `url` just recorded in `profile` never came to a page (it
+    /// has no title either): forget it. An older one stays.
+    pub fn never_opened(&mut self, profile: u64, url: &str) -> bool {
+        const JUST: u64 = 120; // (WebKit gives up after a minute)
+        let url = &*crate::url_util::without_login(url);
+        let last = self.history.iter().rfind(|e| e.profile == profile);
+        let ts = last
+            .filter(|e| e.url == url && e.title.is_empty())
+            .map(|e| e.ts)
+            .filter(|ts| now_secs().saturating_sub(*ts) < JUST);
+        ts.is_some_and(|ts| self.remove_visit(profile, url, ts))
+    }
+
     /// Remove `profile`'s visits at or after `since` (epoch seconds) —
     /// "Clear the last hour / today / …" (0 = all of them). Returns how many
-    /// went.
+    /// went. (The last session's addresses are history too: they go whatever
+    /// the range.)
     pub fn clear_history_since(&mut self, profile: u64, since: u64) -> usize {
+        self.last_session.retain(|w| w.profile != profile);
         if since == 0 {
             self.settings.home_hidden.retain(|h| h.profile != profile);
         }
@@ -1079,6 +1107,10 @@ struct SettingsFile {
 #[serde(default)]
 struct SessionFile {
     windows: Vec<SessionWindow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    last: Vec<SessionWindow>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    running: bool,
     /// Single-window layout (before multiple windows), read for migration.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tabs: Vec<SessionTab>,
@@ -1231,7 +1263,8 @@ impl Store {
         fn any<'a>(urls: impl Iterator<Item = &'a mut String>) -> bool {
             urls.map(drop_login).filter(|had| *had).count() > 0
         }
-        let tabs = self.session.iter_mut().flat_map(|w| w.tabs.iter_mut());
+        let windows = self.session.iter_mut().chain(&mut self.last_session);
+        let tabs = windows.flat_map(|w| w.tabs.iter_mut());
         let had = [
             (
                 Dirty::History,
@@ -1254,17 +1287,20 @@ impl Store {
             .collect()
     }
 
+    fn session_file(&self) -> SessionFile {
+        SessionFile {
+            windows: self.session.clone(),
+            last: self.last_session.clone(),
+            running: self.running,
+            ..Default::default()
+        }
+    }
+
     /// Write what [`Self::drop_logins`] cleaned back to its file in `dir`,
     /// before the saver is up. (History and settings are the caller's.)
     fn write_cleaned(&self, dir: &std::path::Path, part: Dirty) {
         match part {
-            Dirty::Session => {
-                let file = SessionFile {
-                    windows: self.session.clone(),
-                    ..Default::default()
-                };
-                write_json(&dir.join("session.json"), &file);
-            }
+            Dirty::Session => write_json(&dir.join("session.json"), &self.session_file()),
             Dirty::Downloads => write_json(&dir.join("downloads.json"), &self.downloads),
             Dirty::Favicons => write_json(&dir.join("favicons.json"), &self.favicons),
             Dirty::History | Dirty::Settings => {}
@@ -1316,6 +1352,7 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
     let mut migrated = false;
 
     let legacy_path = paths.legacy();
+    let new_here = !paths.settings().exists() && !legacy_path.exists();
     if !paths.settings().exists() && legacy_path.exists() {
         let old: LegacyStore = read_json(&legacy_path);
         store.settings = old.settings;
@@ -1354,7 +1391,10 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
         store.folders = sf.folders;
         store.sites = sf.sites;
         store.profiles = sf.profiles;
-        let ss: SessionFile = read_json(&paths.session());
+        let mut ss: SessionFile = read_json(&paths.session());
+        store.last_session = std::mem::take(&mut ss.last);
+        store.running = ss.running;
+        store.crashed = ss.running;
         store.session = ss.into_windows();
         store.history = read_history(&paths.history());
         store.favicons = read_json(&paths.favicons());
@@ -1413,6 +1453,7 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
         };
         migrated = true;
     }
+    store.fresh = new_here;
     (store, migrated)
 }
 
@@ -1715,13 +1756,10 @@ fn write_kind(app: &AppHandle, kind: Dirty, force_rewrite: bool) {
             write_json(&paths.settings(), &file);
         }
         Dirty::Session => {
-            let file = {
-                let s = store.lock().unwrap_or_else(|e| e.into_inner());
-                SessionFile {
-                    windows: s.session.clone(),
-                    ..Default::default()
-                }
-            };
+            let file = store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_file();
             write_json(&paths.session(), &file);
         }
         Dirty::Downloads => {
@@ -2055,6 +2093,48 @@ mod tests {
     }
 
     #[test]
+    fn the_session_before_is_kept_apart_until_its_history_goes() {
+        let of = |profile| SessionWindow {
+            tabs: vec![SessionTab {
+                url: "https://a.example/".into(),
+                ..Default::default()
+            }],
+            profile,
+            ..Default::default()
+        };
+        let mut s = Store {
+            last_session: vec![of(0), of(7)],
+            running: true,
+            ..Default::default()
+        };
+        let saved = serde_json::to_string(&s.session_file()).unwrap();
+        let back: SessionFile = serde_json::from_str(&saved).unwrap();
+        assert!(back.running && back.last == s.last_session);
+        assert!(back.into_windows().is_empty(), "not open now");
+        s.clear_history_since(7, 100);
+        assert_eq!(s.last_session.len(), 1, "only that profile's");
+        s.clear_history();
+        assert!(s.last_session.is_empty());
+    }
+
+    #[test]
+    fn an_address_that_never_opened_is_no_visit() {
+        let mut s = Store::default();
+        let (good, typo) = ("https://example.com/", "https://exmaple.com/");
+        s.record_visit(0, good, "");
+        assert!(s.set_title_for(0, good, "Example"));
+        assert!(!s.never_opened(0, good), "it was there once");
+        s.record_visit(0, typo, "");
+        assert!(!s.never_opened(0, good), "not the last one");
+        assert!(s.never_opened(0, typo) && !s.never_opened(0, typo));
+        assert_eq!(s.history.len(), 1);
+        // Not one from long ago that never got a title.
+        s.record_visit(0, typo, "");
+        s.history[1].ts -= 1000;
+        assert!(!s.never_opened(0, typo));
+    }
+
+    #[test]
     fn history_entries_and_ranges_can_be_removed() {
         let mut s = Store::default();
         for (i, url) in ["https://a.com/", "https://b.com/", "https://a.com/x"]
@@ -2254,6 +2334,10 @@ mod tests {
                 .unwrap(),
             session: serde_json::from_value(serde_json::json!([{ "tabs": [{ "url": with }] }]))
                 .unwrap(),
+            last_session: serde_json::from_value(
+                serde_json::json!([{ "tabs": [{ "url": with }] }]),
+            )
+            .unwrap(),
             ..Default::default()
         };
         s.favicons.insert("a.example".into(), format!("{with}.png"));
@@ -2269,6 +2353,7 @@ mod tests {
             serde_json::to_string(&s.history),
             serde_json::to_string(&s.bookmarks),
             serde_json::to_string(&s.session),
+            serde_json::to_string(&s.last_session),
             serde_json::to_string(&s.downloads),
             serde_json::to_string(&s.favicons),
         ];

@@ -43,6 +43,10 @@ pub struct Tab {
     pub security: &'static str,
     /// The reader (`reader.rs`): "" (no article here), "available", "on".
     pub reader: &'static str,
+    /// It shows Foxlite's page about `url`, which couldn't be opened
+    /// (`error_page`). Not sent to the UI.
+    #[serde(skip)]
+    pub failed: bool,
     /// Playing sound right now / muted by the user.
     pub audible: bool,
     pub muted: bool,
@@ -131,6 +135,11 @@ impl Tab {
     pub fn is_internal(&self) -> bool {
         self.url.is_empty()
     }
+
+    /// A New Tab page: nothing one would want back.
+    pub fn is_blank(&self) -> bool {
+        self.is_internal() && (self.page.is_empty() || self.page == crate::url_util::NEW_TAB_PAGE)
+    }
 }
 
 /// Tab ids that are agent tabs (`AgentMark`), registered before their
@@ -182,7 +191,10 @@ pub fn may_invoke(label: &str) -> bool {
 /// A closed tab remembered for "Reopen Closed Tab" (⌘⇧T).
 #[derive(Clone)]
 pub struct ClosedTab {
+    /// Names it in History ▸ Recently Closed.
+    pub id: usize,
     pub url: String,
+    pub title: String,
     pub page: String,
     /// Its tab group: it goes back into it if the group is still open.
     pub group: Option<u64>,
@@ -475,11 +487,13 @@ impl BrowserState {
         if !tab.owners() {
             return;
         }
-        let Some((url, _)) = tab.lasting() else {
+        let Some((url, title)) = tab.lasting() else {
             return;
         };
         self.recently_closed.push(ClosedTab {
+            id: tab.id,
             url,
+            title,
             page: tab.page.clone(),
             group: tab.group,
             profile,
@@ -499,6 +513,11 @@ impl BrowserState {
         }
     }
 
+    /// Forget the tabs closed in windows of `profile`: they are history.
+    pub fn forget_closed(&mut self, profile: u64) {
+        self.recently_closed.retain(|c| c.profile != profile);
+    }
+
     /// Take the tab last closed in a window of `profile` (⇧⌘T).
     pub fn take_closed(&mut self, profile: u64) -> Option<ClosedTab> {
         let i = self
@@ -507,11 +526,25 @@ impl BrowserState {
             .rposition(|c| c.profile == profile)?;
         Some(self.recently_closed.remove(i))
     }
+
+    /// Take closed tab `id` of `profile` (History ▸ Recently Closed).
+    pub fn take_closed_tab(&mut self, id: usize, profile: u64) -> Option<ClosedTab> {
+        let i = self
+            .recently_closed
+            .iter()
+            .position(|c| c.id == id && c.profile == profile)?;
+        Some(self.recently_closed.remove(i))
+    }
 }
 
 impl WinState {
     pub fn active_tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
+    }
+
+    /// Just the New Tab page it was opened with.
+    pub fn untouched(&self) -> bool {
+        matches!(&self.tabs[..], [t] if t.is_blank() && !t.incognito)
     }
 
     /// Mark the currently-active tab as "just deactivated" — its idle clock
@@ -704,6 +737,7 @@ mod tests {
             progress: 0.0,
             security: "",
             reader: "",
+            failed: false,
             audible: false,
             muted: false,
             last_active: None,
@@ -816,6 +850,20 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_tab_keeps_its_history_until_that_is_cleared() {
+        let mut s = BrowserState::default();
+        for (id, profile) in [(1, 0), (2, 7), (3, 0)] {
+            let mut t = tab(id);
+            t.slept = Some(vec![id as u8; 9]);
+            s.remember_closed(&t, profile);
+        }
+        assert_eq!(s.take_closed_tab(1, 0).unwrap().slept, Some(vec![1; 9]));
+        s.forget_closed(0);
+        assert!(s.take_closed(0).is_none() && s.recently_closed.len() == 1);
+        assert_eq!(s.take_closed(7).unwrap().slept, Some(vec![2; 9]));
+    }
+
+    #[test]
     fn closed_tabs_reopen_only_in_their_own_profile() {
         let (home, work) = (0, 7);
         let mut s = BrowserState::new();
@@ -832,7 +880,11 @@ mod tests {
         for i in 0..CLOSED_CAP * 2 {
             s.remember_closed(&tab(i), home);
         }
-        assert_eq!(s.take_closed(work).unwrap().url, tab(1).url);
+        assert!(
+            s.take_closed_tab(1, home).is_none(),
+            "nor by its place in the menu"
+        );
+        assert_eq!(s.take_closed_tab(1, work).unwrap().url, tab(1).url);
     }
 
     #[test]

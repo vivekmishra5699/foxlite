@@ -554,6 +554,25 @@ async function loadSites() {
         l.append(sel);
         perms.append(l);
       }
+      // Links to other apps it may open without a question.
+      for (const [scheme, app] of site.apps) {
+        const l = document.createElement("label");
+        l.textContent = `Links to ${app}`;
+        const sel = document.createElement("select");
+        for (const [v, t] of [
+          ["ask", "Ask"],
+          ["open", "Open"],
+        ]) {
+          sel.append(Object.assign(document.createElement("option"), { value: v, textContent: t }));
+        }
+        sel.value = "open";
+        sel.addEventListener("change", async () => {
+          await invoke("set_site_app", { host: site.host, scheme, allowed: sel.value === "open" });
+          toast("Saved");
+        });
+        l.append(sel);
+        perms.append(l);
+      }
       if (site.zoom) {
         perms.append(Object.assign(document.createElement("span"), { textContent: `Zoom ${Math.round(site.zoom * 100)}%` }));
       }

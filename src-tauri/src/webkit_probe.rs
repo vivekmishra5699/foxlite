@@ -5,7 +5,7 @@
 //!
 //! Covers what no unit test can: the per-site blocking switch, login
 //! prompts, the isolated world with the login script in it, what agents get
-//! of the owner's tab, and the native panels. `FOXLITE_PROBE_SHOTS=<folder>`
+//! of the owner's tab, error pages, quitting, and the native panels. `FOXLITE_PROBE_SHOTS=<folder>`
 //! also draws the panels to PNGs.
 
 mod pages;
@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,11 +62,6 @@ define_class!(
             handler.call((1,));
         }
 
-        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
-        fn response(&self, _view: &AnyObject, _r: &AnyObject, handler: &Block<dyn Fn(isize)>) {
-            handler.call((1,));
-        }
-
         #[unsafe(method(webView:didCommitNavigation:))]
         fn committed(&self, view: &WKWebView, _navigation: *mut AnyObject) {
             if let Some(label) = native::view_label(view) {
@@ -92,6 +87,21 @@ define_class!(
             crate::full_screen::moved("tab-9");
             // As `tabs::on_page_loaded` does.
             native::page_inspectable(view, true);
+        }
+
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn answered(&self, _view: &AnyObject, r: &AnyObject, handler: &Block<dyn Fn(isize)>) {
+            let at: Retained<AnyObject> = unsafe { msg_send![r, response] };
+            let at: Option<Retained<NSURL>> = unsafe { msg_send![&*at, URL] };
+            let at = at.and_then(|u| u.absoluteString()).map(|u| u.to_string());
+            // (A download is no page either.)
+            let file = at.is_some_and(|u| u.ends_with("/file"));
+            handler.call((isize::from(!file),));
+        }
+
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn gone(&self, view: &WKWebView) {
+            unsafe { view.reload() }; // as Tauri does
         }
 
         #[unsafe(method(webView:didFinishNavigation:))]
@@ -121,6 +131,46 @@ thread_local! {
     static LATER: RefCell<Vec<Later>> = const { RefCell::new(Vec::new()) };
     /// What HTTPS-first was asked about the “bank” and what it said.
     static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+type QuitReply = Box<dyn FnOnce(bool)>;
+
+thread_local! {
+    /// AppKit's quit, waiting for a page.
+    static QUIT: RefCell<Option<QuitReply>> = const { RefCell::new(None) };
+    /// What the page did about it.
+    static ANSWER: RefCell<&'static str> = const { RefCell::new("") };
+}
+
+/// The page asked to close answered: Foxlite stays, whatever it said.
+fn page_answered(what: &'static str) {
+    let Some(reply) = QUIT.with(|q| q.borrow_mut().take()) else {
+        return;
+    };
+    ANSWER.with(|a| *a.borrow_mut() = what);
+    if what == "closes" {
+        return reply(false);
+    }
+    // The last window's close button while the question is up, and only then
+    // the answer.
+    native_privacy::request_quit();
+    let reply = std::cell::Cell::new(Some(reply));
+    let later = RcBlock::new(move |_: *mut AnyObject| {
+        if let Some(reply) = reply.take() {
+            reply(false);
+        }
+    });
+    unsafe {
+        let timer: Retained<AnyObject> = msg_send![
+            class!(NSTimer),
+            timerWithTimeInterval: 0.5f64,
+            repeats: false,
+            block: &*later
+        ];
+        let run: Retained<AnyObject> = msg_send![class!(NSRunLoop), mainRunLoop];
+        let modes = ns_string!("kCFRunLoopCommonModes");
+        let _: () = msg_send![&*run, addTimer: &*timer, forMode: modes];
+    }
 }
 
 /// (tab, address, the page to show for it instead of loading it)
@@ -153,6 +203,23 @@ define_class!(
                 POPUP.with(|p| *p.borrow_mut() = Some(view.clone()));
                 Some(view)
             }
+        }
+
+        #[unsafe(method(webViewDidClose:))]
+        fn closed(&self, _view: &WKWebView) {
+            page_answered("closes");
+        }
+
+        #[unsafe(method(_webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn leave(
+            &self,
+            _view: &WKWebView,
+            _message: *mut NSString,
+            _frame: *mut AnyObject,
+            handler: &Block<dyn Fn(objc2::runtime::Bool)>,
+        ) {
+            handler.call((objc2::runtime::Bool::NO,));
+            page_answered("asks");
         }
     }
 
@@ -272,6 +339,12 @@ fn pause(secs: f64) {
 
 /// `/turn` has been a page already.
 static TURNED: AtomicBool = AtomicBool::new(false);
+
+/// Times Try Again was pressed.
+static AGAIN: AtomicU32 = AtomicU32::new(0);
+
+/// Times `/news` was asked for.
+static NEWS: AtomicU32 = AtomicU32::new(0);
 
 /// Requests seen: "host path authorization".
 type Seen = Arc<Mutex<Vec<String>>>;
@@ -549,6 +622,28 @@ fn answer(mut s: TcpStream, seen: &Seen) {
              pass.value = 'secret'; host.attachShadow({{ mode: 'closed' }}).innerHTML =\
              '<input value=x style=\"width:100px;height:30px;border:0;background:#00f\">'</script>"
         ),
+        // Links to other apps: one by itself, then a row to click (the last
+        // in another site's frame).
+        "/apps" => format!(
+            "<title>apps</title><body style='margin:0'><style>a, button, iframe {{ position: absolute; top: 0; \
+             width: 100px; height: 100px; border: 0; background: #ccc }}</style>\
+             <a href='mailto:a@b.example' style='left:0'>mail</a>\
+             <a href='zoommtg://zoom.example/new' target=_blank style='left:100px'>new</a>\
+             <button onclick='window.open(\"zoommtg://zoom.example/open\")' style='left:200px'>open</button>\
+             <button onclick='location = \"zoommtg://zoom.example/go\"' style='left:300px'>go</button>\
+             <iframe src='http://{other}:{port}/app-frame' style='left:400px'></iframe>\
+             <script>onload = () => location = 'zoommtg://zoom.example/alone'</script>"
+        ),
+        "/app-frame" => "<body style='margin:0'><a href='tel:+1900' \
+             style='display:block;height:100px'>call</a>"
+            .to_string(),
+        // (The selection is in another site's frame.)
+        "/selected" => format!(
+            "<title>selected</title><iframe src='http://{other}:{port}/selected-frame'></iframe>"
+        ),
+        "/selected-frame" => "<body style='height:100px'>in a frame<script>\
+             onclick = () => getSelection().selectAllChildren(document.body)</script>"
+            .to_string(),
         "/blue" => "<title>blue</title><body style='background:#00f'>".to_string(),
         "/hang" => {
             std::thread::sleep(Duration::from_millis(1500));
@@ -599,6 +694,12 @@ fn answer(mut s: TcpStream, seen: &Seen) {
             "<title>slow</title>at last".to_string()
         }
         "/done" => "<title>done</title>signed in".to_string(),
+        // Another page each time; kept for a second.
+        "/news" => {
+            more = "Cache-Control: max-age=1\r\n".into();
+            let n = NEWS.fetch_add(1, Ordering::SeqCst);
+            format!("<title>news {n}</title>")
+        }
         "/story" => {
             // As strict as pages get: no styles, no scripts, no HTML from strings.
             more = "Content-Security-Policy: default-src 'none'; \
@@ -622,8 +723,13 @@ fn answer(mut s: TcpStream, seen: &Seen) {
     let _ = write!(
         s,
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\n{more}Connection: close\r\n\r\n{body}",
-        body.len()
+         {}{more}Connection: close\r\n\r\n{body}",
+        body.len(),
+        if route == "/news" {
+            ""
+        } else {
+            "Cache-Control: no-store\r\n"
+        }
     );
 }
 
@@ -663,6 +769,9 @@ impl Probe {
 
     /// The owner's Reload.
     fn reload(&self) {
+        if native::retry_in(&self.view, "tab-1") {
+            return;
+        }
         native::owner_goes("tab-1", &native::addresses(&self.view).1);
         unsafe { self.view.reload() };
     }
@@ -886,6 +995,7 @@ fn build(mtm: MainThreadMarker) -> Probe {
         // As in the app: before a view gets the delegate.
         assert!(native::guard_navigations(Navigation::class()));
         native_privacy::install_nav_methods(Navigation::class() as *const AnyClass as *mut AnyClass);
+        crate::external_links::install(Windows::class() as *const AnyClass as *mut AnyClass);
         native::guard_responses(Navigation::class());
         native::install_download_hooks(Navigation::class() as *const AnyClass as *mut AnyClass);
         let config = WKWebViewConfiguration::new(mtm);
@@ -965,10 +1075,12 @@ fn https_first_hooks(port: u16) {
             true
         }),
         failed: Box::new(move |label, failing, domain, code, private| {
-            let failing = failing.map(|f| as_bank(&f));
-            if let Some((http, why)) = failed_for_probe(label, failing.as_deref(), domain, code) {
+            let failing = failing.map(as_bank);
+            let offer = failed_for_probe(label, failing.as_deref(), domain, code);
+            offer.is_some_and(|(http, why)| {
                 show(label, http, why, private);
-            }
+                true
+            })
         }),
     });
 }
@@ -984,7 +1096,10 @@ fn wait_https(p: &Probe, secs: f64, mut done: impl FnMut() -> bool) -> bool {
             else {
                 continue;
             };
-            native_privacy::load_in(&view, &label, &url, page.as_deref(), 10.0);
+            let page = page
+                .as_deref()
+                .map(|html| (crate::https_first::OWN_PAGE, html));
+            native_privacy::load_in(&view, &label, &url, page, 10.0);
         }
         done()
     })
@@ -1584,6 +1699,268 @@ fn addresses(p: &mut Probe) {
     let typed = now().url == moved;
     let ok = p.titled("slow") && now().url == p.url("localhost", "/slow?moved");
     p.check("address: a redirect's shows with its page", typed && ok);
+    native::forget("tab-1");
+    native::name_view(&p.view, "tab-1".into());
+}
+
+/// A server of its own that can go: its page, and what ends it.
+fn passing(at: &str) -> (String, impl FnOnce()) {
+    let listener = TcpListener::bind(at).expect("a port");
+    let at = listener.local_addr().expect("address");
+    let gone = Arc::new(AtomicBool::new(false));
+    let over = gone.clone();
+    let serving = std::thread::spawn(move || {
+        let mut open: Vec<TcpStream> = Vec::new();
+        for s in listener.incoming().flatten() {
+            if over.load(Ordering::SeqCst) {
+                break;
+            }
+            open.extend(s.try_clone());
+            std::thread::spawn(move || answer(s, &Seen::default()));
+        }
+        // (WebKit may have one ready for the next request.)
+        for s in open {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    let end = move || {
+        gone.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(at);
+        let _ = serving.join();
+    };
+    (format!("http://{at}/passing"), end)
+}
+
+/// The addresses in the back list, then the one on screen, then those ahead.
+fn list_of(view: &WKWebView) -> Vec<String> {
+    let url = |i: &AnyObject| -> String {
+        let u: Option<Retained<NSURL>> = unsafe { msg_send![i, URL] };
+        let u = u.and_then(|u| u.absoluteString());
+        u.map(|u| u.to_string()).unwrap_or_default()
+    };
+    let all = |list: &AnyObject| -> Vec<String> {
+        let n: usize = unsafe { msg_send![list, count] };
+        (0..n)
+            .map(|i| -> Retained<AnyObject> { unsafe { msg_send![list, objectAtIndex: i] } })
+            .map(|i| url(&i))
+            .collect()
+    };
+    unsafe {
+        let list: Retained<AnyObject> = msg_send![view, backForwardList];
+        let back: Retained<AnyObject> = msg_send![&*list, backList];
+        let current: Option<Retained<AnyObject>> = msg_send![&*list, currentItem];
+        let ahead: Retained<AnyObject> = msg_send![&*list, forwardList];
+        let mut urls = all(&back);
+        urls.extend(current.map(|i| url(&i)));
+        urls.extend(all(&ahead));
+        urls
+    }
+}
+
+/// The page about an address that can't be opened (`error_page`).
+fn errors(p: &mut Probe) {
+    use crate::error_page;
+    native_privacy::set_https_hooks(native_privacy::HttpsHooks {
+        policy: Box::new(|_, _| false),
+        failed: Box::new(|_, _, _, _, _| false),
+    });
+    error_page::on_again(Box::new(|_| {
+        AGAIN.fetch_add(1, Ordering::SeqCst);
+    }));
+    let states: Arc<Mutex<Vec<native::NavState>>> = Arc::default();
+    let set = states.clone();
+    native::observe_view(
+        "tab-1".into(),
+        p.view.clone(),
+        Box::new(move |nav| set.lock().unwrap().push(nav)),
+    );
+    let now = || states.lock().unwrap().last().cloned().unwrap_or_default();
+    // Until nothing loads any more; Try Again is Reload, as in the app.
+    let settled = |p: &Probe| {
+        pause(0.3);
+        if AGAIN.swap(0, Ordering::SeqCst) > 0 {
+            p.reload();
+            pause(0.3);
+        }
+        wait(8.0, || !now().loading);
+        pause(0.1);
+        (title_of(&p.view), now().failed)
+    };
+    let press = |p: &Probe| p.eval("document.getElementById('again').click()");
+    let refused = ("Can’t connect to the site".to_string(), true);
+    let base = list_of(&p.view).len();
+    let start = p.url("127.0.0.1", "/page");
+    p.load(&start);
+
+    // The spinner: there before the site answers, gone with whatever ends it.
+    let hang = p.url("127.0.0.1", "/hang");
+    p.go(&hang);
+    let ok = wait(0.5, || now().loading && now().url == hang);
+    p.check("loading: at once, before the site answers", ok);
+    pause(0.2); // (in its first few milliseconds, WebKit drops a load and says nothing)
+    unsafe { p.view.stopLoading() };
+    let ok = wait(0.5, || !now().loading) && now().page == start && !now().failed;
+    p.check("loading: Stop ends it, on the page before", ok);
+    for (what, path) in [("an empty answer", "/nothing"), ("a download", "/file")] {
+        p.go(&p.url("127.0.0.1", path));
+        let begun = wait(0.5, || now().loading);
+        let ok = wait(2.0, || !now().loading) && now().page == start && !now().failed;
+        p.check(&format!("loading: {what} ends it"), begun && ok);
+    }
+
+    // A typed address where nobody answers.
+    let (news, shut) = passing("127.0.0.1:0");
+    let at = news.split('/').nth(2).unwrap_or_default().to_string();
+    let news = news.replace("/passing", "/news");
+    p.load(&news);
+    let first = title_of(&p.view);
+    p.load(&start);
+    shut();
+    pause(1.2); // (`/news` is stale now)
+    let list = |p: &Probe| list_of(&p.view).split_off(base);
+    let before = list(p);
+    states.lock().unwrap().clear();
+    p.go(&news);
+    p.check("error page: comes", settled(p) == refused);
+    p.check(
+        "error page: stands under the address that failed",
+        now().url == news && now().page == news && !now().loading,
+    );
+    // (Told of in the same turn of the run loop, the page before never shows.)
+    let shown: Vec<String> = states
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.url.clone())
+        .collect();
+    let typed = shown.iter().position(|u| *u == news).unwrap_or(shown.len());
+    let back = shown[typed..].iter().rposition(|u| *u != news);
+    let flash = states.lock().unwrap()[typed..]
+        .iter()
+        .any(|s| s.url != news && s.loading);
+    p.check(
+        "error page: the address stays meanwhile",
+        back.is_some() && !flash,
+    );
+    let who = p.eval("origin + ' ' + document.URL + ' ' + !!window.opener");
+    p.check(
+        "error page: of neither the site's nor Foxlite's origin",
+        who == format!("null {} false", error_page::PAGE),
+    );
+    let with_it = [before.clone(), vec![news.clone()]].concat();
+    p.check("error page: one entry in the list", list(p) == with_it);
+
+    if std::env::var_os("FOXLITE_PROBE_SHOTS").is_some() {
+        for look in ["NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"] {
+            unsafe {
+                let name = NSString::from_str(look);
+                let to: Retained<AnyObject> =
+                    msg_send![class!(NSAppearance), appearanceNamed: &*name];
+                let _: () = msg_send![&*p.view, setAppearance: &*to];
+            }
+            pause(0.3);
+            snapshot(p, &format!("error-{look}"));
+        }
+        let none: *mut AnyObject = std::ptr::null_mut();
+        let _: () = unsafe { msg_send![&*p.view, setAppearance: none] };
+    }
+
+    // In vain, as often as one likes; then the site is back.
+    for _ in 0..2 {
+        press(p);
+        let ok = settled(p) == refused && list(p) == with_it;
+        p.check("error page: Try Again tries, in vain", ok);
+    }
+    p.reload();
+    let ok = settled(p) == refused && list(p) == with_it;
+    p.check("error page: so does Reload", ok);
+    let (_, shut) = passing(&at);
+    press(p);
+    let (title, failed) = settled(p);
+    p.check(
+        "error page: Try Again opens the site, and not an old copy",
+        !failed && title.starts_with("news") && title != first && now().page == news,
+    );
+    p.check("error page: and is gone from the list", list(p) == with_it);
+
+    // A page that was there: Reload fails, then Back to it does.
+    shut();
+    p.reload();
+    let ok = settled(p) == refused && list(p) == with_it;
+    p.check("error page: instead of a page whose Reload fails", ok);
+    native::go_back_in(&p.view, "tab-1");
+    let ok = wait(5.0, || {
+        !now().failed && now().url == start && !now().loading
+    });
+    p.check("error page: Back leads to the page before", ok);
+    let ahead: Vec<String> = (0..6).map(|i| format!("{start}?{i}")).collect();
+    p.go(&news);
+    settled(p);
+    for url in &ahead {
+        p.load(url); // (more pages than WebKit keeps alive)
+    }
+    let long = list(p);
+    unsafe {
+        let list: Retained<AnyObject> = msg_send![&*p.view, backForwardList];
+        let item: Retained<AnyObject> = msg_send![&*list, itemAtIndex: -6isize];
+        let _: *mut AnyObject = msg_send![&*p.view, goToBackForwardListItem: &*item];
+    }
+    let ok = settled(p) == refused && now().url == news && list(p) == long;
+    p.check("error page: Back to a page that is gone keeps the list", ok);
+
+    // Back online: WebKit tells the page.
+    let tell = |p: &Probe| p.eval("dispatchEvent(new Event('online')); 0");
+    tell(p);
+    wait(1.5, || AGAIN.load(Ordering::SeqCst) > 0);
+    let alone = AGAIN.swap(0, Ordering::SeqCst) == 0;
+    p.load(&start);
+    error_page::failed(&p.view, "tab-1", Some(&start), "NSURLErrorDomain", -1009);
+    let ok = settled(p).0 == "You’re offline";
+    tell(p);
+    let ok = ok && wait(3.0, || AGAIN.load(Ordering::SeqCst) > 0);
+    p.check(
+        "error page: only the offline one tries by itself",
+        ok && alone,
+    );
+    p.reload();
+    settled(p);
+    AGAIN.store(0, Ordering::SeqCst);
+
+    // A web page has no use for our addresses.
+    for js in [
+        "location = 'foxlite-page://error/again'; 0",
+        "document.body.append(Object.assign(document.createElement('iframe'), \
+         { src: 'foxlite-page://error/again' })); 0",
+        "location = 'foxlite-page://error/'; 0",
+    ] {
+        p.eval(js);
+        pause(0.4);
+        let ok = AGAIN.load(Ordering::SeqCst) == 0 && now().page == start && !now().failed;
+        p.check("error page: isn't for web pages to use", ok);
+    }
+
+    // Its process dies: once it is loaded again, twice it isn't.
+    let kill = |p: &Probe| {
+        let pid: i32 = unsafe { msg_send![&*p.view, _webProcessIdentifier] };
+        if pid > 1 {
+            let kill = &mut std::process::Command::new("/bin/kill");
+            let _ = kill.args(["-9", &pid.to_string()]).status();
+        }
+        pause(0.5);
+        settled(p)
+    };
+    let list_before = list(p);
+    let ok = kill(p) == ("page".to_string(), false);
+    p.check("crash: the page is loaded again", ok);
+    let (title, failed) = kill(p);
+    p.check(
+        "crash: a second one leads to the error page",
+        failed && title == "This page keeps crashing" && now().url == start,
+    );
+    p.check("crash: in its place in the list", list(p) == list_before);
+    press(p);
+    let ok = settled(p) == ("page".to_string(), false) && list(p) == list_before;
+    p.check("crash: Try Again loads it", ok);
     native::forget("tab-1");
     native::name_view(&p.view, "tab-1".into());
 }
@@ -2768,6 +3145,258 @@ fn panels(p: &mut Probe) {
     }
 }
 
+/// Links to other apps: whose doing, and whose link. (None is opened here.)
+fn other_apps(p: &mut Probe) {
+    use crate::external_links::{self, Link};
+    let links: Arc<Mutex<Vec<Link>>> = Arc::default();
+    let seen = links.clone();
+    external_links::on_link(Box::new(move |l| seen.lock().unwrap().push(l)));
+    POPUP.with(|p| p.borrow_mut().take());
+    let mtm = MainThreadMarker::new().expect("the main thread");
+    let ui: Retained<Windows> = unsafe { msg_send![Windows::alloc(mtm), init] };
+    let _: () = unsafe { msg_send![&*p.view, setUIDelegate: &*ui] };
+    let page = p.url("127.0.0.1", "/apps");
+    let loaded = p.load(&page) && wait(3.0, || !links.lock().unwrap().is_empty());
+    let all = std::mem::take(&mut *links.lock().unwrap());
+    let ok = loaded && all.len() == 1 && all[0].url == "zoommtg://zoom.example/alone";
+    p.check(
+        "other apps: a page by itself is no click",
+        ok && !all[0].user,
+    );
+    pause(1.2); // (WebKit lets a click count for a second)
+    for (x, url, host, clicked) in [
+        (50.0, "mailto:a@b.example", "127.0.0.1", true),
+        (150.0, "zoommtg://zoom.example/new", "127.0.0.1", true),
+        (250.0, "zoommtg://zoom.example/open", "127.0.0.1", false),
+        (350.0, "zoommtg://zoom.example/go", "127.0.0.1", false),
+        (450.0, "tel:+1900", "localhost", true),
+    ] {
+        p.click(x, 50.0);
+        wait(2.0, || !links.lock().unwrap().is_empty());
+        pause(0.1);
+        let got = std::mem::take(&mut *links.lock().unwrap());
+        let want = Link {
+            label: "tab-1".into(),
+            url: url.into(),
+            host: host.into(),
+            secure: false,
+            user: true,
+            clicked,
+            private: true,
+        };
+        let there = p.eval("document.URL") == page;
+        p.check(
+            &format!("other apps: a click on {url}"),
+            got == [want] && there,
+        );
+    }
+    external_links::on_link(Box::new(|_| ()));
+    let none: *mut AnyObject = std::ptr::null_mut();
+    let _: () = unsafe { msg_send![&*p.view, setUIDelegate: none] };
+    let popup = POPUP.with(|p| p.borrow().is_some());
+    p.check("other apps: none of it opened a window", !popup);
+}
+
+/// The right-click menu: ours do what their titles say. (It is never shown:
+/// one with WebKit's items, as `willOpenMenu:` gets it.)
+fn page_menu(p: &mut Probe) {
+    use native::PageHooks;
+    let said: Arc<Mutex<Vec<String>>> = Arc::default();
+    let note = |what: &'static str| {
+        let said = said.clone();
+        move |label: &str, text: String| {
+            said.lock().unwrap().push(format!("{what} {label} {text}"));
+        }
+    };
+    let (open, search) = (note("open"), note("search"));
+    let hooks = PageHooks {
+        open_link: Box::new(move |label, url, front| open(label, format!("{url} {front}"))),
+        close_window: Box::new(|_| ()),
+        permission: Box::new(|_, _, _, _| None),
+        remember_permission: Box::new(|_, _, _, _, _| ()),
+        close_tab: Box::new(|_| ()),
+        close_cancelled: Box::new(|_| ()),
+        open_link_elsewhere: Box::new(|_, _, _| ()),
+        reveal_tab: Box::new(|_| ()),
+        open_link_split: Box::new(|_, _| ()),
+        search_engine: Box::new(|| "Ecosia"),
+        search: Box::new(search),
+        tab_wakes: Box::new(|_| ()),
+        empty_page: Box::new(|_| ()),
+    };
+    let link = "https://a.example/x";
+    let image = "https://a.example/x.png";
+    native::hooks_for_probe(hooks, "tab-1", (link, image));
+    p.load(&p.url("127.0.0.1", "/selected"));
+    pause(0.3);
+    p.click(60.0, 60.0);
+    pause(0.3);
+    // WebKit's own names for its items.
+    let named = |name: &std::ffi::CStr| unsafe {
+        let at = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) as *const *const NSString;
+        at.as_ref().and_then(|s| s.as_ref()).map(|s| s.to_string())
+    };
+    for (name, title, does) in [
+        (
+            c"_WKMenuItemIdentifierOpenLinkInNewWindow",
+            "Open Link in New Tab",
+            "open tab-1 https://a.example/x false",
+        ),
+        (
+            c"_WKMenuItemIdentifierOpenImageInNewWindow",
+            "Open Image in New Tab",
+            "open tab-1 https://a.example/x.png false",
+        ),
+        (
+            c"_WKMenuItemIdentifierSearchWeb",
+            "Search with Ecosia",
+            "search tab-1 in a frame",
+        ),
+    ] {
+        let id = named(name).unwrap_or_default();
+        let shown = unsafe {
+            let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
+            let item: Retained<AnyObject> = msg_send![class!(NSMenuItem), new];
+            let _: () = msg_send![&*item, setIdentifier: &*NSString::from_str(&id)];
+            let _: () = msg_send![&*menu, addItem: &*item];
+            native::adjust_menu(&menu, "tab-1");
+            let target: Option<Retained<AnyObject>> = msg_send![&*item, target];
+            let action: Option<objc2::runtime::Sel> = msg_send![&*item, action];
+            if let (Some(target), Some(action)) = (target, action) {
+                let _: *mut AnyObject =
+                    msg_send![&*target, performSelector: action, withObject: &*item];
+            }
+            let shown: Retained<NSString> = msg_send![&*item, title];
+            shown.to_string()
+        };
+        let done = std::mem::take(&mut *said.lock().unwrap());
+        let ok = shown == title && done == [does];
+        p.check(&format!("menu: {title} ({id})"), ok);
+    }
+}
+
+/// The list behind the Back and Forward buttons.
+fn page_lists(p: &mut Probe) {
+    let [a, b, c] = ["/page?a", "/page?b", "/page?c"].map(|u| p.url("127.0.0.1", u));
+    for url in [&a, &b, &c] {
+        p.load(url);
+    }
+    let view = p.view.clone();
+    let urls = |forward| -> Vec<String> {
+        let list = native::page_list_in(&view, forward);
+        list.into_iter().map(|(_, url)| url).collect()
+    };
+    let back = urls(false);
+    let ok = back.len() > 2 && back[..2] == [b.clone(), a.clone()];
+    p.check("pages behind Back: the nearest first", ok);
+    let other = native::go_to_page_in(&p.view, "tab-1", false, 1, &b);
+    p.check("pages behind Back: not one that moved since", !other);
+    let gone = native::go_to_page_in(&p.view, "tab-1", false, 1, &a);
+    let there = wait(3.0, || native::addresses(&p.view).1 == a);
+    pause(0.2);
+    let ok = gone && there && urls(true) == [b.clone(), c.clone()];
+    p.check("pages behind Back: two at once, the rest ahead", ok);
+    let title = native::page_list_in(&p.view, true).remove(0).0;
+    p.check("pages behind Back: with their titles", !title.is_empty());
+}
+
+/// Edit ▸ Spelling and Grammar, Paste and Match Style: WebKit takes them.
+fn edit_menu(p: &mut Probe) {
+    use crate::edit_menu::{fill_in, PASTE_PLAIN, SPELLING};
+    let titled = |title: &str| -> Retained<AnyObject> {
+        unsafe {
+            msg_send![
+                msg_send![class!(NSMenuItem), alloc],
+                initWithTitle: &*NSString::from_str(title),
+                action: Option::<objc2::runtime::Sel>::None,
+                keyEquivalent: ns_string!("")
+            ]
+        }
+    };
+    let ok = unsafe {
+        let edit: Retained<AnyObject> = msg_send![class!(NSMenu), new];
+        let spelling: Retained<AnyObject> = msg_send![class!(NSMenu), new];
+        let (paste, holder) = (titled(PASTE_PLAIN), titled(SPELLING));
+        let _: () = msg_send![&*holder, setSubmenu: &*spelling];
+        let _: () = msg_send![&*edit, addItem: &*paste];
+        let _: () = msg_send![&*edit, addItem: &*holder];
+        fill_in(&edit);
+        fill_in(&edit); // (twice is once)
+        let items: Retained<objc2_foundation::NSArray<AnyObject>> =
+            msg_send![&*spelling, itemArray];
+        let mut taken = 0;
+        for item in items.iter().chain([paste]) {
+            let action: Option<objc2::runtime::Sel> = msg_send![&*item, action];
+            let Some(action) = action else { continue };
+            let title: Retained<NSString> = msg_send![&*item, title];
+            let takes: bool = msg_send![&*p.view, respondsToSelector: action];
+            let on: bool = msg_send![&*p.view, validateUserInterfaceItem: &*item];
+            if !takes || (!on && action != sel!(pasteAsPlainText:)) {
+                eprintln!("     {title}: WebKit takes it {takes}, now {on}");
+            }
+            taken += i32::from(takes);
+        }
+        items.len() == 6 && taken == 6
+    };
+    p.check("menu: spelling and pasting plainly are WebKit's", ok);
+}
+
+/// ⌘Q, for real: AppKit waits while a page is asked, and "stay" keeps us.
+fn quitting(p: &mut Probe) {
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    static OVER: AtomicBool = AtomicBool::new(false);
+    extern "C" fn quit_anyway() {
+        if !OVER.load(Ordering::SeqCst) {
+            eprintln!("FAIL  quit: it quit although the answer was no");
+            unsafe { libc::_exit(1) };
+        }
+    }
+    unsafe { libc::atexit(quit_anyway) };
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(10));
+        if !OVER.load(Ordering::SeqCst) {
+            eprintln!("FAIL  quit: still waiting for the page");
+            unsafe { libc::_exit(1) };
+        }
+    });
+    let app: Retained<AnyObject> = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    let mtm = MainThreadMarker::new().expect("the main thread");
+    let delegate: Retained<Windows> = unsafe { msg_send![Windows::alloc(mtm), init] };
+    unsafe {
+        let _: () = msg_send![&*app, setDelegate: &*delegate];
+        let _: () = msg_send![&*p.view, setUIDelegate: &*delegate];
+    }
+    let view = p.view.clone();
+    let installed = native_privacy::install_quit_hook(Box::new(move |reply| {
+        ASKED.fetch_add(1, Ordering::SeqCst);
+        QUIT.with(|q| *q.borrow_mut() = Some(reply));
+        let at_once: bool = unsafe { msg_send![&*view, _tryClose] };
+        !at_once
+    }));
+    p.check("quit: AppKit asks us", installed);
+    p.load(&p.url("127.0.0.1", "/page"));
+    p.click(20.0, 20.0); // (a page nobody touched may not object)
+    for (n, expected, objects) in [
+        (1, "closes", "() => {}"),
+        (2, "asks", "(e) => { e.preventDefault(); return 'x' }"),
+    ] {
+        p.eval(&format!("onbeforeunload = {objects}"));
+        pause(0.3);
+        let none: Option<&AnyObject> = None;
+        let _: () = unsafe { msg_send![&*app, terminate: none] };
+        let answer = ANSWER.with(|a| a.take());
+        let ok = ASKED.load(Ordering::SeqCst) == n && answer == expected;
+        p.check(
+            &format!("quit: the page {answer} (expected: {expected}), we stay"),
+            ok,
+        );
+    }
+    OVER.store(true, Ordering::SeqCst);
+    unsafe {
+        let _: () = msg_send![&*app, setDelegate: std::ptr::null::<AnyObject>()];
+    }
+}
+
 /// Everything; exits with the number of failures.
 pub fn run() -> ! {
     let mtm = MainThreadMarker::new().expect("the main thread");
@@ -2788,6 +3417,8 @@ pub fn run() -> ! {
         visits(&mut p);
         full_screen(&mut p);
         our_pages(&mut p);
+        errors(&mut p);
+        other_apps(&mut p);
         inspector(&mut p);
         agents(&mut p);
         prompts(&mut p);
@@ -2797,6 +3428,10 @@ pub fn run() -> ! {
         pages::all(&mut p, &dir);
         reader(&mut p);
         panels(&mut p);
+        page_menu(&mut p);
+        page_lists(&mut p);
+        edit_menu(&mut p);
+        quitting(&mut p);
     }
     let _ = std::fs::remove_dir_all(&dir);
     if !p.failed.is_empty() {

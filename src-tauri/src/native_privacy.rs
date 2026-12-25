@@ -22,8 +22,8 @@ use crate::https_first::NavCheck;
 /// cancel it.
 pub type HttpsPolicy = Box<dyn Fn(&str, &NavCheck) -> bool>;
 /// A provisional load failed: (tab or pop-up, failing URL, error domain,
-/// code, private).
-pub type HttpsFailed = Box<dyn Fn(&str, Option<String>, &str, isize, bool)>;
+/// code, private). `true` = HTTPS-first has a question about it.
+pub type HttpsFailed = Box<dyn Fn(&str, Option<&str>, &str, isize, bool) -> bool>;
 
 /// What the HTTPS-first hooks call (main thread, inside WebKit callouts).
 pub struct HttpsHooks {
@@ -35,9 +35,8 @@ pub struct HttpsHooks {
 pub type BlockingLookup = Box<dyn Fn(&str, bool) -> bool>;
 
 /// `applicationShouldTerminate:` → the app wants to quit. Return `true` to
-/// make AppKit wait, then call the given closure once the work is done (a
-/// timeout replies anyway).
-pub type QuitHook = Box<dyn Fn(Box<dyn FnOnce()>) -> bool>;
+/// make AppKit wait, then call the given closure: quit (`true`) or stay.
+pub type QuitHook = Box<dyn Fn(Box<dyn FnOnce(bool)>) -> bool>;
 
 /// Longest the quit waits for WebKit to clear data.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -289,13 +288,10 @@ mod imp {
             s.map(|s| s.to_string())
         });
         let domain = error.domain().to_string();
-        (hooks.failed)(
-            &label,
-            failing,
-            &domain,
-            error.code(),
-            is_private_view(view),
-        );
+        let (failing, code) = (failing.as_deref(), error.code());
+        if !(hooks.failed)(&label, failing, &domain, code, is_private_view(view)) {
+            crate::error_page::failed(view, &label, failing, &domain, code);
+        }
     }
 
     /// A new page starts loading in the main frame: a login question of the
@@ -303,7 +299,13 @@ mod imp {
     unsafe fn main_frame_leaves(view: &WKWebView, action: &WKNavigationAction) {
         let frame: *mut AnyObject = msg_send![action, targetFrame];
         let main: bool = !frame.is_null() && msg_send![frame, isMainFrame];
-        if let Some(label) = view_label(view).filter(|l| main && crate::http_auth::involved(l)) {
+        let Some(label) = view_label(view).filter(|_| main) else {
+            return;
+        };
+        if crate::native::owner_started(&label) {
+            crate::external_links::left(&label);
+        }
+        if crate::http_auth::involved(&label) {
             if crate::native::is_redirect(action) {
                 // The server's answer to a login, if one was given.
                 crate::http_auth::taken(&label);
@@ -320,6 +322,7 @@ mod imp {
     /// `nav_class` is wry's live navigation-delegate class.
     pub unsafe fn install_nav_methods(nav_class: *mut AnyClass) {
         crate::http_auth::install(nav_class);
+        crate::error_page::install(nav_class);
         let added = objc2::ffi::class_addMethod(
             nav_class,
             sel!(webView:decidePolicyForNavigationAction:preferences:decisionHandler:),
@@ -358,20 +361,31 @@ mod imp {
 
     /// Show `html` as the page for `url` the way WebKit shows error pages:
     /// the back/forward item and the address stay `url`, Reload retries it.
-    pub fn load_error_page(webview: &Webview, html: &str, url: &str) {
+    /// `base` is where it says it comes from (`https_first::OWN_PAGE`,
+    /// `error_page::PAGE`).
+    pub fn load_error_page(webview: &Webview, base: &'static str, html: &str, url: &str) {
         let label = webview.label().to_string();
         let (html, url) = (html.to_string(), url.to_string());
-        with_view(webview, move |v| load_in(v, &label, &url, Some(&html), 0.0));
+        with_view(webview, move |v| {
+            load_in(v, &label, &url, Some((base, &html)), 0.0)
+        });
     }
 
-    /// Load `url` in `v` (tab or pop-up `label`), or show `html` for it.
-    pub(crate) fn load_in(v: &WKWebView, label: &str, url: &str, html: Option<&str>, secs: f64) {
+    /// Load `url` in `v` (tab or pop-up `label`), or show a page (base,
+    /// HTML) for it.
+    pub(crate) fn load_in(
+        v: &WKWebView,
+        label: &str,
+        url: &str,
+        page: Option<(&str, &str)>,
+        secs: f64,
+    ) {
         crate::native::repeat_start(label, url);
         let Some(u) = NSURL::URLWithString(&NSString::from_str(url)) else {
             return;
         };
         unsafe {
-            let Some(html) = html.map(NSString::from_str) else {
+            let Some((base, html)) = page else {
                 // NSURLRequestUseProtocolCachePolicy = 0
                 let request: Retained<AnyObject> = msg_send![
                     class!(NSURLRequest),
@@ -382,8 +396,8 @@ mod imp {
                 let _: *mut AnyObject = msg_send![v, loadRequest: &*request];
                 return;
             };
-            let base = NSString::from_str(crate::https_first::OWN_PAGE);
-            let base = NSURL::URLWithString(&base).unwrap_or_else(|| u.clone());
+            let html = NSString::from_str(html);
+            let base = NSURL::URLWithString(&NSString::from_str(base)).unwrap_or_else(|| u.clone());
             if v.respondsToSelector(sel!(_loadAlternateHTMLString:baseURL:forUnreachableURL:)) {
                 let _: () = msg_send![
                     v,
@@ -800,11 +814,21 @@ mod imp {
         impl QuitHelper {
             #[unsafe(method(reply))]
             fn reply(&self) {
-                reply_terminate();
+                reply_terminate(true);
+            }
+
+            #[unsafe(method(stay))]
+            fn stay(&self) {
+                reply_terminate(false);
             }
 
             #[unsafe(method(terminate))]
             fn terminate(&self) {
+                // It is being asked about already? A second `terminate:` quits
+                // at once, without asking.
+                if QUIT_WAITING.get() {
+                    return;
+                }
                 unsafe {
                     let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
                     let _: () = msg_send![app, terminate: null::<AnyObject>()];
@@ -844,14 +868,25 @@ mod imp {
         }
     }
 
-    fn reply_terminate() {
-        if QUIT_REPLIED.with(|r| r.replace(true)) {
+    /// The one reply to a quit AppKit waits with.
+    fn reply_terminate(quit: bool) {
+        if !QUIT_WAITING.get() || QUIT_REPLIED.replace(true) {
             return;
+        }
+        if !quit {
+            // The next ⌘Q asks again.
+            QUIT_WAITING.set(false);
+            QUIT_REPLIED.set(false);
         }
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let _: () = msg_send![app, replyToApplicationShouldTerminate: true];
+            let _: () = msg_send![app, replyToApplicationShouldTerminate: quit];
         }
+    }
+
+    /// WebKit is clearing data: the quit waits for it, but not for ever.
+    pub fn quit_at_the_latest() {
+        perform_later(sel!(reply), QUIT_TIMEOUT_SECS);
     }
 
     type ShouldTerminateImp =
@@ -868,15 +903,17 @@ mod imp {
             return LATER;
         }
         let wait = QUIT_HOOK.with(|h| {
+            let reply = |quit: bool| {
+                perform_later(if quit { sel!(reply) } else { sel!(stay) }, 0.0);
+            };
             h.borrow()
                 .as_ref()
-                .is_some_and(|hook| hook(Box::new(|| perform_later(sel!(reply), 0.0))))
+                .is_some_and(|hook| hook(Box::new(reply)))
         });
         if !wait {
             return NOW;
         }
         QUIT_WAITING.set(true);
-        perform_later(sel!(reply), QUIT_TIMEOUT_SECS);
         LATER
     }
 
@@ -932,7 +969,7 @@ mod imp {
 
     pub fn set_https_hooks(_hooks: HttpsHooks) {}
     pub fn load_url_with_timeout(_webview: &Webview, _url: &str, _secs: f64) {}
-    pub fn load_error_page(_webview: &Webview, _html: &str, _url: &str) {}
+    pub fn load_error_page(_webview: &Webview, _base: &'static str, _html: &str, _url: &str) {}
     pub fn ensure_tracking_prevention_default() -> Option<bool> {
         None
     }
@@ -978,6 +1015,7 @@ mod imp {
         false
     }
     pub fn request_quit() {}
+    pub fn quit_at_the_latest() {}
 }
 
 pub use imp::*;

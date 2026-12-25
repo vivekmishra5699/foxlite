@@ -397,7 +397,7 @@ pub async fn passwords_import(
 ) -> Result<Option<Imported>, String> {
     guard(&webview)?;
     let path = answer(&app, |_, tx| {
-        let _ = tx.send(native::open_file_dialog());
+        let _ = tx.send(native::open_file_dialog(&[]));
     })
     .await?;
     let Some(path) = path else {

@@ -41,6 +41,12 @@ rest of the system, and the app itself is a ~5 MB binary.
   onto another window's strip to move it there (the page keeps running).
   Every window reopens where it was, at its size; with "restore tabs on
   startup" all windows come back.
+- **Getting back** — History ▸ Reopen Last Session (after a crash or a forced
+  quit Foxlite offers it by itself) and Recently Closed, the last ten tabs
+  closed in this profile, a closed window's too, back with their history;
+  right-click **Back** or **Forward**, or press and
+  hold, for the pages they lead to. Quitting asks like closing a tab does when
+  a page has unsaved changes, and when downloads are still running.
 - **Profiles** (macOS 14+) — keep work and personal logins apart: each
   profile has its own windows, cookies, site data, history, address-bar
   suggestions and recently closed tabs; bookmarks, settings, site
@@ -82,10 +88,22 @@ rest of the system, and the app itself is a ~5 MB binary.
   windows so `window.opener` and `window.close()` work, with the site they show
   first in the title bar, and so do the empty windows a site opens on your
   click and fills later ("Open PDF"); print, reload, zoom, back and forward go
-  to the pop-up in front; the page right-click menu says "Open Link in New Tab" and adds "…in New Window" / "…in Private
-  Tab"; two-finger swipe back/forward, pinch to zoom.
-- **Find in page** — every match highlighted, "3 of 12", as you type; in
-  split view it follows the focused pane.
+  to the pop-up in front; the page right-click menu opens links and pictures in
+  a tab behind the page, adds "…in New Window" / "…in Private Tab", and searches
+  for the selected text with your engine in a new tab; two-finger swipe
+  back/forward, pinch to zoom; misspelled words are underlined (Edit ▸
+  Spelling and Grammar).
+- **When a page doesn't open** — a page of Foxlite's says why (no such server,
+  offline, no answer in time, a bad certificate…), with **Try Again**; the
+  address stays in the bar, and once you are online again it loads by itself.
+  A page that keeps crashing gets one too. The spinner and Stop are there from
+  ↵ on, before the site answers.
+- **Links to other apps** — `mailto:`, `tel:`, Zoom, Teams, Slack, the App
+  Store… open in their app after your click, never by themselves. Foxlite asks
+  first ("Always allow this for …" is per site, in the padlock menu and in
+  Settings ▸ Site permissions); mail opens without a question.
+- **Find in page** (⌘F, then ⌘G / ⇧⌘G) — every match highlighted, "3 of 12", as
+  you type; in split view it follows the focused pane.
 - **Downloads** — a toolbar button with a progress ring (there once you
   have downloaded something), ☰ ▸ Downloads or ⌥⌘L opens the
   downloads list: progress, **cancel**, **retry** (resumes where it
@@ -171,7 +189,8 @@ rest of the system, and the app itself is a ~5 MB binary.
   Settings ▸ Web apps lists them; uninstalling removes the app's data too.
   Install from a Foxlite in Applications, not from the disk image.
 - **Default browser** — Settings ▸ General ▸ Make default (macOS asks to
-  confirm); links and HTML files from other apps open in a new tab.
+  confirm); links and HTML files from other apps open in a new tab, and so
+  does what you pick with File ▸ Open File… (⌘O).
 - **Translate Page** — View menu or right-click: the page opens through
   Google Translate or Yandex Translate, into your system language. Only its
   address is sent, only when you ask — never for private tabs or pages on
@@ -387,7 +406,8 @@ anything in cross-origin frames.
 | Next / previous tab (strip order) / search tabs | ⇧⌘] · ⇧⌘[ · ⇧⌘A |
 | Switch tabs (recent first) | ⌃⇥ · ⌃⇧⇥ |
 | Jump to tab 1–8 / last | ⌘1…8 · ⌘9 |
-| Open location / find in page | ⌘L · ⌘F |
+| Open location / open file | ⌘L · ⌘O |
+| Find in page / next / previous | ⌘F · ⌘G · ⇧⌘G |
 | Copy page link / open typed address in a new tab | ⇧⌘C · ⌘↵ |
 | Back / forward | ⌘[ · ⌘] |
 | Reload / ignoring cache / stop | ⌘R · ⇧⌘R · ⌘. |
@@ -543,6 +563,10 @@ src-tauri/src/
                               reader.css, Mozilla's Readability (unchanged)
   privacy.rs · https_first.rs · native_privacy.rs   tracking prevention, fingerprinting,
                               clear on quit; HTTPS-first; their WebKit hooks
+  error_page.rs               the page about one that couldn't be opened, or keeps crashing
+  external_links.rs           links to other apps: who may open one, the question
+  reopen.rs · quit.rs         the last session, closed tabs, the pages behind Back;
+                              what a quit asks first
   profiles.rs · profiles/model.rs   profiles: switch, add, delete, their menu and settings;
                               the pure list with its unit tests
   store.rs                    settings.json / session.json / history.jsonl / favicons.json,
@@ -566,7 +590,7 @@ src-tauri/src/
                               fetch.rs (downloads), convert.rs (lists → rules, the twin
                               of tools/blocklist/build.mjs), text.rs (big buffers whose
                               memory goes back to the system)
-  menu.rs · commands.rs · own_pages.rs · url_util.rs · watchdog.rs
+  menu.rs · edit_menu.rs · commands.rs · own_pages.rs · url_util.rs · watchdog.rs
   selftest.rs · selftest/ · selftest_privacy.rs   scripted self-tests (debug builds)
   webkit_probe.rs · webkit_probe/   windowless tests of the WebKit hooks (tests/webkit.rs)
 src-tauri/Info.plist          http/https + HTML document types (default-browser choice)
@@ -692,11 +716,11 @@ mock control socket (`src-tauri/tests/agent_cli.rs`, with
 of who is listening); a release build ignores it.
 
 `cargo test --test webkit` drives the real WebKit hooks — per-site blocking,
-login prompts, what the address bar is told, who may open Foxlite's own pages
-and that no Web Inspector gets into them, downloads, drops, printing, pop-ups,
-tabs that sleep and wake, the isolated world,
-filling and saving logins and what a page can try against that, the reader and
-the native panels — in web views that are never put on screen, against a
+login prompts, error pages, links to other apps, quitting, what the address bar
+is told, who may open Foxlite's own pages and that no Web Inspector gets into
+them, downloads, drops, printing, pop-ups, tabs that sleep and wake, the
+isolated world, filling and saving logins and what a page can try against that,
+the reader and the native panels — in web views that are never put on screen, against a
 server on localhost, with a temporary store and a made-up key (never the
 Keychain). `FOXLITE_PROBE_SHOTS=<folder>` also draws the panels to pictures.
 
@@ -805,7 +829,11 @@ Guardrails (from the 2026-08 audit and since — please keep them):
 - Closing a tab = `tabs::close_tab` (asks the page: `beforeunload`);
   `close_tab_now` is the teardown after it, or for pages that can't ask.
   Closing a window asks its pages the same way, one at a time
-  (`windows::request_close`); "Stay on Page" keeps the window.
+  (`windows::request_close`); "Stay on Page" keeps the window. A quit asks
+  those of all windows (`quit.rs`), inside `applicationShouldTerminate:`: AppKit
+  waits for exactly one reply, and runs only the run loop's common modes
+  meanwhile (an `NSTimer` made with `scheduledTimer…` doesn't fire). A page
+  that doesn't answer never holds it up.
 - A JS dialog's WebKit completion handler is called **exactly once**, always
   (WebKit raises if it's dropped) — see `native::run_dialog`.
 - The blocklist is generated, not hand-edited: `npm run blocklist` → commit
@@ -930,14 +958,26 @@ Guardrails (from the 2026-08 audit and since — please keep them):
   and one Foxlite made up is in the vault before a page gets it.
 - The address bar shows where the tab **is**. Where a page or a server's
   redirect is taking it shows only once that page is there; an address the
-  owner asked for shows at once — so call `native::owner_goes` (or
-  `owner_reloads`) right before every load that is the owner's doing. No page
+  owner asked for shows at once — so call `native::owner_goes` right before
+  every load that is the owner's doing, and reload with `native::reload`. No page
   is left out: one a site made up (`blob:`, `data:`, `about:`) shows as that
   (`tabs::show_made_up`), never under the address that was there before. It
   can't be loaded later, so it is no visit, and the session, Reopen Closed
   Tab, Duplicate and bookmarks take the real page before it, which the tab
   remembers in memory (`Tab::lasting`). A pop-up has no address bar, so its
   title starts with the host WebKit committed (`url_util::popup_title`).
+- The page about an address that failed (`error_page.rs`) has an origin of its
+  own, neither the site's nor Foxlite's, and stands in the list under the
+  address that failed. It is loaded inside WebKit's failure callout — later it
+  would be one more entry, or lose to the next load — and goes to that address
+  only by Reload or Try Again. A bad certificate has no way around it.
+- A link to another app leaves Foxlite only through `external_links.rs`: after
+  the owner's own click or typing, to the app named in the question, never from
+  an agent's tab, never for a scheme that runs or reads something here
+  (`NEVER`). After a no, that tab's page stays quiet until the owner goes
+  somewhere.
+- The last session (`Store::last_session`) is history: whatever clears history
+  clears it, and Recently Closed with it.
 - A login inside an address (`https://name:password@site`) is never shown or
   written to disk: whatever keeps an address (tab, visit, bookmark, download,
   icon) takes it through `url_util::without_login`, and `Store::drop_logins`

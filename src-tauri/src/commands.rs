@@ -16,7 +16,7 @@ use crate::{blocklist, profiles, state, tabs, url_util};
 #[tauri::command]
 pub fn navigate(app: AppHandle, webview: tauri::Webview, input: String, typed: Option<bool>) {
     crate::windows::focus_from(&app, &webview);
-    if tabs::reload_made_up(&app, &input) {
+    if tabs::reload_made_up(&app, &input) || crate::external_links::open_typed(&app, &input) {
         return;
     }
     let tab = typed
@@ -323,6 +323,9 @@ pub fn open_url_new_tab(
     from: Option<usize>,
 ) {
     crate::windows::focus_from(&app, &webview);
+    if crate::external_links::open_typed(&app, &url) {
+        return;
+    }
     let source = if typed.unwrap_or(false) {
         crate::https_first::Source::TypedNewTab
     } else {
@@ -1014,6 +1017,9 @@ pub fn clear_range(app: &AppHandle, profile: u64, range: &str) -> usize {
     };
     let n = store::lock(app).clear_history_since(profile, since);
     store::touch(app, Dirty::History);
+    store::touch(app, Dirty::Session); // the last one
+    state::lock(app).forget_closed(profile); // (whatever the range, too)
+    crate::reopen::sync_menu(app);
     if since == 0 {
         store::touch(app, Dirty::Settings); // `home_hidden`
     }

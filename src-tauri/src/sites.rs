@@ -229,21 +229,33 @@ pub struct SiteRow {
     pub location: Option<bool>,
     /// `Some(false)`: ads and trackers let through (`blocking`).
     pub blocking: Option<bool>,
+    /// Links it opens in other apps without a question: (scheme, the app).
+    pub apps: Vec<(String, String)>,
+}
+
+/// (scheme, what to call it) of links to other apps.
+fn named(schemes: impl IntoIterator<Item = String>) -> Vec<(String, String)> {
+    let name = |s: String| (s.clone(), crate::external_links::name_of(&s));
+    schemes.into_iter().map(name).collect()
 }
 
 /// Every site with something saved, alphabetically.
 pub fn site_rows(app: &AppHandle) -> Vec<SiteRow> {
-    let s = store::lock(app);
-    let mut rows: Vec<SiteRow> = s
-        .sites
-        .iter()
+    let saved: Vec<(String, SiteSettings)> = {
+        let s = store::lock(app);
+        let sites = s.sites.iter();
+        sites.map(|(h, site)| (h.clone(), site.clone())).collect()
+    };
+    let mut rows: Vec<SiteRow> = saved
+        .into_iter()
         .map(|(host, site)| SiteRow {
-            host: host.clone(),
+            host,
             zoom: site.zoom,
             camera: site.camera,
             microphone: site.microphone,
             location: site.location,
             blocking: site.blocking,
+            apps: named(site.apps),
         })
         .collect();
     rows.sort_by(|a, b| a.host.cmp(&b.host));
@@ -275,6 +287,8 @@ pub struct SiteInfo {
     /// Ads and trackers are blocked here; `None` while the blocker is off
     /// altogether.
     pub blocking: Option<bool>,
+    /// As [`SiteRow::apps`].
+    pub apps: Vec<(String, String)>,
 }
 
 fn active_site(app: &AppHandle) -> Option<(usize, SiteInfo)> {
@@ -306,9 +320,11 @@ fn active_site(app: &AppHandle) -> Option<(usize, SiteInfo)> {
             }
         }
     }
+    let apps = named(crate::external_links::allowed_for(app, &host, private));
     Some((
         id,
         SiteInfo {
+            apps,
             host,
             security,
             zoom,
@@ -365,6 +381,10 @@ pub fn handle_menu(app: &AppHandle, id: &str) {
                 },
             );
             tabs::reload_tab(app, tab);
+        }
+        app_link if app_link.starts_with("site-app-") => {
+            let scheme = &app_link["site-app-".len()..];
+            crate::external_links::set_allowed(app, &info.host, scheme, false, info.private);
         }
         "site-settings" => crate::profiles::open_settings_at(app, "sites"),
         other => {

@@ -82,13 +82,18 @@ fn clear_store_parts(app: &AppHandle, s: &Settings, keep_session: bool) {
             st.clear_history();
             // Icons of visited sites are history too; bookmarks keep theirs.
             st.prune_favicons();
-            dirty.extend([Dirty::History, Dirty::Favicons, Dirty::Settings]);
+            // (Session: the one before is in that file.)
+            dirty.extend([
+                Dirty::History,
+                Dirty::Favicons,
+                Dirty::Settings,
+                Dirty::Session,
+            ]);
             if !keep_session && s.startup != "restore" {
                 for w in &mut st.session {
                     w.tabs.clear();
                     w.active = 0;
                 }
-                dirty.push(Dirty::Session);
             }
         }
         if s.clear_on_exit_downloads {
@@ -102,9 +107,10 @@ fn clear_store_parts(app: &AppHandle, s: &Settings, keep_session: bool) {
 }
 
 /// Setup, before the first window: HTTPS-first hooks, tracking prevention,
-/// the quit hook, and a clear that the last session still owed.
+/// error pages, the quit hook, and a clear that the last session still owed.
 pub fn init(app: &AppHandle) {
     crate::https_first::init(app);
+    crate::error_page::init(app);
     let itp = native::ensure_tracking_prevention_default();
     crate::dbg_log!("tracking prevention (normal session): {itp:?}");
 
@@ -122,23 +128,25 @@ pub fn init(app: &AppHandle) {
         );
     }
     update_marker(app, any_clear(&s));
-
-    let quit_app = app.clone();
-    native::install_quit_hook(Box::new(move |done| should_wait_for_clear(&quit_app, done)));
+    crate::quit::init(app);
 }
 
-/// `applicationShouldTerminate:`: start the WebKit clear and make AppKit
-/// wait (`true`), or let the quit go ahead (`false`).
-fn should_wait_for_clear(app: &AppHandle, done: Box<dyn FnOnce()>) -> bool {
+/// Does WebKit data have to be cleared before Foxlite may quit?
+pub fn owes_clear(app: &AppHandle) -> bool {
+    let (site, cache) = webkit_kinds(&store::lock(app).settings);
+    (site || cache) && !QUIT_CLEARED.load(Ordering::Acquire)
+}
+
+/// Nothing keeps Foxlite open any more (`quit`): clear, then `done`. The
+/// quit doesn't wait for it for ever.
+pub fn clear_for_quit(app: &AppHandle, done: Box<dyn FnOnce()>) {
     let ((site, cache), stores) = {
         let s = store::lock(app);
         (webkit_kinds(&s.settings), s.profiles.stores())
     };
-    if !(site || cache) || QUIT_CLEARED.load(Ordering::Acquire) {
-        return false;
-    }
+    native::quit_at_the_latest();
     if QUIT_CLEARING.swap(true, Ordering::AcqRel) {
-        return true; // already under way; its completion replies
+        return; // already under way; its completion replies
     }
     let started = Instant::now();
     native::clear_website_data(
@@ -154,16 +162,13 @@ fn should_wait_for_clear(app: &AppHandle, done: Box<dyn FnOnce()>) -> bool {
             done();
         }),
     );
-    true
 }
 
 /// `RunEvent::ExitRequested` (last window closed, `app.exit`): `true` =
 /// prevent it — the app quits through AppKit instead, so the quit hook can
 /// clear WebKit data first.
 pub fn exit_requested(app: &AppHandle) -> bool {
-    let (site, cache) = webkit_kinds(&store::lock(app).settings);
-    let owed = (site || cache) && !QUIT_CLEARED.load(Ordering::Acquire);
-    if owed && native::quit_hook_installed() {
+    if owes_clear(app) && native::quit_hook_installed() {
         native::request_quit();
         return true;
     }

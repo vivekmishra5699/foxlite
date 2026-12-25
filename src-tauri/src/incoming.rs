@@ -22,7 +22,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
 
-use crate::{state, store, tabs, url_util, windows};
+use crate::{native, state, store, tabs, windows};
 
 /// The startup windows are open (`startup_done`).
 static READY: AtomicBool = AtomicBool::new(false);
@@ -126,23 +126,35 @@ pub fn open_all(app: &AppHandle, urls: Vec<Url>, launch: bool) {
     bring_forward(app, &win);
 }
 
+/// File ▸ Open File…: a page, PDF, picture… from this Mac, in a new tab —
+/// private if the tab in front is.
+pub fn choose_file(app: &AppHandle) {
+    let private = tabs::active_private(app);
+    let win = tabs::focused_win(app);
+    let path = native::open_file_dialog(&[
+        "public.text",
+        "com.adobe.pdf",
+        "public.image",
+        "public.audiovisual-content",
+        "com.apple.webarchive",
+    ]);
+    let url = path.and_then(|p| Url::from_file_path(p).ok());
+    if let Some(url) = url {
+        tabs::open_url_in(app, &win, url, private);
+    }
+}
+
 /// In "open the home page" mode, the focused window holds just the home
 /// tab it was opened with.
 fn fresh_home_tab(app: &AppHandle) -> bool {
     if store::lock(app).settings.startup == "restore" {
         return false;
     }
-    let state = state::lock(app);
-    state.focused().is_some_and(|w| {
-        w.tabs.len() == 1
-            && w.tabs[0].is_internal()
-            && w.tabs[0].page == url_util::NEW_TAB_PAGE
-            && !w.tabs[0].incognito
-    })
+    state::lock(app).focused().is_some_and(|w| w.untouched())
 }
 
 /// Un-minimize and focus window `win`, activating the app.
-fn bring_forward(app: &AppHandle, win: &str) {
+pub fn bring_forward(app: &AppHandle, win: &str) {
     if let Some(w) = app.get_window(win) {
         if w.is_minimized().unwrap_or(false) {
             let _ = w.unminimize();
@@ -205,6 +217,8 @@ fn ask_default(app: &AppHandle, scheme: &'static str) -> bool {
     )
 }
 
+pub use imp::app_for;
+
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2::rc::Retained;
@@ -231,6 +245,14 @@ mod imp {
             string(msg_send![&*b, bundlePath]),
             string(msg_send![&*b, bundleIdentifier]),
         )
+    }
+
+    /// The other app macOS opens `scheme` links with: (bundle id, name).
+    pub fn app_for(scheme: &str) -> Option<(String, String)> {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let (_, ours) = own_bundle();
+            handler_for(scheme).filter(|(id, _)| !id.is_empty() && *id != ours)
+        })
     }
 
     /// The app macOS opens `scheme` links with: (bundle id, display name).
@@ -343,6 +365,10 @@ mod imp {
 
     pub fn handles(_scheme: &str) -> bool {
         false
+    }
+
+    pub fn app_for(_scheme: &str) -> Option<(String, String)> {
+        None
     }
 
     pub fn request_default(_scheme: &str, _done: Box<dyn FnOnce(bool) + Send>) -> bool {

@@ -27,10 +27,13 @@ pub struct NavState {
     pub url: String,
     /// The address of the page on screen.
     pub page: String,
-    /// The address `page` had until now, when it just changed.
+    /// The address `page` had until now, when it just changed ("": none).
     pub page_before: Option<String>,
     pub can_back: bool,
     pub can_forward: bool,
+    /// Something is on its way (`isLoading`): from the start of a load,
+    /// before the site answers, to its end, however it ends.
+    pub loading: bool,
     /// Load progress 0…1 (`estimatedProgress`).
     pub progress: f64,
     /// Every resource of the page came over a secure connection
@@ -38,6 +41,9 @@ pub struct NavState {
     pub secure_content: bool,
     /// The page is playing sound (`_isPlayingAudio`).
     pub audible: bool,
+    /// The page on screen is Foxlite's own about an address that failed
+    /// (`error_page`).
+    pub failed: bool,
 }
 
 pub type NavHandler = Box<dyn Fn(NavState) + Send + 'static>;
@@ -179,6 +185,11 @@ pub struct PageHooks {
     pub reveal_tab: Box<dyn Fn(&str)>,
     /// Context menu "Open Link in Split View": (tab label, URL).
     pub open_link_split: LinkHandler,
+    /// Context menu "Search with …": what the owner's search engine is
+    /// called,
+    pub search_engine: Box<dyn Fn() -> &'static str>,
+    /// and a search for the selected text: (tab label, text).
+    pub search: LinkHandler,
     /// The web view of a sleeping tab (label) is there: give it the page it
     /// slept with (`tabs::tab_wakes`).
     pub tab_wakes: Box<dyn Fn(&str)>,
@@ -278,17 +289,22 @@ mod imp {
         if url == crate::native_page::WAKE {
             url.clear(); // a tab waking up: no address yet
         }
-        let page = if shows_interstitial(view) {
+        let page = if shows_interstitial(view) || shows_error_page(view) {
             // It stands for a site's address: its history entry has that.
-            unsafe {
-                let list: Retained<AnyObject> = msg_send![view, backForwardList];
-                let item: Option<Retained<AnyObject>> = msg_send![&*list, currentItem];
-                item.map_or_else(|| url.clone(), |i| text(msg_send![&*i, URL]))
-            }
+            current_item(view).unwrap_or_else(|| url.clone())
         } else {
             committed(view).unwrap_or_else(|| url.clone())
         };
         (url, page)
+    }
+
+    /// The address of `view`'s history entry.
+    pub(crate) fn current_item(view: &WKWebView) -> Option<String> {
+        unsafe {
+            let list: Retained<AnyObject> = msg_send![view, backForwardList];
+            let item: Option<Retained<AnyObject>> = msg_send![&*list, currentItem];
+            item.map(|i| text(msg_send![&*i, URL]))
+        }
     }
 
     pub(crate) fn committed(view: &WKWebView) -> Option<String> {
@@ -299,6 +315,16 @@ mod imp {
     /// Is HTTPS-first's page what `view` has on screen?
     pub(crate) fn shows_interstitial(view: &WKWebView) -> bool {
         committed(view).is_some_and(|c| c == crate::https_first::OWN_PAGE)
+    }
+
+    /// Is it the page about an address that failed?
+    pub(crate) fn shows_error_page(view: &WKWebView) -> bool {
+        committed(view).is_some_and(|c| c == crate::error_page::PAGE)
+    }
+
+    /// The same for a tab or pop-up.
+    pub fn error_page_in(label: &str) -> bool {
+        view_for(label).is_some_and(|v| shows_error_page(&v))
     }
 
     /// The address of the page `webview` shows, from any thread. Instead of
@@ -316,11 +342,13 @@ mod imp {
     fn read_nav(ivars: &Ivars) -> NavState {
         let view = &*ivars.view;
         let (url, page) = addresses(view);
+        let loading = unsafe { view.isLoading() };
         // (Agents wait for their clicks to go somewhere: as WebKit says.)
         let show = if crate::agent::mac::is_agent_view(view) {
             url.clone()
         } else {
-            address_to_show(&ivars.label, &url, &page)
+            let show = address_to_show(&ivars.label, &url, &page);
+            ivars.last.borrow_mut().going(show, &page, loading)
         };
         let held = show == page && url != page;
         let (page_before, secure_content) = {
@@ -330,7 +358,7 @@ mod imp {
             }
             let before =
                 (last.page != page).then(|| std::mem::replace(&mut last.page, page.clone()));
-            (before.filter(|p| !p.is_empty()), last.secure)
+            (before, last.secure)
         };
         unsafe {
             let audible =
@@ -341,9 +369,11 @@ mod imp {
                 page_before,
                 can_back: view.canGoBack(),
                 can_forward: view.canGoForward(),
+                loading,
                 progress: view.estimatedProgress(),
                 secure_content,
                 audible,
+                failed: shows_error_page(view),
             }
         }
     }
@@ -427,9 +457,37 @@ mod imp {
     }
 
     /// The same for Reload.
-    pub fn owner_reloads(webview: &Webview) {
+    fn owner_reloads(webview: &Webview) {
         let label = webview.label().to_string();
         with_view(webview, move |v| owner_goes(&label, &addresses(v).1));
+    }
+
+    /// The owner's Reload of a tab or pop-up.
+    pub fn reload(webview: &Webview) {
+        let retried = view_for(webview.label()).is_some_and(|v| retry_in(&v, webview.label()));
+        if !retried {
+            owner_reloads(webview);
+            let _ = webview.reload();
+        }
+    }
+
+    /// Reload `view` if it shows a page of Foxlite's about an address that
+    /// failed. WebKit's own Reload changes to the site's process there and
+    /// leaves that page behind in the back list as one more entry.
+    pub(crate) fn retry_in(view: &WKWebView, label: &str) -> bool {
+        if !(shows_error_page(view) || shows_interstitial(view)) {
+            return false;
+        }
+        unsafe {
+            let list: Retained<AnyObject> = msg_send![view, backForwardList];
+            let item: Option<Retained<AnyObject>> = msg_send![&*list, currentItem];
+            let Some(item) = item else {
+                return false;
+            };
+            owner_goes(label, &text(msg_send![&*item, URL]));
+            let _: *mut AnyObject = msg_send![view, goToBackForwardListItem: &*item];
+        }
+        true
     }
 
     /// The same for Back and Forward (`which` item of the view's list).
@@ -575,10 +633,57 @@ mod imp {
     struct Last {
         page: String,
         secure: bool,
+        /// Where the owner is going, while that is what the bar shows.
+        to: String,
+        /// They were going there, and nothing came of it.
+        came_to_nothing: Option<(String, Instant)>,
+        /// That failed: Foxlite's page about it is on its way (since when,
+        /// and has WebKit begun to load it?).
+        failed: Option<(String, Instant, bool)>,
+    }
+
+    impl Last {
+        /// The bar is to show `show`, with `page` on screen: what it shows.
+        fn going(&mut self, show: String, page: &str, loading: bool) -> String {
+            // Until it is there, or isn't coming.
+            self.failed = self.failed.take().filter(|(_, at, begun)| {
+                self.page == page && at.elapsed() < ANNOUNCED && (loading || !begun)
+            });
+            if let Some((failed, _, begun)) = &mut self.failed {
+                *begun |= loading;
+                return failed.clone();
+            }
+            if show != page {
+                self.to.clone_from(&show);
+            } else if !self.to.is_empty() {
+                let to = std::mem::take(&mut self.to);
+                self.came_to_nothing = (to != page).then(|| (to, Instant::now()));
+            }
+            show
+        }
+    }
+
+    /// The page about `url`, which failed, is on its way into `label`. If the
+    /// owner was going there, the bar stays with that address: for the moment
+    /// it takes it would go back to the one of the page before.
+    pub(crate) fn error_page_comes(label: &str, url: &str) {
+        let Some(o) = OBSERVERS.with(|o| o.borrow().get(label).cloned()) else {
+            return;
+        };
+        let theirs = {
+            let mut last = o.ivars().last.borrow_mut();
+            let to = last.came_to_nothing.take();
+            let theirs = to.is_some_and(|(to, at)| to == url && at.elapsed() < ANNOUNCED);
+            last.failed = theirs.then(|| (url.to_string(), Instant::now(), false));
+            theirs
+        };
+        if theirs {
+            observed_again(label);
+        }
     }
 
     /// KVO key paths we observe: URL + back/forward (address bar, buttons),
-    /// load progress, connection security, sound playing. `_isPlayingAudio`
+    /// loading or not and how far, connection security, sound playing. `_isPlayingAudio`
     /// is WebKit-private (what Safari's tab speaker uses) and only observed
     /// where it exists.
     fn keys(view: &WKWebView) -> Vec<&'static NSString> {
@@ -586,6 +691,7 @@ mod imp {
             ns_string!("URL"),
             ns_string!("canGoBack"),
             ns_string!("canGoForward"),
+            ns_string!("loading"),
             ns_string!("estimatedProgress"),
             ns_string!("hasOnlySecureContent"),
         ];
@@ -703,6 +809,7 @@ mod imp {
         crate::page_world::forget(label);
         crate::native_panel::forget(label);
         crate::http_auth::left(label, true);
+        crate::external_links::left(label);
         STARTS.with(|s| s.borrow_mut().remove(label));
         OWNERS.with(|o| o.borrow_mut().remove(label));
         crate::full_screen::forget(label);
@@ -1892,6 +1999,16 @@ mod imp {
                 h.call((CANCEL,));
                 return;
             }
+            // The addresses that stand for Foxlite's own error pages.
+            if crate::error_page::pressed(v, a) {
+                h.call((CANCEL,));
+                return;
+            }
+            // Another app's (`mailto:`…): it is asked about, not loaded.
+            if crate::external_links::takes(v, a) {
+                h.call((CANCEL,));
+                return;
+            }
             // Before it loads: an open Web Inspector can run a script in a
             // page ahead of the page's own.
             if !inspect_ours() && to_app_scheme(a) {
@@ -1999,15 +2116,18 @@ mod imp {
             return;
         }
         let mut hidden: bool = msg_send![view, isHiddenOrHasHiddenAncestor];
-        if hidden && kind == Dialog::LeavePage {
-            // Closing a background tab with unsaved changes: show that tab,
-            // then ask.
+        let window: Option<Retained<AnyObject>> = msg_send![view, window];
+        let front = window
+            .as_ref()
+            .is_some_and(|w| msg_send![&**w, isKeyWindow]);
+        if (hidden || !front) && kind == Dialog::LeavePage {
+            // Closing a background tab with unsaved changes, or quitting with
+            // one in a window behind: show that tab, then ask.
             if let (Some(label), Some(hk)) = (label_of(view), hooks()) {
                 (hk.reveal_tab)(&label);
                 hidden = false;
             }
         }
-        let window: Option<Retained<AnyObject>> = msg_send![view, window];
         let alert: Option<Retained<AnyObject>> = msg_send![class!(NSAlert), new];
         let (false, Some(window), Some(alert)) = (hidden, window, alert) else {
             // Nothing to show it on: a background page may not nag; a page
@@ -2806,7 +2926,7 @@ mod imp {
 
     /// The web view of tab or pop-up `label` (never another one: a download
     /// runs with its view's logins).
-    fn view_for(label: &str) -> Option<Retained<WKWebView>> {
+    pub(crate) fn view_for(label: &str) -> Option<Retained<WKWebView>> {
         let tab = OBSERVERS.with(|o| o.borrow().get(label).map(|obs| obs.ivars().view.clone()));
         tab.or_else(|| {
             POPUPS.with(|p| {
@@ -3058,13 +3178,22 @@ mod imp {
         }
     }
 
-    /// App-modal open panel for one file; returns its path.
-    pub fn open_file_dialog() -> Option<String> {
+    /// App-modal open panel for one file of the given types (none = any);
+    /// returns its path.
+    pub fn open_file_dialog(types: &[&str]) -> Option<String> {
         unsafe {
             let panel: Option<Retained<AnyObject>> = msg_send![class!(NSOpenPanel), openPanel];
             let panel = panel?;
             let _: () = msg_send![&*panel, setCanChooseFiles: true];
             let _: () = msg_send![&*panel, setCanChooseDirectories: false];
+            // (Old, but it takes plain names; without it, any file can be picked.)
+            let set = sel!(setAllowedFileTypes:);
+            let can: bool = msg_send![&*panel, respondsToSelector: set];
+            if can && !types.is_empty() {
+                let types: Vec<_> = types.iter().map(|t| NSString::from_str(t)).collect();
+                let types = objc2_foundation::NSArray::from_retained_slice(&types);
+                let _: () = msg_send![&*panel, setAllowedFileTypes: &*types];
+            }
             let response: isize = msg_send![&*panel, runModal];
             if response != 1 {
                 return None;
@@ -3396,6 +3525,23 @@ mod imp {
                 menu_link_action(item, true);
             }
 
+            #[unsafe(method(openLinkInNewTab:))]
+            fn open_in_tab(&self, item: &AnyObject) {
+                if let (Some((label, url)), Some(hk)) = (unsafe { represented(item) }, hooks()) {
+                    (hk.open_link)(&label, url, false);
+                }
+            }
+
+            #[unsafe(method(searchSelection:))]
+            fn search_selection(&self, item: &AnyObject) {
+                let label = unsafe { represented(item) }.map(|(label, _)| label);
+                let view = label.as_deref().and_then(view_for);
+                let text = view.and_then(|v| unsafe { selected_text(&v) });
+                if let (Some(label), Some(text), Some(hk)) = (label, text, hooks()) {
+                    (hk.search)(&label, text);
+                }
+            }
+
             #[unsafe(method(openLinkInSplitView:))]
             fn open_in_split(&self, item: &AnyObject) {
                 if let (Some((label, url)), Some(hk)) = (unsafe { represented(item) }, hooks()) {
@@ -3490,12 +3636,26 @@ mod imp {
         })
     }
 
-    /// Point a WebKit menu item at our `downloadURL:` for `url`.
-    unsafe fn retarget_download(item: &AnyObject, label: &str, url: &str) {
+    /// The text selected in `view`, in whichever frame.
+    pub(crate) unsafe fn selected_text(view: &WKWebView) -> Option<String> {
+        // The kind WebKit has text for.
+        const STRING: &str = "NSStringPboardType";
+        // A pasteboard of our own for a moment: the clipboard isn't touched.
+        let board: Retained<AnyObject> = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+        let kind = NSString::from_str(STRING);
+        let kinds: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*kind];
+        let _: bool = msg_send![view, writeSelectionToPasteboard: &*board, types: &*kinds];
+        let text: Option<Retained<NSString>> = msg_send![&*board, stringForType: &*kind];
+        let _: () = msg_send![&*board, releaseGlobally];
+        text.map(|t| t.to_string()).filter(|t| !t.trim().is_empty())
+    }
+
+    /// Point a WebKit menu item at our `action` for `url`.
+    unsafe fn retarget(item: &AnyObject, action: Sel, label: &str, url: &str) {
         if let Some(target) = menu_target() {
             let rep = NSString::from_str(&format!("{label}\n{url}"));
             let _: () = msg_send![item, setTarget: &*target];
-            let _: () = msg_send![item, setAction: sel!(downloadURL:)];
+            let _: () = msg_send![item, setAction: action];
             let _: () = msg_send![item, setRepresentedObject: &*rep];
         }
     }
@@ -3519,10 +3679,8 @@ mod imp {
         Some(item)
     }
 
-    /// WebKit's page context menu, adjusted for a tabbed browser: "…in New
-    /// Window" items open tabs here, so they say "…in New Tab"; links also
-    /// get "Open Link in New Window" / "Open Link in Private Tab"; "Download
-    /// Linked File" / "Download Image" go through our download manager.
+    /// WebKit's page context menu, adjusted for a tabbed browser
+    /// ([`adjust_menu`]).
     unsafe extern "C-unwind" fn will_open_menu(
         this: *mut AnyObject,
         sel: Sel,
@@ -3538,7 +3696,16 @@ mod imp {
         let Some(label) = label_of(view) else {
             return; // not a tab (the chrome UI)
         };
-        let (link, image) = HOVER.with(|h| h.borrow().get(&label).cloned().unwrap_or_default());
+        adjust_menu(menu, &label);
+    }
+
+    /// "…in New Window" items open tabs here, so they say "…in New Tab", and
+    /// a link's or picture's stays behind the page; links also get "Open Link
+    /// in New Window" / "Open Link in Private Tab"; "Download Linked File" /
+    /// "Download Image" go through our download manager; "Search with …" uses
+    /// the owner's engine, in a tab here (WebKit's would open Safari).
+    pub(crate) unsafe fn adjust_menu(menu: &AnyObject, label: &str) {
+        let (link, image) = HOVER.with(|h| h.borrow().get(label).cloned().unwrap_or_default());
         let items: Retained<objc2_foundation::NSArray<AnyObject>> = msg_send![menu, itemArray];
         let mut inserts: Vec<(usize, Retained<AnyObject>)> = Vec::new();
         for (i, item) in items.iter().enumerate() {
@@ -3551,11 +3718,12 @@ mod imp {
                 "WKMenuItemIdentifierOpenLinkInNewWindow" => {
                     rename("Open Link in New Tab");
                     if link.starts_with("http") {
+                        retarget(&item, sel!(openLinkInNewTab:), label, &link);
                         // Beside this page (`split::open_link`).
                         if let Some(s) = menu_item(
                             "Open Link in Split View",
                             sel!(openLinkInSplitView:),
-                            &label,
+                            label,
                             &link,
                         ) {
                             inserts.push((i + 1, s));
@@ -3563,7 +3731,7 @@ mod imp {
                         if let Some(w) = menu_item(
                             "Open Link in New Window",
                             sel!(openLinkInNewWindow:),
-                            &label,
+                            label,
                             &link,
                         ) {
                             inserts.push((i + 1, w));
@@ -3571,21 +3739,32 @@ mod imp {
                         if let Some(p) = menu_item(
                             "Open Link in Private Tab",
                             sel!(openLinkInPrivateTab:),
-                            &label,
+                            label,
                             &link,
                         ) {
                             inserts.push((i + 1, p));
                         }
                     }
                 }
-                "WKMenuItemIdentifierOpenImageInNewWindow" => rename("Open Image in New Tab"),
+                "WKMenuItemIdentifierOpenImageInNewWindow" => {
+                    rename("Open Image in New Tab");
+                    if image.starts_with("http") {
+                        retarget(&item, sel!(openLinkInNewTab:), label, &image);
+                    }
+                }
+                "WKMenuItemIdentifierSearchWeb" => {
+                    if let Some(hk) = hooks() {
+                        rename(&format!("Search with {}", (hk.search_engine)()));
+                        retarget(&item, sel!(searchSelection:), label, "");
+                    }
+                }
                 "WKMenuItemIdentifierOpenMediaInNewWindow" => rename("Open Video in New Tab"),
                 "WKMenuItemIdentifierOpenFrameInNewWindow" => rename("Open Frame in New Tab"),
                 "WKMenuItemIdentifierDownloadLinkedFile" if link.starts_with("http") => {
-                    retarget_download(&item, &label, &link)
+                    retarget(&item, sel!(downloadURL:), label, &link)
                 }
                 "WKMenuItemIdentifierDownloadImage" if image.starts_with("http") => {
-                    retarget_download(&item, &label, &image)
+                    retarget(&item, sel!(downloadURL:), label, &image)
                 }
                 _ => {}
             }
@@ -3599,9 +3778,9 @@ mod imp {
         // or an image), for pages a translation service may be sent.
         let offer = link.is_empty()
             && image.is_empty()
-            && TRANSLATE_HOOK.with(|t| t.borrow().as_ref().is_some_and(|(ok, _)| ok(&label)));
+            && TRANSLATE_HOOK.with(|t| t.borrow().as_ref().is_some_and(|(ok, _)| ok(label)));
         if offer {
-            add_translate_item(menu, &label);
+            add_translate_item(menu, label);
         }
     }
 
@@ -3625,6 +3804,15 @@ mod imp {
             "page hooks: context menu installed on {}",
             cls.name().to_string_lossy()
         );
+    }
+
+    /// `webkit_probe` only: the hooks without the rest, and what the pointer
+    /// is on in tab `label` (a link, an image).
+    #[cfg(debug_assertions)]
+    pub(crate) fn hooks_for_probe(page_hooks: PageHooks, label: &str, on: (&str, &str)) {
+        set_page_hooks(page_hooks);
+        let on = (on.0.to_string(), on.1.to_string());
+        HOVER.with(|h| h.borrow_mut().insert(label.to_string(), on));
     }
 
     /// The User-Agent WebKit gives this view when nobody chose one ("" if it
@@ -3657,7 +3845,11 @@ mod imp {
             let ui: *mut AnyObject = msg_send![view, UIDelegate];
             let nav: *mut AnyObject = msg_send![view, navigationDelegate];
             match ui.as_ref() {
-                Some(ui) => add_dialog_methods(ui.class() as *const AnyClass as *mut AnyClass),
+                Some(ui) => {
+                    let class = ui.class() as *const AnyClass as *mut AnyClass;
+                    add_dialog_methods(class);
+                    crate::external_links::install(class);
+                }
                 None => crate::dbg_log!("page hooks: webview has no UI delegate"),
             }
             if let Some(nav) = nav.as_ref() {
@@ -4224,6 +4416,65 @@ mod imp {
         true
     }
 
+    /// The pages behind Back (or Forward), the nearest first.
+    unsafe fn page_items(view: &WKWebView, forward: bool) -> Vec<Retained<AnyObject>> {
+        let list: Retained<AnyObject> = msg_send![view, backForwardList];
+        let items: Retained<objc2_foundation::NSArray<AnyObject>> = if forward {
+            msg_send![&*list, forwardList]
+        } else {
+            msg_send![&*list, backList]
+        };
+        let mut items = items.to_vec();
+        if !forward {
+            items.reverse(); // WebKit has the oldest first
+        }
+        items
+    }
+
+    pub(crate) fn page_list_in(view: &WKWebView, forward: bool) -> Vec<(String, String)> {
+        unsafe {
+            page_items(view, forward)
+                .iter()
+                .map(|i| {
+                    let title: Option<Retained<NSString>> = msg_send![&**i, title];
+                    let title = title.map_or(String::new(), |t| t.to_string());
+                    (title, text(msg_send![&**i, URL]))
+                })
+                .collect()
+        }
+    }
+
+    /// Title and address of the pages behind Back (or Forward).
+    pub fn page_list(webview: &Webview, forward: bool) -> Vec<(String, String)> {
+        view_for(webview.label()).map_or(Vec::new(), |v| page_list_in(&v, forward))
+    }
+
+    /// Go to page `n` of that list, if it is still `url`.
+    pub(crate) fn go_to_page_in(
+        view: &WKWebView,
+        label: &str,
+        forward: bool,
+        n: usize,
+        url: &str,
+    ) -> bool {
+        unsafe {
+            let items = page_items(view, forward);
+            let Some(item) = items.get(n).filter(|i| text(msg_send![&***i, URL]) == url) else {
+                return false;
+            };
+            owner_goes(label, url);
+            let _: *mut AnyObject = msg_send![view, goToBackForwardListItem: &**item];
+            true
+        }
+    }
+
+    pub fn go_to_page(webview: &Webview, forward: bool, n: usize, url: String) {
+        let label = webview.label().to_string();
+        with_view(webview, move |v| {
+            go_to_page_in(v, &label, forward, n, &url);
+        });
+    }
+
     pub(crate) fn go_forward_in(view: &WKWebView, label: &str) {
         unsafe {
             owner_goes_to_item(label, view, sel!(forwardItem));
@@ -4238,6 +4489,9 @@ mod imp {
 
     /// Reload bypassing the cache (⇧⌘R).
     pub fn reload_from_origin(webview: &Webview) -> bool {
+        if view_for(webview.label()).is_some_and(|v| retry_in(&v, webview.label())) {
+            return true;
+        }
         owner_reloads(webview);
         with_view(webview, |v| unsafe {
             let _ = v.reloadFromOrigin();
@@ -4841,7 +5095,7 @@ mod imp {
     pub fn save_file_dialog(_name: &str) -> Option<String> {
         None
     }
-    pub fn open_file_dialog() -> Option<String> {
+    pub fn open_file_dialog(_types: &[&str]) -> Option<String> {
         None
     }
     pub fn read_plist(_path: &std::path::Path) -> Option<serde_json::Value> {
@@ -4899,6 +5153,12 @@ mod imp {
     }
     pub fn owner_goes(_label: &str, _to: &str) {}
     pub fn owner_follows(_label: &str, _to: &str) {}
+    pub fn reload(webview: &Webview) {
+        let _ = webview.reload();
+    }
+    pub fn error_page_in(_label: &str) -> bool {
+        false
+    }
     pub fn comes_back(_label: &str, _to: &str) {}
     /// (Nothing tells there whose doing a load was.)
     pub fn owner_arrived(_label: &str) -> bool {
@@ -4907,13 +5167,16 @@ mod imp {
     pub fn page_url(webview: &Webview) -> Option<url::Url> {
         webview.url().ok()
     }
-    pub fn owner_reloads(_webview: &Webview) {}
     pub fn go_back(_webview: &Webview) -> bool {
         false
     }
     pub fn go_forward(_webview: &Webview) -> bool {
         false
     }
+    pub fn page_list(_webview: &Webview, _forward: bool) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    pub fn go_to_page(_webview: &Webview, _forward: bool, _n: usize, _url: String) {}
     pub fn stop_loading(_webview: &Webview) -> bool {
         false
     }

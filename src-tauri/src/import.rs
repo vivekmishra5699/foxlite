@@ -512,7 +512,7 @@ pub fn parse_bookmarks_html(html: &str) -> Vec<Imported> {
 
 fn import_html(app: &AppHandle) -> Result<Loaded, String> {
     let _ = app;
-    let path = native::open_file_dialog().ok_or("Cancelled.")?;
+    let path = native::open_file_dialog(&[]).ok_or("Cancelled.")?;
     import_html_file(Path::new(&path))
 }
 

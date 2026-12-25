@@ -582,16 +582,23 @@ fn watch_window(app: &AppHandle, window: &Window) {
             state::lock(&h).note_focus(w.label());
             crate::translate::sync_menu(&h);
             crate::webapp::on_focus(&h);
+            crate::reopen::sync_menu(&h);
         }
         tauri::WindowEvent::Focused(false) => {
             tabs::switcher_cancel(&h);
         }
-        // The last window closes the app as before (its session is kept for
-        // "restore tabs"). Any other window: its pages are asked first
-        // ("Leave this page?"), then closed properly, then it goes.
-        tauri::WindowEvent::CloseRequested { api, .. } if state::lock(&h).windows.len() > 1 => {
-            api.prevent_close();
-            request_close(&h, w.label());
+        // Its pages are asked first ("Leave this page?"), then closed
+        // properly, then it goes. The last window takes the app with it (its
+        // session is kept for "restore tabs"): that is a quit, which asks
+        // too (`quit`).
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            if state::lock(&h).windows.len() > 1 {
+                api.prevent_close();
+                request_close(&h, w.label());
+            } else if crate::native_privacy::quit_hook_installed() {
+                api.prevent_close();
+                crate::native_privacy::request_quit();
+            }
         }
         tauri::WindowEvent::Destroyed => {
             asking().retain(|a| a.win != w.label());
@@ -606,14 +613,22 @@ fn watch_window(app: &AppHandle, window: &Window) {
 // each of its live web pages the same way, one at a time — so at most one
 // question is on screen — and closes the window once every page has agreed
 // or not answered in time. "Stay on Page" on any of them keeps the window
-// (and every tab in it) open.
+// (and every tab in it) open. Quitting asks the pages of all windows the
+// same way (`quit`).
 
 /// How long one page may take to answer before it counts as agreeing (a
 /// hung page must not keep its window open); a question on screen extends
 /// it. As for closing a tab.
 const ASK_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
-/// A window whose pages are being asked.
+/// The `Asking::win` of a quit: every window's pages.
+const QUIT: &str = "";
+
+/// How many pages may leave a quit without an answer before the rest isn't
+/// waited for either: a system in trouble must not take minutes to quit.
+const QUIT_GIVES_UP: u32 = 3;
+
+/// A window whose pages are being asked, or the quit.
 struct Asking {
     win: String,
     /// Tabs still to ask, in strip order.
@@ -622,6 +637,8 @@ struct Asking {
     current: Option<usize>,
     /// Bumped per question, so a stale grace timer does nothing.
     seq: u64,
+    /// Pages that didn't answer.
+    silent: u32,
 }
 
 static ASKING: Mutex<Vec<Asking>> = Mutex::new(Vec::new());
@@ -688,8 +705,51 @@ fn request_close(app: &AppHandle, label: &str) {
         queue,
         current: None,
         seq: 0,
+        silent: 0,
     });
     ask_next(app, label);
+}
+
+/// The live web pages of every window, in the order a quit asks them. (An
+/// agent's page has no say in it.)
+fn pages_to_ask_for_quit(app: &AppHandle) -> Vec<usize> {
+    let wins: Vec<String> = {
+        let state = state::lock(app);
+        state.windows.iter().map(|w| w.label.clone()).collect()
+    };
+    let mut pages: Vec<usize> = wins.iter().flat_map(|w| pages_to_ask(app, w)).collect();
+    let state = state::lock(app);
+    pages.retain(|id| state.tab(*id).is_some_and(|t| t.agent.is_none()));
+    pages
+}
+
+/// Is there a page to ask before Foxlite quits?
+pub fn pages_may_object(app: &AppHandle) -> bool {
+    !pages_to_ask_for_quit(app).is_empty()
+}
+
+/// Ask every page; `quit::pages_agreed` or `quit::stay` hears the outcome.
+/// (A window that was closing is part of it now.)
+pub fn ask_for_quit(app: &AppHandle) {
+    let queue = pages_to_ask_for_quit(app);
+    *asking() = vec![Asking {
+        win: QUIT.to_string(),
+        queue,
+        current: None,
+        seq: 0,
+        silent: 0,
+    }];
+    ask_next(app, QUIT);
+}
+
+/// Every page of `label` was asked and none objects.
+fn all_agreed(app: &AppHandle, label: &str) {
+    asking().retain(|a| a.win != label);
+    if label == QUIT {
+        crate::quit::pages_agreed(app);
+    } else {
+        on_close(app, label);
+    }
 }
 
 /// Ask the window's next page, or — none left — close the window.
@@ -700,7 +760,7 @@ fn ask_next(app: &AppHandle, label: &str) {
             let Some(a) = all.iter_mut().find(|a| a.win == label) else {
                 return; // cancelled ("Stay on Page") or already closed
             };
-            if a.queue.is_empty() {
+            if a.queue.is_empty() || (label == QUIT && a.silent >= QUIT_GIVES_UP) {
                 None
             } else {
                 let id = a.queue.remove(0);
@@ -710,15 +770,16 @@ fn ask_next(app: &AppHandle, label: &str) {
             }
         };
         let Some((id, seq)) = next else {
-            asking().retain(|a| a.win != label);
-            on_close(app, label);
+            all_agreed(app, label);
             return;
         };
         // Still in this window, still live? (It may have been moved or put
         // to sleep meanwhile: then there is nothing to ask.)
         let here = state::lock(app)
-            .win(label)
-            .is_some_and(|w| w.tabs.iter().any(|t| t.id == id && !t.discarded));
+            .windows
+            .iter()
+            .filter(|w| label == QUIT || w.label == label)
+            .any(|w| w.tabs.iter().any(|t| t.id == id && !t.discarded));
         let Some(view) = app.get_webview(&state::label_for(id)).filter(|_| here) else {
             continue;
         };
@@ -748,7 +809,10 @@ fn arm_ask_grace(app: &AppHandle, win: String, id: usize, seq: u64) {
             if question {
                 arm_ask_grace(&inner, win, id, seq);
             } else {
-                crate::dbg_log!("window {win}: tab {id} did not answer — closing anyway");
+                crate::dbg_log!("window {win:?}: tab {id} did not answer — closing anyway");
+                if let Some(a) = asking().iter_mut().find(|a| a.win == win) {
+                    a.silent += 1;
+                }
                 ask_next(&inner, &win);
             }
         });
@@ -771,18 +835,26 @@ pub fn page_agreed(app: &AppHandle, id: usize) -> bool {
     true
 }
 
-/// "Stay on Page" on tab `id`: if its window was closing, it stays open.
-pub fn page_stayed(id: usize) -> bool {
-    let mut all = asking();
-    let before = all.len();
-    all.retain(|a| a.current != Some(id));
-    all.len() != before
+/// "Stay on Page" on tab `id`: if its window was closing, it stays open; if
+/// Foxlite was quitting, it goes on.
+pub fn page_stayed(id: usize) {
+    let quitting = {
+        let mut all = asking();
+        let of_it = |a: &Asking| a.current == Some(id);
+        let quitting = all.iter().any(|a| of_it(a) && a.win == QUIT);
+        all.retain(|a| !of_it(a));
+        quitting
+    };
+    if quitting {
+        crate::quit::stay();
+    }
 }
 
 /// Tear down a (non-last) window: its tabs, its chrome, its state, then the
 /// window.
 fn on_close(app: &AppHandle, label: &str) {
     let chrome = state::lock(app).win(label).map(|w| w.chrome.clone());
+    crate::reopen::window_closes(app, label);
     tabs::teardown_window_tabs(app, label);
     // Its split divider / focus ring (native views of its own).
     crate::native_split::forget(label);
@@ -955,6 +1027,7 @@ pub fn open_startup_windows(app: &AppHandle, startup: &str, mut session: Vec<Ses
     let first_frame = session.first().and_then(|w| w.frame);
     session.retain(|w| profiles::resolve(app, w.profile).is_some());
     let restore = startup == "restore" && session.iter().any(|w| !w.tabs.is_empty());
+    crate::reopen::at_launch(app, &session, restore);
     if restore {
         for w in session.into_iter().filter(|w| !w.tabs.is_empty()) {
             restore_window(app, w);

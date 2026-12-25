@@ -132,6 +132,15 @@ pub fn sync_layout(app: &AppHandle) {
     }
 }
 
+/// Placeholders of the Edit menu that `edit_menu::fill` completes.
+fn paste_plain(app: &AppHandle) -> tauri::Result<MenuItem<tauri::Wry>> {
+    let keys = "Alt+Shift+CmdOrCtrl+KeyV"; // macOS's own, as for Paste
+    item(app, "paste-plain", crate::edit_menu::PASTE_PLAIN, keys)
+}
+fn spelling(app: &AppHandle) -> tauri::Result<Submenu<tauri::Wry>> {
+    SubmenuBuilder::new(app, crate::edit_menu::SPELLING).build()
+}
+
 /// Build the full menu bar. Rebuilt when a shortcut changes
 /// (`shortcuts::apply`).
 pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
@@ -144,6 +153,9 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&bar_item(app, "settings", "Settings…")?)
         .separator()
         .hide()
+        .hide_others()
+        .show_all()
+        .separator()
         .quit()
         .build()?;
 
@@ -169,6 +181,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let file = file
         .item(&bar_item(app, "new-incognito", "New Private Tab")?)
         .item(&bar_item(app, "reopen-tab", "Reopen Closed Tab")?)
+        .item(&bar_item(app, "open-file", "Open File…")?)
         .separator()
         .item(&install)
         .separator()
@@ -184,6 +197,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .cut()
         .copy()
         .paste()
+        .item(&paste_plain(app)?)
         .item(&bar_item(app, "paste-go", "Paste and Go")?)
         .select_all()
         .separator()
@@ -191,8 +205,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&bar_item(app, "fill-password", "Fill Password…")?)
         .separator()
         .item(&bar_item(app, "find", "Find…")?)
+        .item(&bar_item(app, "find-next", "Find Next")?)
+        .item(&bar_item(app, "find-previous", "Find Previous")?)
         .item(&bar_item(app, "focus-address", "Open Location…")?)
         .item(&bar_item(app, "search-tabs", "Search Tabs…")?)
+        .separator()
+        .item(&spelling(app)?)
         .build()?;
 
     let view = SubmenuBuilder::new(app, "View")
@@ -222,6 +240,13 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let history = SubmenuBuilder::new(app, "History")
         .item(&bar_item(app, "back", "Back")?)
         .item(&bar_item(app, "forward", "Forward")?)
+        .separator()
+        .item(&crate::reopen::closed_menu(app)?)
+        .item(&bar_item(
+            app,
+            crate::reopen::MENU_SESSION,
+            "Reopen Last Session",
+        )?)
         .separator()
         .item(&bar_item(app, "show-history", "Show All History")?)
         .build()?;
@@ -323,9 +348,14 @@ fn build_web_app(app: &AppHandle, name: &str) -> tauri::Result<Menu<tauri::Wry>>
         .cut()
         .copy()
         .paste()
+        .item(&paste_plain(app)?)
         .select_all()
         .separator()
         .item(&bar_item(app, "find", "Find…")?)
+        .item(&bar_item(app, "find-next", "Find Next")?)
+        .item(&bar_item(app, "find-previous", "Find Previous")?)
+        .separator()
+        .item(&spelling(app)?)
         .build()?;
     let mut view = SubmenuBuilder::new(app, "View")
         .item(&bar_item(app, "reload", "Reload")?)
@@ -409,6 +439,16 @@ fn build_web_app_popup(app: &AppHandle, name: &str) -> tauri::Result<Menu<tauri:
 /// vanish.
 fn literal(text: &str) -> String {
     text.replace('&', "&&")
+}
+
+/// A page's title in a menu: on one line, and not too long.
+pub fn page_name(title: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut short: String = title.chars().take(60).collect();
+    if short.len() < title.len() {
+        short.push('…');
+    }
+    literal(&short)
 }
 
 /// The Profiles menu's items: every profile, the focused window's ticked.
@@ -770,6 +810,15 @@ pub fn build_site_menu<R: Runtime>(
                 .build(app)?,
         );
     }
+    // (Asked again once unticked.)
+    for (scheme, name) in &info.apps {
+        let text = format!("Always Open Links to {}", literal(name));
+        b = b.item(
+            &CheckMenuItemBuilder::with_id(format!("site-app-{scheme}"), text)
+                .checked(true)
+                .build(app)?,
+        );
+    }
     if let Some(z) = info.zoom {
         b = b.item(&item(
             app,
@@ -1006,6 +1055,7 @@ pub fn handle(app: &AppHandle, id: &str) {
         }
         "new-incognito" => tabs::open_home(app, true),
         "reopen-tab" => tabs::reopen_closed(app),
+        "open-file" => crate::incoming::choose_file(app),
         // A pop-up window in front closes itself, not a tab behind it.
         "close-tab" => {
             if !tabs::close_focused_popup(app) {
@@ -1060,6 +1110,12 @@ pub fn handle(app: &AppHandle, id: &str) {
             crate::profiles::open_settings_at(app, "find");
             tabs::focus_page(app);
         }
+        "find-next" | "find-previous" if in_settings(app) || tabs::popup_in_front(app) => {}
+        // (The keyboard stays where it is: in the page, or in the find bar.)
+        "find-next" | "find-previous" => {
+            crate::layout::reveal_focused(app);
+            let _ = app.emit_to(tabs::focused_chrome_label(app).as_str(), "menu-action", id);
+        }
         "find" | "focus-address" | "search-tabs" | "downloads" => {
             // Tucked-away chrome (zen, the rail) comes out first: the
             // field (the downloads panel's button) lives in it.
@@ -1084,6 +1140,8 @@ pub fn handle(app: &AppHandle, id: &str) {
                 );
             } else if other.starts_with("profile-") {
                 crate::profiles::handle_menu(app, other);
+            } else if crate::reopen::handle_menu(app, other) {
+                // (a closed tab, the last session, a page behind Back)
             } else if other.starts_with("site-") {
                 crate::sites::handle_menu(app, other);
             } else if other.starts_with("bm") {

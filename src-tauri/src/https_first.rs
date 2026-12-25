@@ -656,22 +656,24 @@ pub(crate) fn failed_for_probe(
     state().failed(label, failing, domain, code, Instant::now())
 }
 
-/// Failure hook (main thread).
+/// Failure hook (main thread): `true` = there is a question about it.
 fn on_failed(
     app: &AppHandle,
     label: &str,
-    failing: Option<String>,
+    failing: Option<&str>,
     domain: &str,
     code: isize,
     private: bool,
-) {
+) -> bool {
     // An agent waiting for this tab hears that its load failed.
-    crate::agent::on_nav_failed(label, failing.as_deref(), domain, code);
-    let offer = state().failed(label, failing.as_deref(), domain, code, Instant::now());
+    crate::agent::on_nav_failed(label, failing, domain, code);
+    let offer = state().failed(label, failing, domain, code, Instant::now());
     if let Some((http, reason)) = offer {
         crate::dbg_log!("https-first: https failed ({domain} {code}) — offering {http}");
         show_interstitial(app, label, http, reason, private);
+        return true;
     }
+    false
 }
 
 /// Show the interstitial in tab or pop-up `label` (pop-up windows' webviews
@@ -681,7 +683,7 @@ fn show_interstitial(app: &AppHandle, label: &str, http: String, reason: Reason,
     crate::tabs::defer_main(app, move |app| {
         if let Some(view) = app.get_webview(&label) {
             let html = interstitial_html(&http, reason, private);
-            crate::native_privacy::load_error_page(&view, &html, &http);
+            crate::native_privacy::load_error_page(&view, OWN_PAGE, &html, &http);
         }
     });
 }
@@ -703,7 +705,7 @@ pub fn init(app: &AppHandle) {
     });
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

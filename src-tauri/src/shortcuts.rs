@@ -68,6 +68,7 @@ pub const ACTIONS: &[Action] = &[
         "File",
         "Shift+CmdOrCtrl+KeyT",
     ),
+    act("open-file", "Open File…", "File", "CmdOrCtrl+KeyO"),
     act("close-tab", "Close Tab", "File", "CmdOrCtrl+KeyW"),
     act("print", "Print…", "File", "CmdOrCtrl+KeyP"),
     // Web apps (`webapp`): the browser's install item, and items of an
@@ -97,6 +98,13 @@ pub const ACTIONS: &[Action] = &[
         "CmdOrCtrl+Backslash",
     ),
     act("find", "Find…", "Edit", "CmdOrCtrl+KeyF"),
+    act("find-next", "Find Next", "Edit", "CmdOrCtrl+KeyG"),
+    act(
+        "find-previous",
+        "Find Previous",
+        "Edit",
+        "Shift+CmdOrCtrl+KeyG",
+    ),
     act("focus-address", "Open Location…", "Edit", "CmdOrCtrl+KeyL"),
     act(
         "search-tabs",
@@ -160,6 +168,7 @@ pub const ACTIONS: &[Action] = &[
         "History",
         "CmdOrCtrl+KeyY",
     ),
+    act("reopen-session", "Reopen Last Session", "History", ""),
     act(
         "bookmark",
         "Bookmark This Page",
@@ -575,6 +584,8 @@ pub fn init(app: &AppHandle) {
     let shortcuts = !store::lock(app).settings.shortcuts.is_empty();
     if shortcuts || !crate::profiles::views_if_several(app).is_empty() {
         rebuild_menu(app);
+    } else {
+        crate::edit_menu::fill();
     }
     sync_switcher(app);
 }
@@ -597,8 +608,10 @@ pub(crate) fn rebuild_menu(app: &AppHandle) {
         }
         Err(e) => crate::dbg_log!("menu rebuild failed: {e}"),
     }
+    crate::edit_menu::fill();
     crate::translate::menu_rebuilt(app);
     crate::webapp::menu_rebuilt(app);
+    crate::reopen::menu_rebuilt(app);
 }
 
 /// The ⌃⇥ switcher listens for whatever "Show Next / Previous Tab" are

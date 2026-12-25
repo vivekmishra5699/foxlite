@@ -28,6 +28,9 @@ mod bookmarks;
 mod cli;
 mod commands;
 mod downloads;
+mod edit_menu;
+mod error_page;
+mod external_links;
 mod full_screen;
 mod groups;
 mod home;
@@ -48,7 +51,9 @@ mod panes;
 mod passwords;
 mod privacy;
 mod profiles;
+mod quit;
 mod reader;
+mod reopen;
 #[cfg(debug_assertions)]
 mod selftest;
 #[cfg(debug_assertions)]
@@ -153,6 +158,7 @@ pub fn run() {
             commands::set_site_permission,
             commands::forget_site,
             commands::set_site_blocking,
+            external_links::set_site_app,
             passwords::commands::passwords_list,
             passwords::commands::passwords_show,
             passwords::commands::passwords_copy,
@@ -198,6 +204,9 @@ pub fn run() {
             commands::reopen_closed_tab,
             commands::go_back,
             commands::go_forward,
+            reopen::show_page_list,
+            reopen::last_session_offered,
+            reopen::reopen_last_session,
             commands::reload,
             commands::stop_loading,
             commands::request_state,
@@ -335,6 +344,7 @@ pub fn run() {
                 }
             }
             if matches!(event, RunEvent::Exit) {
+                reopen::on_exit(app);
                 privacy::on_exit(app);
                 passwords::commands::on_exit();
             }
@@ -387,6 +397,9 @@ fn wallpaper_protocol(
 /// setup needs: (startup mode, last session's windows, window look).
 fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionWindow>, windows::Look) {
     let (store, migrated) = store::load(handle);
+    if store.fresh {
+        edit_menu::check_spelling_by_default();
+    }
     let startup = store.settings.startup.clone();
     let session = store.session.clone();
     // Frosted glass is a macOS vibrancy feature; elsewhere the window is a
@@ -458,6 +471,8 @@ pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
     let elsewhere_app = handle.clone();
     let reveal_app = handle.clone();
     let split_app = handle.clone();
+    let engine_app = handle.clone();
+    let search_app = handle.clone();
     let wakes_app = handle.clone();
     let empty_app = handle.clone();
     // Per-site blocking: asked for every page a tab or pop-up loads.
@@ -467,6 +482,7 @@ pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
     }));
     // Sites' own login prompts (HTTP authentication).
     http_auth::init(handle);
+    external_links::init(handle);
     // Foxlite's isolated world in the owner's pages: the reader and saved
     // passwords.
     let page_app = handle.clone();
@@ -518,6 +534,15 @@ pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
                 };
                 let label = label.to_string();
                 tabs::defer_main(&split_app, move |app| split::open_link(app, &label, url));
+            }),
+            search_engine: Box::new(move || {
+                url_util::engine_name(&store::lock(&engine_app).settings.search_engine)
+            }),
+            search: Box::new(move |label, text| {
+                let label = label.to_string();
+                tabs::defer_main(&search_app, move |app| {
+                    tabs::search_from(app, &label, &text)
+                });
             }),
         },
     );
