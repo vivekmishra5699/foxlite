@@ -1508,7 +1508,7 @@ pub fn paste_and_go(app: &AppHandle) {
 /// it loads fresh when selected anyway.
 pub fn reload_tab(app: &AppHandle, id: usize) {
     if let Some(view) = app.get_webview(&label_for(id)) {
-        native::owner_goes(view.label());
+        native::owner_reloads(&view);
         let _ = view.reload();
     }
 }
@@ -2494,7 +2494,7 @@ pub fn navigate_active(app: &AppHandle, url: Url) {
         if crate::url_util::is_app_scheme(url.scheme()) {
             native::expect_app_load(v.label());
         }
-        native::owner_goes(v.label());
+        native::owner_goes(v.label(), url.as_str());
         let _ = v.navigate(url);
     });
 }
@@ -2558,7 +2558,7 @@ pub fn go_forward(app: &AppHandle) {
 
 pub fn reload(app: &AppHandle) {
     with_active(app, |v| {
-        native::owner_goes(v.label());
+        native::owner_reloads(v);
         let _ = v.reload();
     });
 }

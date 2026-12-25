@@ -205,6 +205,7 @@ mod imp {
     use std::ptr::null_mut;
     use std::rc::Rc;
     use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
 
     use block2::{Block, RcBlock};
     use objc2::rc::Retained;
@@ -277,12 +278,12 @@ mod imp {
         let view = &*ivars.view;
         let (url, page) = addresses(view);
         // (Agents wait for their clicks to go somewhere: as WebKit says.)
-        let held = url != page
-            && page_started(&ivars.label)
-            && ["http:", "https:", "file:"]
-                .iter()
-                .any(|s| page.starts_with(s))
-            && !crate::agent::mac::is_agent_view(view);
+        let show = if crate::agent::mac::is_agent_view(view) {
+            url.clone()
+        } else {
+            address_to_show(&ivars.label, &url, &page)
+        };
+        let held = show == page && url != page;
         let (page_before, secure_content) = {
             let mut last = ivars.last.borrow_mut();
             if !held {
@@ -296,7 +297,7 @@ mod imp {
             let audible =
                 view.respondsToSelector(sel!(_isPlayingAudio)) && msg_send![view, _isPlayingAudio];
             NavState {
-                url: if held { page.clone() } else { url },
+                url: show,
                 page,
                 page_before,
                 can_back: view.canGoBack(),
@@ -310,30 +311,87 @@ mod imp {
 
     // ---- who started a load --------------------------------------------------
 
-    /// A main-frame load a page started (a link, a form, a script).
+    /// The latest main-frame load of a tab.
+    #[derive(Clone)]
     struct Start {
-        /// With a click or a key of the owner's.
+        /// Where to.
+        to: String,
+        /// A page started it: a link, a form, a script.
+        by_page: bool,
+        /// The owner did: the address bar, Reload — or a click or a key in
+        /// the page.
         user: bool,
-        /// Foxlite is about to repeat it itself (HTTPS-first).
-        again: bool,
     }
 
-    /// Tabs Foxlite is about to load something in for the owner.
-    static OWNER_GOES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    /// A load Foxlite is about to start itself.
+    struct Announced {
+        label: String,
+        start: Start,
+        at: Instant,
+    }
+
+    /// The policy callout follows within milliseconds; a load that never
+    /// happened (Back within a page) must not vouch for a later one.
+    const ANNOUNCED: Duration = Duration::from_secs(3);
+
+    static OWNER_GOES: std::sync::Mutex<Vec<Announced>> = std::sync::Mutex::new(Vec::new());
 
     thread_local! {
-        /// By tab: the latest main-frame load, if a page started it.
         static STARTS: RefCell<HashMap<String, Start>> = RefCell::new(HashMap::new());
     }
 
     /// Call right before a load that is the owner's doing: the address bar,
-    /// Reload, Back. WebKit doesn't tell those from a script's; without
-    /// this the new address just shows later (`NavState::url`).
-    pub fn owner_goes(label: &str) {
-        let mut goes = OWNER_GOES.lock().unwrap_or_else(|e| e.into_inner());
-        if !goes.iter().any(|l| l == label) {
-            goes.push(label.to_string());
+    /// a bookmark. WebKit doesn't tell those from a script's; without this
+    /// the new address just shows later (`NavState::url`).
+    pub fn owner_goes(label: &str, to: &str) {
+        announce(
+            label,
+            Start {
+                to: to.to_string(),
+                by_page: false,
+                user: true,
+            },
+        );
+    }
+
+    /// The same for Reload.
+    pub fn owner_reloads(webview: &Webview) {
+        let label = webview.label().to_string();
+        with_view(webview, move |v| owner_goes(&label, &addresses(v).1));
+    }
+
+    /// The same for Back and Forward (`which` item of the view's list).
+    unsafe fn owner_goes_to_item(label: &str, view: &WKWebView, which: Sel) {
+        let list: Retained<AnyObject> = msg_send![view, backForwardList];
+        let item: Option<Retained<AnyObject>> = msg_send![&*list, performSelector: which];
+        if let Some(item) = item {
+            owner_goes(label, &text(msg_send![&*item, URL]));
         }
+    }
+
+    fn announce(label: &str, start: Start) {
+        let mut goes = OWNER_GOES.lock().unwrap_or_else(|e| e.into_inner());
+        goes.retain(|a| a.label != label);
+        goes.push(Announced {
+            label: label.to_string(),
+            start,
+            at: Instant::now(),
+        });
+    }
+
+    /// The next load of `label` is its latest again, at another address
+    /// (HTTPS-first): whoever started that.
+    pub(crate) fn repeat_start(label: &str, to: &str) {
+        let start = STARTS.with(|s| s.borrow().get(label).cloned());
+        let (by_page, user) = start.map_or((false, true), |s| (s.by_page, s.user));
+        announce(
+            label,
+            Start {
+                to: to.to_string(),
+                by_page,
+                user,
+            },
+        );
     }
 
     /// From the policy callout of every load.
@@ -343,56 +401,68 @@ mod imp {
     pub(crate) unsafe fn note_start(view: &WKWebView, action: &WKNavigationAction) {
         let frame: *mut AnyObject = msg_send![action, targetFrame];
         let main: bool = !frame.is_null() && msg_send![frame, isMainFrame];
-        let redirect: bool =
-            action.respondsToSelector(sel!(_isRedirect)) && msg_send![action, _isRedirect];
-        if !main || redirect {
+        // (A server's redirect belongs to the load that got it.)
+        if !main || is_redirect(action) {
             return;
         }
         let Some(label) = view_label(view) else {
             return;
         };
+        let to = text(action.request().URL());
+        // A page's own load may slip in between the announcement and this:
+        // only the announced address counts.
         let announced = {
             let mut goes = OWNER_GOES.lock().unwrap_or_else(|e| e.into_inner());
-            let before = goes.len();
-            goes.retain(|l| *l != label);
-            goes.len() < before
-        };
-        // What the app loads is the view's address from the start; what a
-        // page starts, only after this callout. (A page's own load may have
-        // slipped in between the announcement and this.)
-        let owners = announced && text(action.request().URL()) == text(view.URL());
-        STARTS.with(|s| {
-            let mut s = s.borrow_mut();
-            if owners {
-                s.remove(&label);
-            } else if let Some(start) = s.get_mut(&label).filter(|s| s.again) {
-                start.again = false;
-            } else {
-                let user = user_initiated(action);
-                s.insert(label, Start { user, again: false });
-            }
-        });
-    }
-
-    /// The next load of `label` is its latest again, over https.
-    pub(crate) fn repeat_start(label: &str) {
-        let pages = STARTS.with(|s| {
-            let mut s = s.borrow_mut();
-            s.get_mut(label).map(|start| start.again = true).is_some()
-        });
-        if !pages {
-            owner_goes(label);
-        }
-    }
-
-    /// Is a page sending tab `label` somewhere — and the owner not, since?
-    fn page_started(label: &str) -> bool {
-        STARTS.with(|s| s.borrow().contains_key(label))
-            && !OWNER_GOES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            goes.retain(|a| a.at.elapsed() < ANNOUNCED);
+            let i = goes
                 .iter()
-                .any(|l| l == label)
+                .position(|a| a.label == label && a.start.to == to);
+            i.map(|i| goes.remove(i).start)
+        };
+        let start = announced.unwrap_or_else(|| Start {
+            to,
+            by_page: true,
+            user: user_initiated(action),
+        });
+        STARTS.with(|s| s.borrow_mut().insert(label.clone(), start));
+        // (WebKit told of the address before this was known.)
+        observed_again(&label);
+    }
+
+    /// # Safety
+    /// `action` is the live object of a policy callout.
+    pub(crate) unsafe fn is_redirect(action: &WKNavigationAction) -> bool {
+        action.respondsToSelector(sel!(_isRedirect)) && msg_send![action, _isRedirect]
+    }
+
+    /// The address to show while the view says `url` and has `page` on
+    /// screen. The old page could pass itself off as the new one for as long
+    /// as that takes to come, so nothing a page or a server chose shows
+    /// before its page does: only what the owner asked for.
+    pub(crate) fn address_to_show(label: &str, url: &str, page: &str) -> String {
+        if url == page {
+            // There: what the owner asked for says nothing about later.
+            STARTS.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.get(label).is_some_and(|start| !start.by_page) {
+                    s.remove(label);
+                }
+            });
+            return url.to_string();
+        }
+        // Nothing on screen yet, or a page of Foxlite's own.
+        if page.is_empty() || crate::url_util::is_internal(page) {
+            return url.to_string();
+        }
+        STARTS.with(|s| match s.borrow().get(label) {
+            Some(start) if !start.by_page => start.to.clone(),
+            _ => page.to_string(),
+        })
+    }
+
+    /// Did the page start the latest load?
+    pub(crate) fn page_started(label: &str) -> bool {
+        STARTS.with(|s| s.borrow().get(label).is_some_and(|start| start.by_page))
     }
 
     /// Was the latest load the owner's doing — the address bar, Reload, a
@@ -522,6 +592,14 @@ mod imp {
     pub(crate) fn observe_view(label: String, view: Retained<WKWebView>, handler: NavHandler) {
         let observer = NavObserver::new(label.clone(), view, handler);
         OBSERVERS.with(|o| o.borrow_mut().insert(label, observer));
+    }
+
+    /// Tell `label`'s handler the state as it is now.
+    fn observed_again(label: &str) {
+        if let Some(o) = OBSERVERS.with(|o| o.borrow().get(label).cloned()) {
+            let nav = read_nav(o.ivars());
+            (o.ivars().handler)(nav);
+        }
     }
 
     pub fn forget(label: &str) {
@@ -3654,16 +3732,22 @@ mod imp {
     // ---- native navigation --------------------------------------------------
 
     pub fn go_back(webview: &Webview) -> bool {
-        owner_goes(webview.label());
-        with_view(webview, |v| unsafe {
-            let _ = v.goBack();
-        });
+        let label = webview.label().to_string();
+        with_view(webview, move |v| go_back_in(v, &label));
         true
     }
 
+    pub(crate) fn go_back_in(view: &WKWebView, label: &str) {
+        unsafe {
+            owner_goes_to_item(label, view, sel!(backItem));
+            let _ = view.goBack();
+        }
+    }
+
     pub fn go_forward(webview: &Webview) -> bool {
-        owner_goes(webview.label());
-        with_view(webview, |v| unsafe {
+        let label = webview.label().to_string();
+        with_view(webview, move |v| unsafe {
+            owner_goes_to_item(&label, v, sel!(forwardItem));
             let _ = v.goForward();
         });
         true
@@ -3676,7 +3760,7 @@ mod imp {
 
     /// Reload bypassing the cache (⇧⌘R).
     pub fn reload_from_origin(webview: &Webview) -> bool {
-        owner_goes(webview.label());
+        owner_reloads(webview);
         with_view(webview, |v| unsafe {
             let _ = v.reloadFromOrigin();
         });
@@ -4303,7 +4387,8 @@ mod imp {
     pub fn own_pid() -> i32 {
         std::process::id() as i32
     }
-    pub fn owner_goes(_label: &str) {}
+    pub fn owner_goes(_label: &str, _to: &str) {}
+    pub fn owner_reloads(_webview: &Webview) {}
     pub fn go_back(_webview: &Webview) -> bool {
         false
     }

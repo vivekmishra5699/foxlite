@@ -826,9 +826,10 @@ Guardrails (from the 2026-08 audit and since — please keep them):
   what is on disk. Debug builds have a file and a Keychain item of their own.
 - A password is never replaced without keeping the one before (`Login::old`),
   and one Foxlite made up is in the vault before a page gets it.
-- The address bar shows where the tab **is**. A load the page started shows
-  only once its page is there; what the owner started shows at once — so call
-  `native::owner_goes` right before every load that is the owner's doing.
+- The address bar shows where the tab **is**. Where a page or a server's
+  redirect is taking it shows only once that page is there; an address the
+  owner asked for shows at once — so call `native::owner_goes` (or
+  `owner_reloads`) right before every load that is the owner's doing.
 - Scripts of ours in the owner's pages run in `page_world`'s isolated world
   only, and take what they read from a page as untrusted data.
 - `reader/Readability*.js` are Mozilla's files, unchanged; what they return is

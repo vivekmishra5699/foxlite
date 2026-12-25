@@ -20,7 +20,8 @@
 //!   quiet: a page can't keep a window under sheets.
 //! - The saved login is filled in only when the site in the address bar asks
 //!   — never for a frame or picture of another one.
-//! - A ticked "Save" waits until the server took the login.
+//! - A ticked "Save" waits until the server took the login: until the page
+//!   it opens is there. A login nobody answered is not saved.
 //! - WebKit's handler is called exactly once whatever happens: answered,
 //!   cancelled, tab closed, page left.
 //! - Agents' tabs never ask, and neither does the chrome.
@@ -161,7 +162,7 @@ mod imp {
     use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
     use objc2::{class, msg_send, sel};
-    use objc2_foundation::{ns_string, NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{ns_string, NSPoint, NSRect, NSSize, NSString, NSURL};
     use objc2_web_kit::WKWebView;
     use tauri::AppHandle;
     use zeroize::Zeroizing;
@@ -180,8 +181,8 @@ mod imp {
     /// Ours: its tab isn't on screen any more.
     const PUT_AWAY: isize = 1999;
 
-    /// A login of a script's request, long after its page loaded: accepted
-    /// if the server hasn't asked again by then.
+    /// WebKit doesn't tell when a frame or a script's request got its
+    /// answer: accepted if the server hasn't asked again by then.
     const TAKEN_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
 
     type Handler = Block<dyn Fn(isize, *mut AnyObject)>;
@@ -193,6 +194,10 @@ mod imp {
         label: String,
         view: Weak<WKWebView>,
         space: Space,
+        /// The host of the page the owner is on, or going to.
+        page: String,
+        /// The page itself is behind this login, not something in it.
+        main: bool,
         failed: bool,
         /// The name tried last / the saved login / what was typed before
         /// the sheet was put away.
@@ -222,6 +227,10 @@ mod imp {
         space: Space,
         user: String,
         pass: Secret,
+        main: bool,
+        view: Weak<WKWebView>,
+        /// `TAKEN_AFTER` has passed, but the page was still loading.
+        due: bool,
     }
 
     thread_local! {
@@ -230,6 +239,9 @@ mod imp {
         static REFUSED: RefCell<Refusals> = const { RefCell::new(Refusals::new()) };
         static TRIED: RefCell<Vec<Tried>> = const { RefCell::new(Vec::new()) };
         static SEQ: Cell<u64> = const { Cell::new(0) };
+        /// For `webkit_probe`.
+        #[cfg(debug_assertions)]
+        static SAVED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
     pub fn init(app: &AppHandle) {
@@ -294,6 +306,20 @@ mod imp {
         })
     }
 
+    /// The address of the page the owner is on or going to, and whether it
+    /// is that page's own load that asks. A page can start a load that hangs
+    /// and meanwhile ask in a frame: that is not where the owner is.
+    unsafe fn where_asked(label: &str, view: &WKWebView, challenge: &AnyObject) -> (String, bool) {
+        let (url, page) = crate::native::addresses(view);
+        let response: Option<Retained<AnyObject>> = msg_send![challenge, failureResponse];
+        let asker: Option<Retained<NSURL>> = response.and_then(|r| msg_send![&*r, URL]);
+        let asker = asker.and_then(|u| u.absoluteString());
+        let bare = |u: &str| u.split('#').next().unwrap_or_default().to_string();
+        let main = view.isLoading() && asker.is_some_and(|a| bare(&a.to_string()) == bare(&url));
+        let elsewhere = !main && url != page && crate::native::page_started(label);
+        (if elsewhere { page } else { url }, main)
+    }
+
     unsafe extern "C-unwind" fn challenged(
         _this: *mut AnyObject,
         _sel: Sel,
@@ -341,6 +367,9 @@ mod imp {
             return;
         }
         let user = proposed.map(|c| string(&c, sel!(user))).unwrap_or_default();
+        let (page, main) = where_asked(&label, view, challenge);
+        // (A page a site made up, `blob:https://…`, is that site's.)
+        let page = Site::parse(page.strip_prefix("blob:").unwrap_or(&page));
         let asked = ASKED.with(|a| {
             let mut a = a.borrow_mut();
             // The same question from another frame of the page.
@@ -357,6 +386,11 @@ mod imp {
                 label,
                 view: Weak::new(view),
                 space: space.clone(),
+                page: page
+                    .as_ref()
+                    .map(|p| p.host().to_string())
+                    .unwrap_or_default(),
+                main,
                 failed: failures > 0,
                 user,
                 pass: None,
@@ -372,10 +406,6 @@ mod imp {
         // A saved login is filled in for the owner to send — not after it
         // was just refused, and only for the site they are going to or on: a
         // page could frame any other, and a habitual ↵ would log in there.
-        let page = view
-            .URL()
-            .and_then(|u| u.absoluteString())
-            .and_then(|u| Site::parse(&u.to_string()));
         match space
             .site()
             .filter(|site| failures == 0 && page.as_ref() == Some(site))
@@ -503,14 +533,9 @@ mod imp {
     }
 
     unsafe fn show(id: u64, view: &WKWebView, window: &Retained<AnyObject>) {
-        let page = view
-            .URL()
-            .and_then(|u| u.host())
-            .map(|h| h.to_string().to_ascii_lowercase())
-            .unwrap_or_default();
         let private = is_private_view(view);
         let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
-        let Some((space, failed, user, pass, keep)) = ASKED.with(|a| {
+        let Some((space, page, failed, user, pass, keep)) = ASKED.with(|a| {
             let mut a = a.borrow_mut();
             let q = a.iter_mut().find(|q| q.id == id)?;
             q.sheet = Sheet::Up {
@@ -519,6 +544,7 @@ mod imp {
             };
             Some((
                 q.space.clone(),
+                q.page.clone(),
                 q.failed,
                 q.user.clone(),
                 q.pass.take(),
@@ -599,14 +625,14 @@ mod imp {
         ];
     }
 
-    /// `webkit_probe` only: the questions waiting (id, space, failed, how
-    /// many ask it, "Save" ticked).
+    /// `webkit_probe` only: the questions waiting (id, space, failed, the
+    /// page's host, "Save" ticked).
     #[cfg(debug_assertions)]
-    pub(crate) fn waiting_for_probe() -> Vec<(u64, Space, bool, usize, bool)> {
+    pub(crate) fn waiting_for_probe() -> Vec<(u64, Space, bool, String, bool)> {
         ASKED.with(|a| {
             a.borrow()
                 .iter()
-                .map(|q| (q.id, q.space.clone(), q.failed, q.handlers.len(), q.keep))
+                .map(|q| (q.id, q.space.clone(), q.failed, q.page.clone(), q.keep))
                 .collect()
         })
     }
@@ -679,10 +705,10 @@ mod imp {
         }
     }
 
-    /// "Save" was ticked: do it when the page this login opens arrives
-    /// (`taken`), not for a mistyped one the server is about to refuse.
+    /// "Save" was ticked: do it once the server has taken the login, not
+    /// for a mistyped one it is about to refuse.
     fn save_once_taken(q: Asked, user: String, pass: Secret) {
-        let (id, label) = (q.id, q.label.clone());
+        let (id, main) = (q.id, q.main);
         TRIED.with(|t| {
             t.borrow_mut().push(Tried {
                 id,
@@ -690,33 +716,67 @@ mod imp {
                 space: q.space,
                 user,
                 pass,
+                main,
+                view: q.view,
+                due: false,
             })
         });
-        if let Some(app) = app() {
-            std::thread::spawn(move || {
-                std::thread::sleep(TAKEN_AFTER);
-                let _ = app.run_on_main_thread(move || save(|t| t.id == id && t.label == label));
-            });
+        let Some(app) = app().filter(|_| !main) else {
+            return; // the page says when: `taken`
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(TAKEN_AFTER);
+            let _ = app.run_on_main_thread(move || time_is_up(id));
+        });
+    }
+
+    /// A frame's or a script's login `id` hasn't been refused so far.
+    fn time_is_up(id: u64) {
+        save(|t| {
+            t.due |= t.id == id;
+            t.due && t.view.load().is_some_and(|v| unsafe { !v.isLoading() })
+        });
+    }
+
+    /// Tab (or pop-up) `label` got the page it was loading: the server took
+    /// the login given for it.
+    pub fn taken(label: &str) {
+        save(|t| t.main && t.label == label);
+    }
+
+    /// Tab `label` finished loading, frames and all.
+    pub fn finished(label: &str) {
+        save(|t| t.due && t.label == label);
+    }
+
+    /// The main load of tab `label` ended without a page.
+    pub fn load_ended(label: &str, answered: bool) {
+        if answered {
+            taken(label);
+        } else {
+            TRIED.with(|t| t.borrow_mut().retain(|t| !(t.main && t.label == label)));
         }
     }
 
-    /// Tab (or pop-up) `label` got its page, or finished loading: the server
-    /// took the logins given on the way.
-    pub fn taken(label: &str) {
-        save(|t| t.label == label);
-    }
-
-    fn save(which: impl Fn(&Tried) -> bool) {
+    fn save(mut which: impl FnMut(&mut Tried) -> bool) {
         let taken: Vec<Tried> = TRIED.with(|t| {
             let mut t = t.borrow_mut();
             if t.is_empty() {
                 return Vec::new();
             }
-            let (taken, stay) = t.drain(..).partition(|t| which(t));
-            *t = stay;
-            taken
+            let all = std::mem::take(&mut *t);
+            let (taken, stay) = all
+                .into_iter()
+                .map(|mut one| (which(&mut one), one))
+                .partition::<Vec<_>, _>(|(yes, _)| *yes);
+            *t = stay.into_iter().map(|(_, one)| one).collect();
+            taken.into_iter().map(|(_, one)| one).collect()
         });
         for t in taken {
+            #[cfg(debug_assertions)]
+            if app().is_none() {
+                SAVED.with(|s| s.borrow_mut().push(t.user.clone()));
+            }
             if let (Some(app), Some(site)) = (app(), t.space.site()) {
                 // (Maybe inside a WebKit callout.)
                 crate::tabs::defer_main(&app, move |app| {
@@ -726,11 +786,12 @@ mod imp {
         }
     }
 
-    /// Tab `label` goes to another page, or away: its questions are void.
-    /// Hosts the owner refused may ask again only when it was the `owner`
-    /// who went, not the page by itself.
+    /// Tab `label` goes to another page, or away: its questions are void,
+    /// and logins no server has answered aren't saved. Hosts the owner
+    /// refused may ask again only when it was the `owner` who went, not the
+    /// page by itself.
     pub fn left(label: &str, owner: bool) {
-        taken(label);
+        TRIED.with(|t| t.borrow_mut().retain(|t| t.label != label));
         if owner {
             REFUSED.with(|r| r.borrow_mut().forget(label));
         }
@@ -755,10 +816,24 @@ mod imp {
             || TRIED.with(|t| t.borrow().iter().any(|t| t.label == label))
     }
 
-    /// `webkit_probe` only: the logins to save once taken (their names).
+    /// `webkit_probe` only: the logins to save once taken, and the saved
+    /// ones (their names).
     #[cfg(debug_assertions)]
-    pub(crate) fn tried_for_probe() -> Vec<String> {
-        TRIED.with(|t| t.borrow().iter().map(|t| t.user.clone()).collect())
+    pub(crate) fn tried_for_probe() -> (Vec<String>, Vec<String>) {
+        (
+            TRIED.with(|t| t.borrow().iter().map(|t| t.user.clone()).collect()),
+            SAVED.with(|s| s.borrow().clone()),
+        )
+    }
+
+    /// `webkit_probe` only: as if `TAKEN_AFTER` had passed.
+    #[cfg(debug_assertions)]
+    pub(crate) fn hurry_for_probe() {
+        let ids: Vec<u64> = TRIED.with(|t| {
+            let t = t.borrow();
+            t.iter().filter(|t| !t.main).map(|t| t.id).collect()
+        });
+        ids.into_iter().for_each(time_is_up);
     }
 }
 
@@ -770,6 +845,7 @@ mod imp {
     pub fn init(_app: &tauri::AppHandle) {}
     pub fn sync() {}
     pub fn taken(_label: &str) {}
+    pub fn finished(_label: &str) {}
 }
 #[cfg(not(target_os = "macos"))]
 pub use imp::*;

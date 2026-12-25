@@ -137,6 +137,9 @@ fn open(app: &AppHandle, ask: bool, then: Then) {
                 waiting.push(then);
                 return;
             }
+            // Nothing was saved when it was opened, but another running
+            // Foxlite has made the file since: that needs the key.
+            State::Open(v) if !v.has_key() && file(app).is_some_and(|f| f.exists()) => None,
             State::Open(v) => {
                 // (Another running Foxlite may have saved something.)
                 if let Err(e) = v.catch_up() {
@@ -416,6 +419,11 @@ pub fn on_message(app: &AppHandle, m: FromPage) {
             } else {
                 cut(&user)
             };
+            // A made-up password that was sent may be the account's now.
+            locked(&MADE).retain(|(label, _, id)| {
+                *label != m.label
+                    || with(|v| v.get(*id).map(|l| l.pass == pass)) != Some(Some(true))
+            });
             let page = address(app, &m.label);
             locked(&SENT).get_or_insert_with(HashMap::new).insert(
                 m.label,
@@ -600,17 +608,28 @@ fn fill_login(app: &AppHandle, field: Field, id: u64) {
 /// Fill in a password Foxlite made up. It is saved first, without a user
 /// name yet: whatever the page does next, the owner can't be locked out of
 /// the account they are making.
+///
+/// Another one for the same form takes the first one's place, unless that
+/// one was sent: abandoned ones don't pile up.
 fn fill_made(app: &AppHandle, field: Field, pass: Secret) {
     open_to_write(
         app,
         Box::new(move |app, opened| {
+            let before = locked(&MADE)
+                .iter()
+                .find(|(label, site, _)| *label == field.label && *site == field.site)
+                .map(|(.., id)| *id);
+            let now = store::now_secs();
             let saved = match opened {
                 Err(why) => Err(why.message()),
-                Ok(()) => with(|v| v.add_made(&field.site, pass.clone(), store::now_secs()))
+                Ok(()) => with(|v| v.add_made(&field.site, pass.clone(), before, now))
                     .unwrap_or_else(|| Err("the saved passwords are locked".into())),
             };
             match saved {
-                Ok(id) => fill(app, field, Filling::Made(id), String::new(), pass),
+                Ok((id, again)) => {
+                    let what = Filling::Made { id, again };
+                    fill(app, field, what, String::new(), pass)
+                }
                 Err(e) => tabs::notice(app, &format!("No password filled in: {e}")),
             }
         }),
@@ -621,14 +640,24 @@ fn fill_made(app: &AppHandle, field: Field, pass: Secret) {
 #[derive(Clone, Copy)]
 enum Filling {
     Saved(u64),
-    /// Made up just now, and saved without a name.
-    Made(u64),
+    /// Made up just now, and saved without a name — `again`: in place of
+    /// the one before.
+    Made {
+        id: u64,
+        again: bool,
+    },
 }
+
+/// Passwords made up in a tab and not sent yet: (tab, site, id).
+static MADE: Mutex<Vec<(String, Site, u64)>> = Mutex::new(Vec::new());
 
 fn fill(app: &AppHandle, field: Field, what: Filling, user: String, pass: Secret) {
     let not_filled = move |app: &AppHandle| {
-        if let Filling::Made(id) = what {
-            let _ = with(|v| v.delete(id));
+        if let Filling::Made { id, again } = what {
+            let _ = with(|v| match again {
+                true => v.restore(id, store::now_secs()),
+                false => v.delete(id),
+            });
         }
         tabs::notice(app, "The page changed — nothing was filled in");
     };
@@ -665,11 +694,16 @@ fn fill(app: &AppHandle, field: Field, what: Filling, user: String, pass: Secret
                     // (A private tab leaves no trace.)
                     Filling::Saved(_) if field.private => {}
                     Filling::Saved(id) => {
-                        let _ = with(|v| v.used(id, store::now_secs()));
+                        let _ = with(|v| v.used(id, &field.site, store::now_secs()));
                     }
                     // If the page never tells that it was sent, leaving the
                     // form asks whether it replaces the site's saved one.
-                    Filling::Made(_) => {
+                    Filling::Made { id, .. } => {
+                        {
+                            let mut made = locked(&MADE);
+                            made.retain(|(label, ..)| *label != field.label);
+                            made.push((field.label.clone(), field.site.clone(), id));
+                        }
                         commands::changed(app);
                         tabs::notice(app, "Strong password filled in and saved");
                         let page = address(app, &field.label);
@@ -784,7 +818,11 @@ fn menu_at(app: &AppHandle, field: Field, opened: Result<(), Locked>) {
 /// A tab or pop-up committed (`finished` = false) or finished a load: was a
 /// login that was sent from it accepted? Free while none is waiting.
 pub fn on_load(app: &AppHandle, label: &str, finished: bool) {
-    crate::http_auth::taken(label);
+    if finished {
+        crate::http_auth::finished(label);
+    } else {
+        crate::http_auth::taken(label);
+    }
     if !finished {
         // The list belonged to the page before.
         let ours = locked(&FIELD).take_if(|f| f.label == label).is_some();
@@ -857,7 +895,10 @@ fn ask_to_save(app: &AppHandle, label: String, sent: Pending) {
             let found = with(|v| {
                 let user = |id| v.get(id).map(|l| l.user.clone()).unwrap_or_default();
                 match v.compare(&sent.site, None, &sent.user, sent.pass.show()) {
-                    Change::Known(_) => None,
+                    Change::Known(id) => {
+                        let _ = v.used(id, &sent.site, store::now_secs());
+                        None
+                    }
                     // A password we made up: saved, and now it has a name.
                     Change::Name(_) => {
                         let (pass, now) = (sent.pass.clone(), store::now_secs());
@@ -930,6 +971,7 @@ pub fn forget(label: &str) {
     if let Some(n) = locked(&NAMES).as_mut() {
         n.remove(label);
     }
+    locked(&MADE).retain(|(l, ..)| l != label);
     let mut field = locked(&FIELD);
     if field.as_ref().is_some_and(|f| f.label == label) {
         *field = None;

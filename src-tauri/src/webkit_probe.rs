@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,8 +51,15 @@ define_class!(
             handler.call((1,));
         }
 
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn committed(&self, _view: &AnyObject, _navigation: *mut AnyObject) {
+            // As the app does (`passwords::on_load`).
+            http_auth::taken("tab-1");
+        }
+
         #[unsafe(method(webView:didFinishNavigation:))]
         fn finished(&self, _view: &AnyObject, _navigation: *mut AnyObject) {
+            http_auth::finished("tab-1");
             FINISHED.with(|f| *f.borrow_mut() += 1);
         }
 
@@ -118,6 +126,9 @@ fn pause(secs: f64) {
 }
 
 // ---- the server -------------------------------------------------------------------
+
+/// `/turn` has been a page already.
+static TURNED: AtomicBool = AtomicBool::new(false);
 
 /// Requests seen: "host path authorization".
 type Seen = Arc<Mutex<Vec<String>>>;
@@ -194,6 +205,64 @@ fn answer(mut s: TcpStream, seen: &Seen) {
             more = "WWW-Authenticate: Basic realm=\"Again\"\r\n".into();
             "<title>refused</title><script>setTimeout(() => location.reload(), 50)</script>".into()
         }
+        // The same, but its server takes its time with a login.
+        "/basic-slow" => {
+            if auth.is_empty() {
+                status = "401 Unauthorized";
+                more = "WWW-Authenticate: Basic realm=\"Slow\"\r\n".into();
+            } else {
+                std::thread::sleep(Duration::from_millis(900));
+            }
+            "<title>slow login</title>".to_string()
+        }
+        // Pages that send the tab to the “bank”, which takes long to answer,
+        // and look like it meanwhile.
+        "/blob" => format!(
+            "<title>blob</title><script>location = URL.createObjectURL(new Blob([\
+             `<title>fake</title><script>setTimeout(() => location = 'http://{other}:{port}/hang', 100)<\\/script>`\
+             ], {{type: 'text/html'}}))</script>"
+        ),
+        "/framed" => format!(
+            "<title>framed</title><script>setTimeout(() => location = 'http://{other}:{port}/hang', 100);\
+             setTimeout(() => {{ const f = document.createElement('iframe');\
+             f.src = 'http://{other}:{port}/basic?frame'; document.body.append(f) }}, 300)</script><p>x"
+        ),
+        // A page the first time, then only the way to the bank.
+        "/turn" if !TURNED.swap(true, Ordering::SeqCst) => {
+            "<title>turn</title>".to_string()
+        }
+        "/turn" => {
+            status = "302 Found";
+            more = format!("Location: http://{other}:{port}/hang\r\n");
+            String::new()
+        }
+        "/turn-self" if !TURNED.swap(true, Ordering::SeqCst) => {
+            "<title>turn</title><script>setTimeout(() => location.reload(), 600)</script>".to_string()
+        }
+        "/turn-self" => {
+            status = "302 Found";
+            more = format!("Location: http://{other}:{port}/hang\r\n");
+            String::new()
+        }
+        "/moved" => {
+            status = "302 Found";
+            more = format!("Location: http://{other}:{port}/slow?moved\r\n");
+            String::new()
+        }
+        "/astray" => "<title>astray</title><script>\
+             setTimeout(() => location = 'http://127.0.0.1:1/', 100)</script>"
+            .to_string(),
+        "/nothing" => {
+            status = "204 No Content";
+            String::new()
+        }
+        "/to-nothing" => "<title>to nothing</title><body style='margin:0'>\
+             <a href='/nothing' style='display:block;width:300px;height:200px'>go</a>"
+            .to_string(),
+        "/hang" => {
+            std::thread::sleep(Duration::from_millis(1500));
+            "<title>bank</title>at last".to_string()
+        }
         "/links" => "<title>links</title><body style='margin:0'>\
              <a href='/slow' style='display:block;width:300px;height:200px'>go</a>"
             .to_string(),
@@ -255,9 +324,15 @@ impl Probe {
         FINISHED.with(|f| *f.borrow_mut() = 0);
         SAID.with(|s| s.borrow_mut().clear());
         self.seen.lock().unwrap().clear();
-        native::owner_goes("tab-1");
+        native::owner_goes("tab-1", url);
         let url = NSURL::URLWithString(&NSString::from_str(url)).expect("url");
         let _ = unsafe { self.view.loadRequest(&NSURLRequest::requestWithURL(&url)) };
+    }
+
+    /// The owner's Reload.
+    fn reload(&self) {
+        native::owner_goes("tab-1", &native::addresses(&self.view).1);
+        unsafe { self.view.reload() };
     }
 
     fn finished(&self) -> bool {
@@ -514,15 +589,14 @@ fn prompts(p: &mut Probe) {
     };
     p.check(
         "login prompt: a wrong login isn't saved, “Save” stays ticked",
-        keep && http_auth::tried_for_probe().is_empty(),
+        keep && http_auth::tried_for_probe() == Default::default(),
     );
     http_auth::answer(id, Some(("me".into(), Secret::new("secret"), keep)));
     p.check("login prompt: the right one gets in", p.titled("welcome"));
-    let held = http_auth::tried_for_probe() == ["me"];
-    http_auth::taken("tab-1");
+    let (tried, saved) = http_auth::tried_for_probe();
     p.check(
         "login prompt: saved once it was taken",
-        held && http_auth::tried_for_probe().is_empty(),
+        tried.is_empty() && saved == ["me"],
     );
     let ok = p.load(&p.url("127.0.0.1", "/basic?again")) && p.titled("welcome");
     p.check(
@@ -535,6 +609,52 @@ fn prompts(p: &mut Probe) {
     wait(10.0, || !waiting().is_empty());
     let ok = waiting().len() == 1 && p.load(&p.url("localhost", "/page")) && waiting().is_empty();
     p.check("login prompt: leaving withdraws the question", ok);
+
+    // "Save" for a login nobody answered: not saved.
+    let saves = || http_auth::tried_for_probe().1.len();
+    let before = saves();
+    p.go(&p.url("localhost", "/basic-slow"));
+    wait(10.0, || !waiting().is_empty());
+    if let Some((id, ..)) = waiting().pop() {
+        http_auth::answer(id, Some(("typo".into(), Secret::new("typo"), true)));
+    }
+    let ok = http_auth::tried_for_probe().0 == ["typo"];
+    pause(0.2);
+    p.load(&p.url("localhost", "/page"));
+    let ok = ok && http_auth::tried_for_probe().0.is_empty() && saves() == before;
+    p.check("login prompt: not saved when the owner left first", ok);
+    // A script's: saved when it hasn't been refused for a while.
+    p.eval("fetch('/basic2'); 0");
+    wait(10.0, || !waiting().is_empty());
+    if let Some((id, ..)) = waiting().pop() {
+        http_auth::answer(id, Some(("me".into(), Secret::new("secret"), true)));
+    }
+    pause(0.3);
+    let ok = saves() == before && http_auth::tried_for_probe().0 == ["me"];
+    http_auth::hurry_for_probe();
+    p.check(
+        "login prompt: a script's is saved later",
+        ok && saves() == before + 1,
+    );
+    // Asked in a frame, while the page pretends to go there.
+    p.go(&p.url("127.0.0.1", "/framed"));
+    wait(4.0, || !waiting().is_empty());
+    let asked = waiting().pop().map(|q| (q.1.host, q.3));
+    if asked.is_some()
+        || !p
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("?frame Basic"))
+    {
+        p.check(
+            "login prompt: a frame's is told from the page's",
+            asked == Some(("localhost".into(), "127.0.0.1".into())),
+        );
+    }
+
+    p.load(&p.url("127.0.0.1", "/page"));
 
     // Cancelled, a page that reloads itself doesn't get to ask for ever.
     p.go(&p.url("127.0.0.1", "/pushy"));
@@ -550,8 +670,7 @@ fn prompts(p: &mut Probe) {
     };
     let ok = wait(10.0, || tries(p) >= 4) && waiting().is_empty();
     p.check("login prompt: a page can't nag by reloading itself", ok);
-    native::owner_goes("tab-1");
-    unsafe { p.view.reload() };
+    p.reload();
     let ok = wait(10.0, || !waiting().is_empty());
     p.check("login prompt: the owner's Reload asks again", ok);
     p.load(&p.url("127.0.0.1", "/page"));
@@ -618,20 +737,81 @@ fn addresses(p: &mut Probe) {
     pause(0.1);
     let ok = now().url.ends_with("/elsewhere") && now().page == now().url;
     p.check("address: a web app's own", ok);
-    // Foxlite's own error page stands for the address that failed.
-    let html = NSString::from_str("<title>failed</title>no answer");
-    let gone = "http://gone.example/";
-    let url = NSURL::URLWithString(&NSString::from_str(gone)).expect("url");
-    unsafe {
-        let _: () = msg_send![
-            &*p.view,
-            _loadAlternateHTMLString: &*html,
-            baseURL: &*url,
-            forUnreachableURL: &*url
-        ];
+    // Foxlite's own error page stands for the address that failed, whoever
+    // was going there.
+    for (who, page) in [("the owner", "/page"), ("a page", "/astray")] {
+        p.load(&p.url("127.0.0.1", page));
+        let gone = "http://127.0.0.1:1/";
+        if page == "/page" {
+            p.go(gone);
+        }
+        pause(0.5);
+        native::repeat_start("tab-1", gone);
+        let html = NSString::from_str("<title>failed</title>no answer");
+        let url = NSURL::URLWithString(&NSString::from_str(gone)).expect("url");
+        unsafe {
+            let _: () = msg_send![
+                &*p.view,
+                _loadAlternateHTMLString: &*html,
+                baseURL: &*url,
+                forUnreachableURL: &*url
+            ];
+        }
+        let ok = p.titled("failed");
+        pause(0.2);
+        let ok = ok && now().url == gone;
+        if !ok {
+            eprintln!("     {:?} {:?}", now().url, native::addresses(&p.view));
+        }
+        p.check(&format!("address: an error page's ({who} went)"), ok);
     }
-    let ok = p.titled("failed") && now().url == gone;
-    p.check("address: an error page's", ok);
+    // A link that leads to no page.
+    let to_nothing = p.url("127.0.0.1", "/to-nothing");
+    p.load(&to_nothing);
+    p.click(100.0, 100.0);
+    pause(0.4);
+    p.check("address: a link to nothing", now().url == to_nothing);
+
+    // Dressing up as a bank that takes its time.
+    let bank = p.url("localhost", "/hang");
+    let pending = |p: &Probe| wait(4.0, || native::addresses(&p.view).0 == bank);
+    let blames = |p: &Probe| {
+        pause(0.3); // (what the handler is told next counts, too)
+        native::addresses(&p.view).0 == bank && !now().url.contains("localhost")
+    };
+    p.go(&p.url("127.0.0.1", "/blob"));
+    let ok = pending(p) && p.titled("fake") && blames(p);
+    p.check("address: not the bank's over a page made by a script", ok);
+    // (With a gesture, as after a click: WebKit's Back skips other entries.)
+    p.load(&p.url("127.0.0.1", "/page"));
+    p.eval("history.pushState(0, '', '/page?2'); 0");
+    p.eval(&format!("location = '{bank}'; 0"));
+    let ok = pending(p);
+    native::go_back_in(&p.view, "tab-1");
+    pause(0.3);
+    let (shown, urls) = (now().url, native::addresses(&p.view));
+    let ok = ok && !shown.contains("localhost") && urls.1.ends_with("/page");
+    p.check("address: nor after Back within the page", ok);
+    TURNED.store(false, Ordering::SeqCst);
+    p.load(&p.url("127.0.0.1", "/turn"));
+    p.reload();
+    let ok = pending(p) && blames(p);
+    p.check("address: nor when Reload is sent there", ok);
+    TURNED.store(false, Ordering::SeqCst);
+    let turn = p.url("127.0.0.1", "/turn-self");
+    p.load(&turn);
+    native::owner_goes("tab-1", &turn); // (one that never happened)
+    let ok = pending(p) && blames(p);
+    p.check("address: nor when the page reloads itself", ok);
+    let ok = p.titled("bank") && now().url == bank;
+    p.check("address: but once it is there", ok);
+    // Redirected: what was typed, until the page is there.
+    let moved = p.url("127.0.0.1", "/moved");
+    p.go(&moved);
+    wait(3.0, || native::addresses(&p.view).0.ends_with("?moved"));
+    let typed = now().url == moved;
+    let ok = p.titled("slow") && now().url == p.url("localhost", "/slow?moved");
+    p.check("address: a redirect's shows with its page", typed && ok);
     native::forget("tab-1");
     native::name_view(&p.view, "tab-1".into());
 }

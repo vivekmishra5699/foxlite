@@ -119,6 +119,15 @@ impl Login {
         Site::parse(&self.site)
     }
 
+    fn used_on(&mut self, page: &Site, now: u64) {
+        self.used = now;
+        // Saved over http once, used over https now: the password must not
+        // go back to unencrypted pages.
+        if self.site().and_then(|s| s.fits(page)) == Some(Fit::Upgraded) {
+            self.site = page.origin();
+        }
+    }
+
     /// Another password from now on; the one it had is kept as `old`.
     fn set_pass(&mut self, pass: Secret, now: u64) {
         if self.pass != pass {
@@ -340,12 +349,22 @@ impl Contents {
         let all = self.fitting(page, realm);
         let made = all.iter().copied().find(nameless);
         let here = Self::each_user_once(all.into_iter().filter(|l| !nameless(l)).collect());
-        let same = match (user.is_empty(), here.as_slice()) {
-            (true, [only]) => Some(*only),
-            _ => here
+        let same = if user.is_empty() {
+            // The form didn't say whose: the site's one login, if there is
+            // just one — not a password left over from an abandoned form.
+            let named: Vec<&Login> = here
                 .iter()
+                .copied()
+                .filter(|l| !l.user.is_empty())
+                .collect();
+            match (named.as_slice(), here.as_slice()) {
+                ([only], _) | ([], [only]) => Some(*only),
+                _ => None,
+            }
+        } else {
+            here.iter()
                 .find(|l| l.user.to_lowercase() == user.to_lowercase())
-                .copied(),
+                .copied()
         };
         match (same, made) {
             (Some(l), _) if l.pass.show() == pass => Change::Known(l.id),
@@ -353,12 +372,6 @@ impl Contents {
             (None, Some(l)) if user.is_empty() => Change::Known(l.id),
             (None, Some(l)) => Change::Name(l.id),
             (None, None) => Change::New,
-        }
-    }
-
-    fn touch(&mut self, id: u64, now: u64) {
-        if let Ok(l) = self.get(id) {
-            l.used = now;
         }
     }
 
@@ -370,8 +383,7 @@ impl Contents {
         pass: Secret,
         now: u64,
     ) -> u64 {
-        let id = self.logins.iter().map(|l| l.id).max().unwrap_or(0) + 1;
-        let id = id.max(self.next);
+        let id = self.next.max(1);
         self.next = id + 1;
         self.logins.push(Login {
             id,
@@ -402,7 +414,11 @@ impl Vault {
     pub fn open(path: PathBuf, key: Key) -> Result<Vault, OpenError> {
         let bytes = fs::read(&path).map_err(|e| OpenError::Io(e.to_string()))?;
         let plain = unseal(&key, &bytes).ok_or(OpenError::Unreadable)?;
-        let data = serde_json::from_slice(&plain).map_err(|_| OpenError::Unreadable)?;
+        let mut data: Contents =
+            serde_json::from_slice(&plain).map_err(|_| OpenError::Unreadable)?;
+        // (Files from before `next` was kept.)
+        let highest = data.logins.iter().map(|l| l.id).max().unwrap_or(0);
+        data.next = data.next.max(highest + 1);
         Ok(Vault {
             path,
             key: Some(key),
@@ -529,21 +545,33 @@ impl Vault {
                 }
                 Change::New => return Ok(d.add(page.origin(), realm, user, pass, now)),
             };
-            let l = d.get(id)?;
-            l.used = now;
-            // Saved over http once, used over https now: the password must
-            // not go back to unencrypted pages.
-            if l.site().and_then(|s| s.fits(page)) == Some(Fit::Upgraded) {
-                l.site = page.origin();
-            }
+            d.get(id)?.used_on(page, now);
             Ok(id)
         })
     }
 
     /// A password Foxlite made up for `page`, before the page gets it: its
-    /// user name comes later (`Change::Name`).
-    pub fn add_made(&mut self, page: &Site, pass: Secret, now: u64) -> Result<u64, String> {
-        self.change(|d| Ok(d.add(page.origin(), None, "", pass, now)))
+    /// user name comes later (`Change::Name`). It takes the place of
+    /// `instead`, the one made up for the same form before, if that still
+    /// has no name. Returns its id and whether it replaced that one.
+    pub fn add_made(
+        &mut self,
+        page: &Site,
+        pass: Secret,
+        instead: Option<u64>,
+        now: u64,
+    ) -> Result<(u64, bool), String> {
+        self.change(|d| {
+            let site = page.origin();
+            let before = d.logins.iter_mut().find(|l| {
+                Some(l.id) == instead && l.user.is_empty() && l.realm.is_none() && l.site == site
+            });
+            if let Some(l) = before {
+                l.set_pass(pass, now);
+                return Ok((l.id, true));
+            }
+            Ok((d.add(site, None, "", pass, now), false))
+        })
     }
 
     /// Settings ▸ Add: a login that isn't there yet — never a change of one
@@ -582,11 +610,12 @@ impl Vault {
         self.change(|d| {
             let this = d.get(id)?;
             let (site, realm) = (this.site.clone(), this.realm.clone());
+            // (Several without a name are fine: they are told apart later.)
             let taken = d
                 .logins
                 .iter()
                 .any(|l| l.id != id && l.site == site && l.realm == realm && l.user == user);
-            if taken {
+            if taken && !user.is_empty() {
                 return Err(
                     "There is already a password for that user name on this site.".to_string(),
                 );
@@ -617,8 +646,9 @@ impl Vault {
         rows: Vec<super::csv::Row>,
         now: u64,
     ) -> Result<(usize, usize), String> {
-        // Compared exactly (site, realm and user), so importing never merges
-        // two logins the other browser kept apart.
+        // Compared exactly (site, realm and user; without a user name, the
+        // password), so importing never merges two logins the other browser
+        // kept apart.
         self.change(|d| {
             let (mut added, mut updated) = (0, 0);
             type Whose = (String, Option<String>, String);
@@ -626,10 +656,24 @@ impl Vault {
                 .logins
                 .iter()
                 .enumerate()
+                .filter(|(_, l)| !l.user.is_empty())
                 .map(|(i, l)| ((l.site.clone(), l.realm.clone(), l.user.clone()), i))
                 .collect();
             for row in rows {
                 let whose = (row.site.origin(), row.realm, row.user);
+                if whose.2.is_empty() {
+                    let known = d.logins.iter().any(|l| {
+                        l.user.is_empty()
+                            && l.site == whose.0
+                            && l.realm == whose.1
+                            && l.pass == row.pass
+                    });
+                    if !known {
+                        d.add(whose.0, whose.1.as_deref(), "", row.pass, now);
+                        added += 1;
+                    }
+                    continue;
+                }
                 match index.get(&whose) {
                     Some(&i) if d.logins[i].pass == row.pass => {}
                     Some(&i) => {
@@ -648,10 +692,10 @@ impl Vault {
         })
     }
 
-    /// Filled in just now: it comes first next time.
-    pub fn used(&mut self, id: u64, now: u64) -> Result<(), String> {
+    /// Filled in or sent on `page` just now: it comes first next time.
+    pub fn used(&mut self, id: u64, page: &Site, now: u64) -> Result<(), String> {
         self.change(|d| {
-            d.touch(id, now);
+            d.get(id)?.used_on(page, now);
             Ok(())
         })
     }
@@ -833,7 +877,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(users(&v, "https://a.example"), ["c", "b", "old"]);
-        v.used(b, 9).unwrap();
+        v.used(b, &https, 9).unwrap();
         assert_eq!(users(&v, "https://a.example"), ["b", "c", "old"]);
         assert_eq!(users(&v, "http://a.example"), ["old"]);
         assert!(users(&v, "https://b.example").is_empty());
@@ -884,7 +928,7 @@ mod tests {
             a.save(&on(n), None, "a", Secret::new("pw"), 1).unwrap();
         }
         // An old view of the file: filling in, saving and deleting.
-        c.used(first, 5).unwrap();
+        c.used(first, &on(0), 5).unwrap();
         let from_b = b.save(&on(9), None, "b", Secret::new("9"), 2).unwrap();
         a.delete(first).unwrap();
         let v = Vault::open(path.clone(), key(7)).unwrap();
@@ -927,6 +971,12 @@ mod tests {
         assert_eq!(v.logins().len(), 1);
         assert!(v.for_page(&http).is_empty());
         assert_eq!(v.for_page(&https)[0].pass.show(), "new");
+        // Unchanged, just used there: the same.
+        let id = v.save(&http, None, "b", Secret::new("b"), 3).unwrap();
+        v.used(id, &http, 4).unwrap();
+        assert_eq!(v.for_page(&http).len(), 1);
+        v.used(id, &https, 5).unwrap();
+        assert!(v.for_page(&http).is_empty());
     }
 
     #[test]
@@ -951,7 +1001,7 @@ mod tests {
     fn a_made_up_password_is_saved_before_its_name_is_known() {
         let (_, mut v) = vault("made");
         let page = site("https://a.example");
-        let id = v.add_made(&page, Secret::new("strong"), 1).unwrap();
+        let id = v.add_made(&page, Secret::new("strong"), None, 1).unwrap().0;
         // The page says no name (yet): nothing to ask.
         assert_eq!(v.compare(&page, None, "", "strong"), Change::Known(id));
         assert_eq!(v.compare(&page, None, "me", "strong"), Change::Name(id));
@@ -961,11 +1011,76 @@ mod tests {
         assert_eq!(v.get(id).unwrap().user, "me");
         // Made up on a change-password page: it is the known login's, and
         // the nameless copy goes.
-        v.add_made(&page, Secret::new("stronger"), 3).unwrap();
+        v.add_made(&page, Secret::new("stronger"), None, 3).unwrap();
         assert_eq!(v.compare(&page, None, "", "stronger"), Change::Update(id));
         v.save(&page, None, "", Secret::new("stronger"), 4).unwrap();
         assert_eq!(v.logins().len(), 1);
         assert_eq!(v.get(id).unwrap().pass.show(), "stronger");
+    }
+
+    #[test]
+    fn abandoned_strong_passwords_dont_get_in_the_way() {
+        let (path, mut v) = vault("abandoned");
+        let page = site("https://a.example");
+        let new = |v: &mut Vault, pass: &str, instead| {
+            v.add_made(&page, Secret::new(pass), instead, 1).unwrap()
+        };
+        // Picked again for the same form: one stays, with the one before.
+        let (id, again) = new(&mut v, "one", None);
+        assert!(!again && new(&mut v, "two", Some(id)) == (id, true));
+        assert_eq!(v.logins().len(), 1);
+        assert_eq!(v.get(id).unwrap().old.as_ref().unwrap().pass.show(), "one");
+        // Not on another site, and not once it has a name.
+        let other = site("https://b.example");
+        let (there, again) = v.add_made(&other, Secret::new("x"), Some(id), 1).unwrap();
+        assert!(!again && there != id);
+        v.delete(there).unwrap();
+        let me = v.save(&page, None, "me", Secret::new("two"), 2).unwrap();
+        assert_eq!(me, id);
+        let (left, again) = new(&mut v, "three", Some(me));
+        assert!(!again);
+        // A change form that doesn't say whose: the site's one login, not
+        // the leftover.
+        assert_eq!(v.compare(&page, None, "", "changed"), Change::Update(me));
+        assert_eq!(v.compare(&page, None, "", "three"), Change::Update(me));
+        // Two people's logins: nobody can tell, so it is a new one.
+        v.save(&page, None, "you", Secret::new("you"), 3).unwrap();
+        assert_eq!(v.compare(&page, None, "", "changed"), Change::New);
+        // Several without a name: each can be edited, and all survive a
+        // trip through a file.
+        let (more, _) = new(&mut v, "four", None);
+        v.edit(more, "", Some(Secret::new("five")), 4).unwrap();
+        assert!(v.edit(left, "you", None, 4).is_err());
+        let rows = |v: &Vault| -> Vec<crate::passwords::csv::Row> {
+            let row = |l: &Login| crate::passwords::csv::Row {
+                site: l.site().unwrap(),
+                realm: l.realm.clone(),
+                user: l.user.clone(),
+                pass: l.pass.clone(),
+            };
+            v.logins().iter().map(row).collect()
+        };
+        let (same, all) = (rows(&v), rows(&v));
+        assert_eq!(v.import(same, 5).unwrap(), (0, 0));
+        v.delete_all().unwrap();
+        assert_eq!(v.import(all, 6).unwrap(), (4, 0));
+        assert_eq!(Vault::open(path, key(7)).unwrap().logins().len(), 4);
+    }
+
+    #[test]
+    fn an_older_files_ids_are_not_given_out_again() {
+        let path = dir("older").join(FILE);
+        let login = |id: u64| {
+            format!(
+                r#"{{"id":{id},"site":"https://a.example","realm":null,"user":"u{id}","pass":"p","changed":1,"used":0}}"#
+            )
+        };
+        let json = format!(r#"{{"logins":[{},{}],"never":[]}}"#, login(3), login(8));
+        fs::write(&path, seal(&key(7), json.as_bytes()).unwrap()).unwrap();
+        let mut v = Vault::open(path, key(7)).unwrap();
+        v.delete(8).unwrap();
+        let page = site("https://b.example");
+        assert_eq!(v.save(&page, None, "me", Secret::new("x"), 2), Ok(9));
     }
 
     #[test]

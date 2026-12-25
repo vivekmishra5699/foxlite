@@ -81,6 +81,11 @@ impl Site {
     }
 
     /// `https://example.com`, `http://localhost:3000`.
+    /// The host, IPv6 without brackets.
+    pub fn host(&self) -> &str {
+        self.host.trim_matches(['[', ']'])
+    }
+
     pub fn origin(&self) -> String {
         let scheme = if self.https { "https" } else { "http" };
         format!("{scheme}://{}", self.name())

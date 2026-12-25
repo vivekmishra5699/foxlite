@@ -256,7 +256,14 @@ mod imp {
         let (Some(view), Some(error)) = (view.as_ref(), error.as_ref()) else {
             return;
         };
-        let (Some(hooks), Some(label)) = (https_hooks(), view_label(view)) else {
+        let Some(label) = view_label(view) else {
+            return;
+        };
+        // WebKitErrorFrameLoadInterruptedByPolicyChange: an answer came, but
+        // it is a download or has no content.
+        let answered = error.code() == 102 && error.domain().to_string() == "WebKitErrorDomain";
+        crate::http_auth::load_ended(&label, answered);
+        let Some(hooks) = https_hooks() else {
             return;
         };
         let info: Option<Retained<AnyObject>> = msg_send![error, userInfo];
@@ -287,6 +294,10 @@ mod imp {
         let frame: *mut AnyObject = msg_send![action, targetFrame];
         let main: bool = !frame.is_null() && msg_send![frame, isMainFrame];
         if let Some(label) = view_label(view).filter(|l| main && crate::http_auth::involved(l)) {
+            if crate::native::is_redirect(action) {
+                // The server's answer to a login, if one was given.
+                crate::http_auth::taken(&label);
+            }
             crate::http_auth::left(&label, crate::native::owner_started(&label));
         }
     }
@@ -331,7 +342,7 @@ mod imp {
 
     /// Load `url` in the tab with a request timeout (the HTTPS-first try).
     pub fn load_url_with_timeout(webview: &Webview, url: &str, secs: f64) {
-        crate::native::repeat_start(webview.label());
+        crate::native::repeat_start(webview.label(), url);
         let url = url.to_string();
         with_view(webview, move |v| unsafe {
             let ns = NSString::from_str(&url);
@@ -352,6 +363,7 @@ mod imp {
     /// Show `html` as the page for `url` the way WebKit shows error pages:
     /// the back/forward item and the address stay `url`, Reload retries it.
     pub fn load_error_page(webview: &Webview, html: &str, url: &str) {
+        crate::native::repeat_start(webview.label(), url);
         let (html, url) = (html.to_string(), url.to_string());
         with_view(webview, move |v| unsafe {
             let html = NSString::from_str(&html);

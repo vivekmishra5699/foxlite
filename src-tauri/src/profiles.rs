@@ -181,7 +181,9 @@ fn finish_delete(app: &AppHandle, gone: Profile) {
     // (Once its windows are really gone: they close on the next run-loop
     // turn, and closing the front one picks a window by itself.)
     if front_goes {
-        tabs::defer_main(app, |app| switch_to(app, DEFAULT));
+        tabs::defer_main(app, |app| {
+            tabs::defer_main(app, |app| switch_to(app, DEFAULT))
+        });
     }
     state::lock(app)
         .recently_closed
