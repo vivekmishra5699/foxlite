@@ -9,6 +9,8 @@
 //! committed, so not even a taken-over web process can speak for another
 //! site. Agents' tabs and installed web apps never get this world.
 
+use zeroize::Zeroizing;
+
 use crate::passwords::site::Site;
 
 /// A message from a script in Foxlite's world.
@@ -21,14 +23,16 @@ pub struct FromPage {
     pub site: Site,
     /// Names the frame that sent it, for `call`.
     pub frame: u64,
-    /// JSON, as the script wrote it.
-    pub body: String,
+    /// JSON, as the script wrote it (there can be a password in it).
+    pub body: Zeroizing<String>,
 }
 
 pub type Handler = Box<dyn Fn(FromPage)>;
 /// What a script returned: a string, or "true" / "false"; `None` when it
 /// failed or the frame is gone.
 pub type Reply = Box<dyn FnOnce(Option<String>) + Send>;
+/// Values for a script, by name (there can be a password among them).
+pub type Args = Vec<(&'static str, Zeroizing<String>)>;
 
 /// Longest message taken from a page.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -50,7 +54,9 @@ mod imp {
     use objc2_web_kit::WKWebView;
     use tauri::Webview;
 
-    use super::{FromPage, Handler, Reply, Site, MAX_MESSAGE};
+    use zeroize::Zeroizing;
+
+    use super::{Args, FromPage, Handler, Reply, Site, MAX_MESSAGE};
     use crate::native::{is_private_view, view_label, with_view};
 
     const WORLD: &str = "foxlite";
@@ -108,6 +114,17 @@ mod imp {
         Site::parse(&url?.absoluteString()?.to_string())
     }
 
+    /// The site of the page `webview` shows, from WebKit itself.
+    pub fn shown_site(webview: &Webview) -> Option<Site> {
+        let out = Arc::new(Mutex::new(None));
+        let put = out.clone();
+        with_view(webview, move |view| unsafe {
+            *put.lock().unwrap_or_else(|e| e.into_inner()) = page_site(view);
+        });
+        let site = out.lock().unwrap_or_else(|e| e.into_inner()).take();
+        site
+    }
+
     unsafe fn on_message(message: &AnyObject) {
         let view: *mut WKWebView = msg_send![message, webView];
         let frame: Option<Retained<AnyObject>> = msg_send![message, frameInfo];
@@ -152,7 +169,7 @@ mod imp {
             private: is_private_view(view),
             site,
             frame: seq,
-            body: text.to_string(),
+            body: Zeroizing::new(text.to_string()),
         });
     }
 
@@ -247,7 +264,7 @@ mod imp {
         webview: &Webview,
         frame: Option<u64>,
         body: &'static str,
-        args: Vec<(&'static str, String)>,
+        args: Args,
         done: Reply,
     ) {
         let done = Arc::new(Mutex::new(Some(done)));
@@ -276,7 +293,7 @@ mod imp {
         label: &str,
         frame: Option<u64>,
         body: &str,
-        args: Vec<(&'static str, String)>,
+        args: Args,
         done: Pending,
     ) {
         let info: Option<Retained<AnyObject>> = match frame {
@@ -355,16 +372,19 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    use super::{Handler, Reply};
+    use super::{Args, Handler, Reply, Site};
     use tauri::Webview;
 
     pub fn set_handler(_handler: Handler) {}
     pub fn install(_webview: &Webview, _script: &'static str) {}
+    pub fn shown_site(_webview: &Webview) -> Option<Site> {
+        None
+    }
     pub fn call(
         _webview: &Webview,
         _frame: Option<u64>,
         _body: &'static str,
-        _args: Vec<(&'static str, String)>,
+        _args: Args,
         done: Reply,
     ) {
         done(None);

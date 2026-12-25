@@ -454,14 +454,22 @@ fn action(id: &str) -> Option<&'static Action> {
     ACTIONS.iter().find(|a| a.id == id)
 }
 
-/// The shortcut action `id` has now: the user's override, else the default.
+/// The shortcut action `id` has now: the user's override, else the default —
+/// unless the user gave that one to another action (a default can be newer
+/// than their choice): what they chose keeps working.
 pub fn binding(overrides: &BTreeMap<String, String>, id: &str) -> Option<Accel> {
     let default = action(id).map_or("", |a| a.default);
     match overrides.get(id) {
         Some(v) if v.is_empty() => None,
         // An unreadable override (hand-edited file) falls back to the default.
         Some(v) => Accel::parse(v).or_else(|| Accel::parse(default)),
-        None => Accel::parse(default),
+        None => Accel::parse(default).filter(|d| {
+            !ACTIONS
+                .iter()
+                .filter(|other| other.id != id)
+                .filter_map(|other| overrides.get(other.id))
+                .any(|v| Accel::parse(v) == Some(*d))
+        }),
     }
 }
 
@@ -957,6 +965,34 @@ mod tests {
         // A hand-edited, unreadable value falls back to the default.
         o.insert("find".into(), "Cmd+Nonsense".into());
         assert_eq!(binding(&o, "find"), Some(a("CmdOrCtrl+KeyF")));
+    }
+
+    #[test]
+    fn a_newer_default_gives_way_to_the_users_choice() {
+        // Chosen before ⌘\ filled in passwords.
+        let mut o = BTreeMap::new();
+        let taken = action("fill-password").unwrap().default;
+        o.insert("find".to_string(), taken.to_string());
+        assert_eq!(binding(&o, "find"), Some(a(taken)));
+        assert_eq!(binding(&o, "fill-password"), None);
+        assert_eq!(
+            check(&o, "fill-password", a(taken)),
+            Verdict::TakenBy("find")
+        );
+        // One action has a key at most, whatever the user chose.
+        o.insert("reload".into(), "CmdOrCtrl+KeyF".into());
+        let mut keys: Vec<_> = ACTIONS.iter().filter_map(|x| binding(&o, x.id)).collect();
+        let n = keys.len();
+        keys.dedup_by(|x, y| x == y);
+        let unique = keys
+            .iter()
+            .enumerate()
+            .all(|(i, k)| !keys[i + 1..].contains(k));
+        assert!(unique && keys.len() == n);
+        // An id this version doesn't know blocks nothing.
+        o.clear();
+        o.insert("gone".into(), taken.into());
+        assert_eq!(binding(&o, "fill-password"), Some(a(taken)));
     }
 
     #[test]

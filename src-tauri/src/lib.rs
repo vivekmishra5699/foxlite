@@ -151,6 +151,8 @@ pub fn run() {
             passwords::commands::passwords_copy,
             passwords::commands::passwords_add,
             passwords::commands::passwords_edit,
+            passwords::commands::passwords_confirm,
+            passwords::commands::passwords_restore,
             passwords::commands::passwords_delete,
             passwords::commands::passwords_delete_all,
             passwords::commands::passwords_ask_again,
@@ -325,6 +327,7 @@ pub fn run() {
             }
             if matches!(event, RunEvent::Exit) {
                 privacy::on_exit(app);
+                passwords::commands::on_exit();
             }
             // Make sure the last few seconds of history/session hit the disk.
             if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {

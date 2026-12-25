@@ -188,6 +188,22 @@ fn answer(mut s: TcpStream, seen: &Seen) {
              <iframe id=same src='/login' style='position:absolute;left:100px;top:200px;width:400px;height:200px;border:0'></iframe>\
              <iframe id=other src='http://{other}:{port}/login' style='width:300px;height:150px;border:0'></iframe>"
         ),
+        // A refused page that keeps trying by itself.
+        "/pushy" => {
+            status = "401 Unauthorized";
+            more = "WWW-Authenticate: Basic realm=\"Again\"\r\n".into();
+            "<title>refused</title><script>setTimeout(() => location.reload(), 50)</script>".into()
+        }
+        "/links" => "<title>links</title><body style='margin:0'>\
+             <a href='/slow' style='display:block;width:300px;height:200px'>go</a>"
+            .to_string(),
+        "/restless" => "<title>restless</title><script>\
+             setTimeout(() => location.href = '/slow?js', 200)</script>"
+            .to_string(),
+        "/slow" => {
+            std::thread::sleep(Duration::from_millis(700));
+            "<title>slow</title>at last".to_string()
+        }
         "/done" => "<title>done</title>signed in".to_string(),
         "/story" => {
             // As strict as pages get: no styles, no scripts, no HTML from strings.
@@ -239,6 +255,7 @@ impl Probe {
         FINISHED.with(|f| *f.borrow_mut() = 0);
         SAID.with(|s| s.borrow_mut().clear());
         self.seen.lock().unwrap().clear();
+        native::owner_goes("tab-1");
         let url = NSURL::URLWithString(&NSString::from_str(url)).expect("url");
         let _ = unsafe { self.view.loadRequest(&NSURLRequest::requestWithURL(&url)) };
     }
@@ -271,7 +288,7 @@ impl Probe {
     }
 
     /// Run a script in Foxlite's world, like `page_world::call`.
-    fn call(&self, frame: Option<u64>, js: &str, args: Vec<(&'static str, String)>) -> Reply {
+    fn call(&self, frame: Option<u64>, js: &str, args: page_world::Args) -> Reply {
         let out: Arc<Mutex<Reply>> = Arc::new(Mutex::new(Reply::Silent));
         let set = out.clone();
         let done: page_world::Reply = Box::new(move |r| {
@@ -464,7 +481,7 @@ fn prompts(p: &mut Probe) {
     p.go(&p.url("127.0.0.1", "/basic"));
     let asked = wait(10.0, || !waiting().is_empty());
     p.check("login prompt: a 401 asks", asked);
-    let Some((id, space, failed, _)) = waiting().pop() else {
+    let Some((id, space, failed, ..)) = waiting().pop() else {
         return;
     };
     p.check(
@@ -489,14 +506,24 @@ fn prompts(p: &mut Probe) {
     let Some((id, ..)) = waiting().pop() else {
         return;
     };
-    http_auth::answer(id, Some(("me".into(), Secret::new("wrong"), false)));
+    http_auth::answer(id, Some(("me".into(), Secret::new("wrong"), true)));
     let ok = wait(10.0, || waiting().first().is_some_and(|q| q.0 != id && q.2));
     p.check("login prompt: a wrong login asks again and says so", ok);
-    let Some((id, ..)) = waiting().pop() else {
+    let Some((id, .., keep)) = waiting().pop() else {
         return;
     };
-    http_auth::answer(id, Some(("me".into(), Secret::new("secret"), false)));
+    p.check(
+        "login prompt: a wrong login isn't saved, “Save” stays ticked",
+        keep && http_auth::tried_for_probe().is_empty(),
+    );
+    http_auth::answer(id, Some(("me".into(), Secret::new("secret"), keep)));
     p.check("login prompt: the right one gets in", p.titled("welcome"));
+    let held = http_auth::tried_for_probe() == ["me"];
+    http_auth::taken("tab-1");
+    p.check(
+        "login prompt: saved once it was taken",
+        held && http_auth::tried_for_probe().is_empty(),
+    );
     let ok = p.load(&p.url("127.0.0.1", "/basic?again")) && p.titled("welcome");
     p.check(
         "login prompt: kept for the session",
@@ -508,14 +535,113 @@ fn prompts(p: &mut Probe) {
     wait(10.0, || !waiting().is_empty());
     let ok = waiting().len() == 1 && p.load(&p.url("localhost", "/page")) && waiting().is_empty();
     p.check("login prompt: leaving withdraws the question", ok);
+
+    // Cancelled, a page that reloads itself doesn't get to ask for ever.
+    p.go(&p.url("127.0.0.1", "/pushy"));
+    wait(10.0, || !waiting().is_empty());
+    let Some((id, ..)) = waiting().pop() else {
+        p.check("login prompt: the pushy page asks", false);
+        return;
+    };
+    http_auth::answer(id, None);
+    let tries = |p: &Probe| {
+        let seen = p.seen.lock().unwrap();
+        seen.iter().filter(|s| s.contains(" /pushy ")).count()
+    };
+    let ok = wait(10.0, || tries(p) >= 4) && waiting().is_empty();
+    p.check("login prompt: a page can't nag by reloading itself", ok);
+    native::owner_goes("tab-1");
+    unsafe { p.view.reload() };
+    let ok = wait(10.0, || !waiting().is_empty());
+    p.check("login prompt: the owner's Reload asks again", ok);
+    p.load(&p.url("127.0.0.1", "/page"));
 }
 
-fn args(token: &serde_json::Value, origin: &str) -> Vec<(&'static str, String)> {
+/// What the address bar is told while pages come and go.
+fn addresses(p: &mut Probe) {
+    let states: Arc<Mutex<Vec<native::NavState>>> = Arc::default();
+    let set = states.clone();
+    native::observe_view(
+        "tab-1".into(),
+        p.view.clone(),
+        Box::new(move |nav| set.lock().unwrap().push(nav)),
+    );
+    let now = || states.lock().unwrap().last().cloned().unwrap_or_default();
+    let (links, slow) = (p.url("127.0.0.1", "/links"), p.url("127.0.0.1", "/slow"));
+    p.load(&links);
+    p.check(
+        "address: the page's",
+        now().url == links && now().page == links,
+    );
+    // A click: until the page is there, the old one keeps its address.
+    p.click(100.0, 100.0);
+    pause(0.1);
+    let webkits = native::addresses(&p.view).0;
+    p.check(
+        "address: a link's isn't shown before its page",
+        webkits == slow && now().url == links && native::owner_started("tab-1"),
+    );
+    states.lock().unwrap().clear();
+    let ok = p.titled("slow") && now().url == slow;
+    p.check("address: then it is", ok);
+    let moves: Vec<_> = states
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|n| Some((n.page_before.clone()?, n.page.clone())))
+        .collect();
+    p.check(
+        "address: the page changed once",
+        moves == [(links.clone(), slow.clone())],
+    );
+    // A script's.
+    let restless = p.url("127.0.0.1", "/restless");
+    p.load(&restless);
+    wait(3.0, || native::addresses(&p.view).0.ends_with("?js"));
+    pause(0.1);
+    p.check(
+        "address: a script's isn't shown before its page",
+        native::addresses(&p.view).0.ends_with("?js")
+            && now().url == restless
+            && !native::owner_started("tab-1"),
+    );
+    // The owner's: right away.
+    let typed = format!("{slow}?typed");
+    p.go(&typed);
+    pause(0.2);
+    p.check(
+        "address: a typed one shows at once",
+        now().url == typed && now().page == restless && native::owner_started("tab-1"),
+    );
+    p.titled("slow");
+    p.eval("history.pushState(0, '', '/elsewhere'); 0");
+    pause(0.1);
+    let ok = now().url.ends_with("/elsewhere") && now().page == now().url;
+    p.check("address: a web app's own", ok);
+    // Foxlite's own error page stands for the address that failed.
+    let html = NSString::from_str("<title>failed</title>no answer");
+    let gone = "http://gone.example/";
+    let url = NSURL::URLWithString(&NSString::from_str(gone)).expect("url");
+    unsafe {
+        let _: () = msg_send![
+            &*p.view,
+            _loadAlternateHTMLString: &*html,
+            baseURL: &*url,
+            forUnreachableURL: &*url
+        ];
+    }
+    let ok = p.titled("failed") && now().url == gone;
+    p.check("address: an error page's", ok);
+    native::forget("tab-1");
+    native::name_view(&p.view, "tab-1".into());
+}
+
+fn args(token: &serde_json::Value, origin: &str) -> page_world::Args {
     vec![
-        ("token", token.to_string()),
-        ("origin", origin.to_string()),
-        ("user", "me@example.com".into()),
-        ("pass", "it's \"quoted\" \\ ünï".into()),
+        ("token", token.to_string().into()),
+        ("origin", origin.to_string().into()),
+        ("user", "me@example.com".to_string().into()),
+        ("pass", "it's \"quoted\" \\ ünï".to_string().into()),
     ]
 }
 
@@ -626,10 +752,10 @@ fn reader(p: &mut Probe) {
     use crate::reader::{CHECK_JS, CSS, TOGGLE_JS};
     let look = |theme: &str| {
         vec![
-            ("css", CSS.to_string()),
+            ("css", CSS.to_string().into()),
             (
                 "look",
-                format!(r#"{{"size":20,"font":"serif","theme":"{theme}"}}"#),
+                format!(r#"{{"size":20,"font":"serif","theme":"{theme}"}}"#).into(),
             ),
         ]
     };
@@ -832,6 +958,12 @@ fn panels(p: &mut Probe) {
                 shoot(&card, "question");
             }
             press(&card, press_this);
+            p.check(
+                "question: a click too soon isn't one",
+                answers.borrow().is_empty(),
+            );
+            pause(0.4);
+            press(&card, press_this);
         }
         pause(0.05);
         let got = answers.borrow_mut().pop();
@@ -856,6 +988,7 @@ pub fn run() -> ! {
     p.check("a page loads", loaded);
     if loaded {
         blocking(&mut p, &dir);
+        addresses(&mut p);
         prompts(&mut p);
         login(&mut p);
         reader(&mut p);

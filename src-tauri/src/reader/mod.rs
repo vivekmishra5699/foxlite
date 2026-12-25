@@ -191,7 +191,7 @@ pub fn toggle(app: &AppHandle) {
         &view,
         None,
         TOGGLE_JS,
-        vec![("css", CSS.to_string()), ("look", look)],
+        vec![("css", CSS.to_string().into()), ("look", look.into())],
         Box::new(move |now| {
             tabs::defer_main(&h, move |app| match now.as_deref() {
                 Some("on") => set(app, id, "on"),

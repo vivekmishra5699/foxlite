@@ -215,6 +215,7 @@ mod imp {
             return;
         };
         if let (Some(v), Some(a)) = (view.as_ref(), action.as_ref()) {
+            crate::native::note_start(v, a);
             apply_site_blocking(v, a, &prefs);
         }
         let going = view
@@ -286,7 +287,7 @@ mod imp {
         let frame: *mut AnyObject = msg_send![action, targetFrame];
         let main: bool = !frame.is_null() && msg_send![frame, isMainFrame];
         if let Some(label) = view_label(view).filter(|l| main && crate::http_auth::involved(l)) {
-            crate::http_auth::left(&label);
+            crate::http_auth::left(&label, crate::native::owner_started(&label));
         }
     }
 
@@ -330,6 +331,7 @@ mod imp {
 
     /// Load `url` in the tab with a request timeout (the HTTPS-first try).
     pub fn load_url_with_timeout(webview: &Webview, url: &str, secs: f64) {
+        crate::native::repeat_start(webview.label());
         let url = url.to_string();
         with_view(webview, move |v| unsafe {
             let ns = NSString::from_str(&url);

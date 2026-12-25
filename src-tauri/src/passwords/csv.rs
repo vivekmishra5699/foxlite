@@ -2,12 +2,16 @@
 //! Apple Passwords, 1Password and Bitwarden export and import. Columns are
 //! found by their header names, so their order doesn't matter.
 
+use zeroize::Zeroizing;
+
 use super::site::Site;
-use super::vault::Secret;
+use super::vault::{Login, Secret};
 
 /// One password from a file.
 pub struct Row {
     pub site: Site,
+    /// A browser prompt's login: its realm (Foxlite's own exports only).
+    pub realm: Option<String>,
     pub user: String,
     pub pass: Secret,
 }
@@ -19,14 +23,17 @@ pub struct Import {
     pub skipped: usize,
 }
 
+/// How the export marks a browser prompt's login in its note column.
+const PROMPT: &str = "Login prompt: ";
+
 /// Larger files than this aren't password exports.
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Split CSV text into records (RFC 4180: quoted fields may hold commas,
 /// quotes and line breaks).
-fn records(text: &str) -> Vec<Vec<String>> {
+fn records(text: &str) -> Vec<Zeroizing<Vec<String>>> {
     let mut out = Vec::new();
-    let (mut row, mut field) = (Vec::new(), String::new());
+    let (mut row, mut field) = (Zeroizing::new(Vec::new()), String::new());
     let mut quoted = false;
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -41,7 +48,7 @@ fn records(text: &str) -> Vec<Vec<String>> {
             '\r' if !quoted && chars.peek() == Some(&'\n') => {}
             '\n' if !quoted => {
                 row.push(std::mem::take(&mut field));
-                out.push(std::mem::take(&mut row));
+                out.push(std::mem::replace(&mut row, Zeroizing::new(Vec::new())));
             }
             c => field.push(c),
         }
@@ -84,6 +91,7 @@ pub fn read(text: &str) -> Result<Import, String> {
         "login",
         "email",
     ]);
+    let note = column(&["note"]);
     let mut out = Import {
         rows: Vec::new(),
         skipped: 0,
@@ -97,6 +105,9 @@ pub fn read(text: &str) -> Result<Import, String> {
         match site {
             Some(site) if !get(pass).is_empty() => out.rows.push(Row {
                 site,
+                realm: note
+                    .and_then(|n| get(n).strip_prefix(PROMPT))
+                    .map(str::to_string),
                 user: user.map(get).unwrap_or_default().trim().to_string(),
                 pass: Secret::new(get(pass)),
             }),
@@ -106,26 +117,34 @@ pub fn read(text: &str) -> Result<Import, String> {
     Ok(out)
 }
 
-/// One field, quoted when it has to be.
-fn quote(s: &str) -> String {
+/// Append one field, quoted when it has to be.
+fn put(out: &mut Secret, s: &str) {
     if s.contains([',', '"', '\n', '\r']) || s.starts_with(' ') || s.ends_with(' ') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+        out.push("\"");
+        for (i, part) in s.split('"').enumerate() {
+            if i > 0 {
+                out.push("\"\"");
+            }
+            out.push(part);
+        }
+        out.push("\"");
     } else {
-        s.to_string()
+        out.push(s);
     }
 }
 
 /// The export (Chrome's columns, which the others import too).
-pub fn write<'a>(rows: impl Iterator<Item = (&'a Site, &'a str, &'a Secret)>) -> Secret {
-    let mut out = Secret::new("name,url,username,password\n");
-    for (site, user, pass) in rows {
-        out.push(&quote(&site.name()));
-        out.push(",");
-        out.push(&format!("{}/", site.origin()));
-        out.push(",");
-        out.push(&quote(user));
-        out.push(",");
-        out.push(&quote(pass.show()));
+pub fn write<'a>(logins: impl Iterator<Item = (Site, &'a Login)>) -> Secret {
+    let mut out = Secret::new("name,url,username,password,note\n");
+    for (site, l) in logins {
+        let note = l.realm.as_ref().map(|r| format!("{PROMPT}{r}"));
+        let url = format!("{}/", site.origin());
+        let fields = [&site.name(), &url, &l.user, l.pass.show()];
+        for f in fields {
+            put(&mut out, f);
+            out.push(",");
+        }
+        put(&mut out, note.as_deref().unwrap_or_default());
         out.push("\n");
     }
     out
@@ -179,12 +198,30 @@ mod tests {
 
     #[test]
     fn an_export_reads_back() {
-        let site = Site::parse("https://example.com").unwrap();
-        let odd = Secret::new(" a\"b,c\nd ");
-        let text = write([(&site, "=me", &odd)].into_iter());
+        let login = |id, realm: Option<&str>, user: &str, pass: &str| Login {
+            id,
+            site: "https://example.com".into(),
+            realm: realm.map(str::to_string),
+            user: user.into(),
+            pass: Secret::new(pass),
+            changed: 0,
+            used: 0,
+            old: None,
+        };
+        let logins = [
+            login(1, None, "=me", " a\"b,c\nd "),
+            login(2, Some("The \"Router\""), "admin", "pw"),
+        ];
+        let text = write(logins.iter().map(|l| (l.site().unwrap(), l)));
+        let back = read(text.show()).unwrap();
         assert_eq!(
-            flat(&read(text.show()).unwrap()),
-            [t("https://example.com", "=me", " a\"b,c\nd ")]
+            flat(&back),
+            [
+                t("https://example.com", "=me", " a\"b,c\nd "),
+                t("https://example.com", "admin", "pw")
+            ]
         );
+        assert_eq!(back.rows[0].realm, None);
+        assert_eq!(back.rows[1].realm.as_deref(), Some("The \"Router\""));
     }
 }

@@ -435,6 +435,16 @@ pub fn installed(app: &AppHandle, set: &RuleSet) {
     emit_status(app);
 }
 
+/// `native`: only the small fallback list is attached. Whatever was wrong
+/// with the real ones, a refresh may bring good ones.
+pub fn fell_back(app: &AppHandle) {
+    *lock(&CURRENT) = None;
+    READY.store(true, Ordering::Release);
+    if !crate::webapp::active() {
+        emit_status(app);
+    }
+}
+
 /// `native`: this set can't be used — its file is damaged, or WebKit won't
 /// have it. Don't try it again at every launch.
 pub fn unusable(set: &RuleSet) {

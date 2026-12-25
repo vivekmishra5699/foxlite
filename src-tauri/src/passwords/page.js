@@ -82,8 +82,8 @@
     const named = (t) => t.type === "email" || NAME.test(attr(t, "name") + " " + attr(t, "id"));
     let user =
       texts.find((t) => attr(t, "autocomplete").includes("username")) ||
-      before.findLast(named) ||
-      before.at(-1) ||
+      before.filter(named).pop() ||
+      before[before.length - 1] ||
       null;
     if (!first) {
       // The first step of a two-step login: only when it says so, and not
@@ -210,6 +210,8 @@
     }
     const [a, b] = form.fresh;
     if (b && a.value !== b.value) return; // mistyped: the site will say so
+    // (A page can fake typing and sending, but not that the owner was there.)
+    if (navigator.userActivation && !navigator.userActivation.hasBeenActive) return;
     const now = a || form.current;
     if (!now.value || ![a, b, form.current].some((p) => p && typed.has(p))) return;
     post({ t: "sent", user, pass: now.value, fresh: !!a });

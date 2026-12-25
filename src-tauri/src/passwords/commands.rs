@@ -22,6 +22,8 @@ const GRACE: Duration = Duration::from_secs(60);
 const CLIPBOARD_KEPT: Duration = Duration::from_secs(90);
 
 static CONFIRMED: Mutex<Option<Instant>> = Mutex::new(None);
+/// The clipboard's change count after the last password was copied.
+static COPIED: Mutex<Option<isize>> = Mutex::new(None);
 
 /// One saved password as listed: everything but the password.
 #[derive(Serialize, Clone)]
@@ -35,6 +37,8 @@ pub struct Listed {
     realm: Option<String>,
     changed: u64,
     used: u64,
+    /// When the password before this one was replaced, if it is kept.
+    replaced: Option<u64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -77,6 +81,7 @@ fn listed(l: &Login) -> Listed {
         realm: l.realm.clone(),
         changed: l.changed,
         used: l.used,
+        replaced: l.old.as_ref().map(|o| o.until),
     }
 }
 
@@ -117,10 +122,21 @@ async fn answer<T: Send + 'static>(
         .map_err(|_| "cancelled".to_string())
 }
 
+/// Did the owner give Touch ID or the login password a moment ago?
+fn confirmed_lately() -> bool {
+    let at = *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner());
+    at.is_some_and(|t| t.elapsed() < GRACE)
+}
+
+/// "Ask for Touch ID before filling" goes off only for who can give it: the
+/// setting to keep when a page asks for `new` (`commands::set_settings`).
+pub fn confirm_fill(old: bool, new: bool) -> bool {
+    new || (old && !confirmed_lately())
+}
+
 /// Touch ID or the login password, unless given a moment ago.
 async fn owner(app: &AppHandle, reason: &'static str) -> Result<(), String> {
-    let recent = |t: &Option<Instant>| t.is_some_and(|t| t.elapsed() < GRACE);
-    if recent(&CONFIRMED.lock().unwrap_or_else(|e| e.into_inner())) {
+    if confirmed_lately() {
         return Ok(());
     }
     let ok = answer(app, move |_, tx| {
@@ -223,6 +239,7 @@ pub async fn passwords_copy(app: AppHandle, webview: Webview, id: u64) -> Result
     })
     .await?
     .ok_or("That password is gone.")?;
+    *COPIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(count);
     std::thread::spawn(move || {
         std::thread::sleep(CLIPBOARD_KEPT);
         let _ = app.run_on_main_thread(move || mac::clear_clipboard(count));
@@ -230,7 +247,30 @@ pub async fn passwords_copy(app: AppHandle, webview: Webview, id: u64) -> Result
     Ok(())
 }
 
-/// Add a login by hand.
+/// Foxlite quits: a copied password doesn't stay on the clipboard.
+pub fn on_exit() {
+    let copied = COPIED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(count) = copied {
+        mac::clear_clipboard(count);
+    }
+}
+
+/// Before the settings page switches "Ask for Touch ID" off.
+#[tauri::command]
+pub async fn passwords_confirm(app: AppHandle, webview: Webview) -> Result<(), String> {
+    guard(&webview)?;
+    owner(&app, "fill in passwords without asking").await
+}
+
+/// Back to the password before the last change (after Touch ID).
+#[tauri::command]
+pub async fn passwords_restore(app: AppHandle, webview: Webview, id: u64) -> Result<(), String> {
+    guard(&webview)?;
+    owner(&app, "bring back an earlier password").await?;
+    write(&app, move |v| v.restore(id, now_secs())).await
+}
+
+/// Add a login by hand; one that is there already is left as it is.
 #[tauri::command]
 pub async fn passwords_add(
     app: AppHandle,
@@ -245,8 +285,7 @@ pub async fn passwords_add(
         return Err("Type a password.".into());
     }
     write(&app, move |v| {
-        v.save(&site, None, user.trim(), pass, now_secs())
-            .map(|_| ())
+        v.add_new(&site, user.trim(), pass, now_secs()).map(|_| ())
     })
     .await
 }
@@ -342,8 +381,8 @@ pub async fn passwords_import(
     }))
 }
 
-/// Export every form login as CSV (after Touch ID) — readable by anyone who
-/// gets the file, which the page says first. `false` = cancelled.
+/// Export every login as CSV (after Touch ID) — readable by anyone who gets
+/// the file, which the page says first. `false` = cancelled.
 #[tauri::command]
 pub async fn passwords_export(app: AppHandle, webview: Webview) -> Result<bool, String> {
     guard(&webview)?;
@@ -354,13 +393,8 @@ pub async fn passwords_export(app: AppHandle, webview: Webview) -> Result<bool, 
             return;
         };
         let text = with(|v| {
-            let sites: Vec<(Site, &Login)> = v
-                .logins()
-                .iter()
-                .filter(|l| l.realm.is_none())
-                .filter_map(|l| Some((l.site()?, l)))
-                .collect();
-            csv::write(sites.iter().map(|(s, l)| (s, l.user.as_str(), &l.pass)))
+            let logins = v.logins().iter();
+            csv::write(logins.filter_map(|l| Some((l.site()?, l))))
         });
         let done = match text {
             None => Err("Your saved passwords are locked.".to_string()),
@@ -401,6 +435,17 @@ mod tests {
     }
 
     #[test]
+    fn asking_for_touch_id_is_not_switched_off_by_anyone() {
+        assert!(confirm_fill(false, true));
+        assert!(confirm_fill(true, true));
+        assert!(!confirm_fill(false, false));
+        assert!(confirm_fill(true, false), "nobody confirmed");
+        *CONFIRMED.lock().unwrap() = Some(Instant::now());
+        assert!(!confirm_fill(true, false));
+        *CONFIRMED.lock().unwrap() = None;
+    }
+
+    #[test]
     fn the_list_has_no_passwords() {
         let l = Login {
             id: 4,
@@ -410,9 +455,14 @@ mod tests {
             pass: Secret::new("hunter2"),
             changed: 1,
             used: 2,
+            old: Some(super::super::vault::Old {
+                pass: Secret::new("hunter1"),
+                until: 1,
+            }),
         };
         let json = serde_json::to_string(&listed(&l)).unwrap();
-        assert!(!json.contains("hunter2"), "{json}");
+        assert!(!json.contains("hunter"), "{json}");
+        assert!(json.contains("\"replaced\":1"));
         assert!(json.contains("\"name\":\"www.a.example\""));
     }
 

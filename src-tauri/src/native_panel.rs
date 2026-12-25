@@ -40,7 +40,8 @@ pub enum Answer {
 pub type Pick = Box<dyn Fn(usize)>;
 pub type Answered = Box<dyn FnOnce(Answer)>;
 
-/// Clicks this soon after the list appeared weren't meant for it.
+/// Clicks this soon after the list or a question appeared weren't meant for
+/// it (a page can time either to land under the pointer).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const TOO_SOON_MS: u128 = 350;
 
@@ -103,6 +104,8 @@ mod imp {
     struct Panel {
         view: Retained<AnyObject>,
         page: objc2::rc::Weak<WKWebView>,
+        /// When it came on screen.
+        since: std::rc::Rc<Cell<Instant>>,
         /// Buttons hold their target weakly.
         _target: Retained<Target>,
     }
@@ -110,7 +113,6 @@ mod imp {
     struct List {
         label: String,
         panel: Panel,
-        since: Instant,
     }
 
     thread_local! {
@@ -333,7 +335,7 @@ mod imp {
             let ready = LIST.with(|l| {
                 l.borrow()
                     .as_ref()
-                    .is_some_and(|l| l.since.elapsed().as_millis() >= TOO_SOON_MS)
+                    .is_some_and(|l| l.panel.since.get().elapsed().as_millis() >= TOO_SOON_MS)
             });
             if ready {
                 hide_list_soon();
@@ -351,9 +353,9 @@ mod imp {
                 panel: Panel {
                     view: card,
                     page: objc2::rc::Weak::new(page),
+                    since: std::rc::Rc::new(Cell::new(Instant::now())),
                     _target: target,
                 },
-                since: Instant::now(),
             })
         });
     }
@@ -473,7 +475,12 @@ mod imp {
         let done = Cell::new(Some(done));
         let field: std::rc::Rc<Read> = std::rc::Rc::default();
         let (read, whose) = (field.clone(), label.clone());
+        let since = std::rc::Rc::new(Cell::new(Instant::now()));
+        let shown = since.clone();
         let Some(target) = target(Box::new(move |tag| {
+            if shown.get().elapsed().as_millis() < TOO_SOON_MS {
+                return;
+            }
             let Some(done) = done.take() else { return };
             let user: Option<Retained<NSString>> = read
                 .borrow_mut()
@@ -497,6 +504,7 @@ mod imp {
         let panel = Panel {
             view: card,
             page: objc2::rc::Weak::new(page),
+            since,
             _target: target,
         };
         place_ask(&panel, page);
@@ -505,6 +513,10 @@ mod imp {
 
     unsafe fn place_ask(p: &Panel, page: &WKWebView) {
         let hidden: bool = msg_send![page, isHiddenOrHasHiddenAncestor];
+        let was_hidden: bool = msg_send![&*p.view, isHidden];
+        if was_hidden && !hidden {
+            p.since.set(Instant::now());
+        }
         let _: () = msg_send![&*p.view, setHidden: hidden];
         if !hidden {
             let (w, _) = page_size(page);

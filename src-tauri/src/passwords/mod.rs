@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tauri::{AppHandle, Manager};
+use zeroize::Zeroizing;
 
 use crate::native_panel::{self as panel, Answer, Question, Row};
 use crate::page_world::{self, FromPage};
@@ -118,7 +119,7 @@ fn file(app: &AppHandle) -> Option<PathBuf> {
 /// Self-tests must not touch the owner's Keychain.
 #[cfg(debug_assertions)]
 fn test_key() -> Option<vault::Key> {
-    std::env::var_os("FOXLITE_SELFTEST").map(|_| zeroize::Zeroizing::new([42; 32]))
+    std::env::var_os("FOXLITE_SELFTEST").map(|_| Zeroizing::new([42; 32]))
 }
 #[cfg(not(debug_assertions))]
 fn test_key() -> Option<vault::Key> {
@@ -136,7 +137,13 @@ fn open(app: &AppHandle, ask: bool, then: Then) {
                 waiting.push(then);
                 return;
             }
-            State::Open(_) => Some(Ok(())),
+            State::Open(v) => {
+                // (Another running Foxlite may have saved something.)
+                if let Err(e) = v.catch_up() {
+                    crate::dbg_log!("passwords: an older view of the file ({e})");
+                }
+                Some(Ok(()))
+            }
             State::Locked(why) if !ask => Some(Err(why.clone())),
             State::Closed | State::Locked(_) => None,
         }
@@ -474,12 +481,14 @@ enum Choice {
 fn choices(app: &AppHandle, field: &Field) -> Vec<(Row, Choice)> {
     let mut out = Vec::new();
     if field.kind == Kind::New {
-        // Suggest a password only where it would then be saved.
-        if prefs(app).offer && !field.private {
+        // Suggest a password only where it would then be saved: the file is
+        // open, and the owner didn't say "never" here.
+        let saved = with(|v| !v.is_never(&field.site)) == Some(true);
+        if prefs(app).offer && !field.private && saved {
             let max = (field.max > 0).then_some(field.max);
-            if let Ok(Some(p)) = generate::password(max) {
+            if let Ok(Some(p)) = generate::password(max).map(|p| p.map(Zeroizing::new)) {
                 let row = Row {
-                    title: format!("Use Strong Password:  {p}"),
+                    title: format!("Use Strong Password:  {}", *p),
                     symbol: "key.fill",
                 };
                 out.push((row, Choice::New(Secret::new(&p))));
@@ -552,8 +561,8 @@ fn offer(app: &AppHandle, field: Field) {
 
 fn choose(app: &AppHandle, field: Field, choice: Choice) {
     match choice {
-        Choice::Manage => tabs::open_settings(app, "passwords"),
-        Choice::New(pass) => fill(app, field, None, String::new(), pass),
+        Choice::Manage => crate::profiles::open_settings_at(app, "passwords"),
+        Choice::New(pass) => fill_made(app, field, pass),
         Choice::Login(id) => {
             if !prefs(app).confirm {
                 fill_login(app, field, id);
@@ -584,19 +593,60 @@ fn fill_login(app: &AppHandle, field: Field, id: u64) {
             .map(|l| (l.user.clone(), l.pass.clone()))
     });
     if let Some((user, pass)) = login.flatten() {
-        fill(app, field, Some(id), user, pass);
+        fill(app, field, Filling::Saved(id), user, pass);
     }
 }
 
-fn fill(app: &AppHandle, field: Field, id: Option<u64>, user: String, pass: Secret) {
+/// Fill in a password Foxlite made up. It is saved first, without a user
+/// name yet: whatever the page does next, the owner can't be locked out of
+/// the account they are making.
+fn fill_made(app: &AppHandle, field: Field, pass: Secret) {
+    open_to_write(
+        app,
+        Box::new(move |app, opened| {
+            let saved = match opened {
+                Err(why) => Err(why.message()),
+                Ok(()) => with(|v| v.add_made(&field.site, pass.clone(), store::now_secs()))
+                    .unwrap_or_else(|| Err("the saved passwords are locked".into())),
+            };
+            match saved {
+                Ok(id) => fill(app, field, Filling::Made(id), String::new(), pass),
+                Err(e) => tabs::notice(app, &format!("No password filled in: {e}")),
+            }
+        }),
+    );
+}
+
+/// What is being filled in (its id).
+#[derive(Clone, Copy)]
+enum Filling {
+    Saved(u64),
+    /// Made up just now, and saved without a name.
+    Made(u64),
+}
+
+fn fill(app: &AppHandle, field: Field, what: Filling, user: String, pass: Secret) {
+    let not_filled = move |app: &AppHandle| {
+        if let Filling::Made(id) = what {
+            let _ = with(|v| v.delete(id));
+        }
+        tabs::notice(app, "The page changed — nothing was filled in");
+    };
     let Some(view) = app.get_webview(&field.label) else {
+        not_filled(app);
         return;
     };
+    // The page on screen is still one of that site: WebKit's word, not the
+    // web process's (whose script checks once more).
+    if page_world::shown_site(&view).as_ref() != Some(&field.site) {
+        not_filled(app);
+        return;
+    }
     let args = vec![
-        ("token", field.token.to_string()),
-        ("origin", field.site.origin()),
-        ("user", user),
-        ("pass", pass.show().to_string()),
+        ("token", Zeroizing::new(field.token.to_string())),
+        ("origin", Zeroizing::new(field.site.origin())),
+        ("user", Zeroizing::new(user)),
+        ("pass", Zeroizing::new(pass.show().to_string())),
     ];
     let h = app.clone();
     page_world::call(
@@ -608,17 +658,20 @@ fn fill(app: &AppHandle, field: Field, id: Option<u64>, user: String, pass: Secr
             let ok = filled.as_deref() == Some("true");
             tabs::defer_main(&h, move |app| {
                 if !ok {
-                    tabs::notice(app, "The page changed — nothing was filled in");
+                    not_filled(app);
                     return;
                 }
-                match id {
-                    Some(id) => {
+                match what {
+                    // (A private tab leaves no trace.)
+                    Filling::Saved(_) if field.private => {}
+                    Filling::Saved(id) => {
                         let _ = with(|v| v.used(id, store::now_secs()));
                     }
-                    // A new password must not get lost: if the page never
-                    // tells that it was sent, leaving the form offers to
-                    // save it all the same.
-                    None => {
+                    // If the page never tells that it was sent, leaving the
+                    // form asks whether it replaces the site's saved one.
+                    Filling::Made(_) => {
+                        commands::changed(app);
+                        tabs::notice(app, "Strong password filled in and saved");
                         let page = address(app, &field.label);
                         locked(&SENT).get_or_insert_with(HashMap::new).insert(
                             field.label,
@@ -653,7 +706,8 @@ pub fn fill_from_menu(app: &AppHandle) {
     let Some(view) = app.get_webview(&label) else {
         return;
     };
-    let site = view.url().ok().and_then(|u| Site::parse(u.as_str()));
+    // (The page on screen, not one it is on its way to.)
+    let site = page_world::shown_site(&view);
     let Some(site) = site.filter(|_| !crate::webapp::active()) else {
         tabs::notice(app, "There's no login on this page");
         return;
@@ -730,6 +784,18 @@ fn menu_at(app: &AppHandle, field: Field, opened: Result<(), Locked>) {
 /// A tab or pop-up committed (`finished` = false) or finished a load: was a
 /// login that was sent from it accepted? Free while none is waiting.
 pub fn on_load(app: &AppHandle, label: &str, finished: bool) {
+    crate::http_auth::taken(label);
+    if !finished {
+        // The list belonged to the page before.
+        let ours = locked(&FIELD).take_if(|f| f.label == label).is_some();
+        if ours {
+            tabs::defer_main(app, |_| {
+                if locked(&FIELD).is_none() {
+                    panel::hide_list();
+                }
+            });
+        }
+    }
     let page = {
         let mut sent = locked(&SENT);
         let Some(p) = sent.as_mut().and_then(|s| s.get_mut(label)) else {
@@ -789,17 +855,22 @@ fn ask_to_save(app: &AppHandle, label: String, sent: Pending) {
                 return;
             }
             let found = with(|v| {
-                if v.is_never(&sent.site) {
-                    return None;
-                }
                 let user = |id| v.get(id).map(|l| l.user.clone()).unwrap_or_default();
                 match v.compare(&sent.site, None, &sent.user, sent.pass.show()) {
                     Change::Known(_) => None,
+                    // A password we made up: saved, and now it has a name.
+                    Change::Name(_) => {
+                        let (pass, now) = (sent.pass.clone(), store::now_secs());
+                        let _ = v.save(&sent.site, None, &sent.user, pass, now);
+                        None
+                    }
+                    _ if v.is_never(&sent.site) => None,
                     Change::Update(id) => Some((true, user(id))),
                     Change::New => Some((false, sent.user.clone())),
                 }
             });
             let Some(Some((update, user))) = found else {
+                commands::changed(app);
                 return;
             };
             let Some(view) = app.get_webview(&label) else {

@@ -178,8 +178,10 @@ fn finish_delete(app: &AppHandle, gone: Profile) {
     for label in &doomed {
         windows::close_now(app, label);
     }
+    // (Once its windows are really gone: they close on the next run-loop
+    // turn, and closing the front one picks a window by itself.)
     if front_goes {
-        switch_to(app, DEFAULT);
+        tabs::defer_main(app, |app| switch_to(app, DEFAULT));
     }
     state::lock(app)
         .recently_closed
@@ -208,7 +210,7 @@ fn finish_delete(app: &AppHandle, gone: Profile) {
 static SECTION: Mutex<Option<&'static str>> = Mutex::new(None);
 
 /// Open Settings scrolled to `section` (an element id in settings.html).
-fn open_settings_at(app: &AppHandle, section: &'static str) {
+pub(crate) fn open_settings_at(app: &AppHandle, section: &'static str) {
     *SECTION.lock().unwrap_or_else(|e| e.into_inner()) = Some(section);
     tabs::open_internal(app, "settings.html");
     // Already open: it asks now; a new page asks once it has loaded.

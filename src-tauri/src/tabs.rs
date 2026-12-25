@@ -957,26 +957,6 @@ pub fn open_internal(app: &AppHandle, page: &str) {
     }
 }
 
-/// Settings, scrolled to `section`.
-pub fn open_settings(app: &AppHandle, section: &'static str) {
-    let open = state::lock(app)
-        .all_tabs()
-        .find(|t| t.is_internal() && t.page == "settings.html" && !t.incognito && !t.discarded)
-        .map(|t| t.id);
-    match open {
-        Some(id) => {
-            select_tab(app, id);
-            if let Some(view) = app.get_webview(&label_for(id)) {
-                let _ = view.eval(format!("location.hash = '#{section}'"));
-            }
-        }
-        None => {
-            let page = format!("settings.html#{section}");
-            open_new(app, String::new(), page, false);
-        }
-    }
-}
-
 /// Open `url` in a new front tab of window `win`.
 pub fn open_url_in(app: &AppHandle, win: &str, url: Url, incognito: bool) {
     open_new_with(
@@ -1224,7 +1204,7 @@ fn on_title(app: &AppHandle, id: usize, title: String) {
     emit_current(app);
 }
 
-/// Native (KVO) navigation-state update: catches single-page-app URL changes
+/// Native (KVO) navigation-state update — on the main thread: catches single-page-app URL changes
 /// (`history.pushState`) that never trigger a page load, plus back/forward
 /// availability. Only emits when something actually changed.
 fn on_nav_state(app: &AppHandle, id: usize, nav: NavState) {
@@ -1252,13 +1232,14 @@ fn on_nav_state(app: &AppHandle, id: usize, nav: NavState) {
         }
     };
     if !nav.url.is_empty() {
-        let before = state::lock(app).tab(id).map(|t| t.url.clone());
         let url_changed = apply_url(app, id, &nav.url);
         if url_changed {
             crate::agent::on_url_changed(id);
-            crate::reader::moved(app, id, &before.unwrap_or_default(), &nav.url);
         }
         changed |= url_changed;
+    }
+    if let Some(before) = nav.page_before {
+        crate::reader::moved(app, id, &before, &nav.page);
     }
     if changed {
         emit_current(app);
@@ -1320,7 +1301,7 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
         // Committed: an HTTPS-first upgrade of this tab is over.
         crate::https_first::committed(&label_for(id), &url);
     }
-    // Main-frame URL (provisional on start, committed on finish).
+    // Main-frame URL: "started" is WebKit's commit, the page is there.
     apply_url(app, id, &url);
     // Was a login sent from this tab accepted? (Free while none was.)
     crate::passwords::on_load(app, &label_for(id), finished);
@@ -1527,6 +1508,7 @@ pub fn paste_and_go(app: &AppHandle) {
 /// it loads fresh when selected anyway.
 pub fn reload_tab(app: &AppHandle, id: usize) {
     if let Some(view) = app.get_webview(&label_for(id)) {
+        native::owner_goes(view.label());
         let _ = view.reload();
     }
 }
@@ -2512,6 +2494,7 @@ pub fn navigate_active(app: &AppHandle, url: Url) {
         if crate::url_util::is_app_scheme(url.scheme()) {
             native::expect_app_load(v.label());
         }
+        native::owner_goes(v.label());
         let _ = v.navigate(url);
     });
 }
@@ -2575,6 +2558,7 @@ pub fn go_forward(app: &AppHandle) {
 
 pub fn reload(app: &AppHandle) {
     with_active(app, |v| {
+        native::owner_goes(v.label());
         let _ = v.reload();
     });
 }

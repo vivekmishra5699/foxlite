@@ -12,8 +12,15 @@
 //!
 //! - A tab in the background doesn't put a sheet over the page in front: its
 //!   question waits until the tab is shown (`sync`).
-//! - Cancel shows the site's own "401" page, and the same page isn't asked
-//!   about that site again until it is loaded anew.
+//!   Switching tabs while it shows puts it away until the tab is back, with
+//!   what was typed.
+//! - Cancel shows the site's own "401" page, and that host doesn't get to
+//!   ask again in the tab until the owner goes somewhere (a page reloading
+//!   itself changes nothing). After a few refused hosts the whole tab is
+//!   quiet: a page can't keep a window under sheets.
+//! - The saved login is filled in only when the site in the address bar asks
+//!   — never for a frame or picture of another one.
+//! - A ticked "Save" waits until the server took the login.
 //! - WebKit's handler is called exactly once whatever happens: answered,
 //!   cancelled, tab closed, page left.
 //! - Agents' tabs never ask, and neither does the chrome.
@@ -59,6 +66,42 @@ impl Space {
         (!self.proxy)
             .then(|| crate::passwords::site::Site::from_parts(scheme, &self.host, self.port))
             .flatten()
+    }
+}
+
+/// Hosts whose question the owner cancelled, per tab. Three, and nobody asks
+/// in that tab until the owner takes it elsewhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Default)]
+struct Refusals(Vec<(String, String, bool)>);
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Refusals {
+    const ENOUGH: usize = 3;
+
+    const fn new() -> Refusals {
+        Refusals(Vec::new())
+    }
+
+    fn add(&mut self, label: &str, space: &Space) {
+        if !self.covers(label, space) {
+            self.0
+                .push((label.to_string(), space.host.clone(), space.proxy));
+        }
+    }
+
+    fn covers(&self, label: &str, space: &Space) -> bool {
+        let mut here = self.0.iter().filter(|(l, ..)| l == label);
+        here.clone().count() >= Self::ENOUGH
+            || here.any(|(_, host, proxy)| *host == space.host && *proxy == space.proxy)
+    }
+
+    fn any(&self, label: &str) -> bool {
+        self.0.iter().any(|(l, ..)| l == label)
+    }
+
+    fn forget(&mut self, label: &str) {
+        self.0.retain(|(l, ..)| l != label);
     }
 }
 
@@ -121,14 +164,25 @@ mod imp {
     use objc2_foundation::{ns_string, NSPoint, NSRect, NSSize, NSString};
     use objc2_web_kit::WKWebView;
     use tauri::AppHandle;
+    use zeroize::Zeroizing;
 
-    use super::{wording, Space};
+    use super::{wording, Refusals, Space};
     use crate::native::{is_private_view, view_label};
-    use crate::passwords::{self, vault::Secret};
+    use crate::passwords::{self, site::Site, vault::Secret};
 
     // NSURLSessionAuthChallengeDisposition
     const USE_CREDENTIAL: isize = 0;
     const DEFAULT_HANDLING: isize = 1;
+
+    // NSModalResponse of the sheet
+    const SIGN_IN: isize = 1000; // the first button
+    const CANCEL: isize = 1001;
+    /// Ours: its tab isn't on screen any more.
+    const PUT_AWAY: isize = 1999;
+
+    /// A login of a script's request, long after its page loaded: accepted
+    /// if the server hasn't asked again by then.
+    const TAKEN_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
 
     type Handler = Block<dyn Fn(isize, *mut AnyObject)>;
 
@@ -140,19 +194,41 @@ mod imp {
         view: Weak<WKWebView>,
         space: Space,
         failed: bool,
-        /// The name tried last / the saved login.
+        /// The name tried last / the saved login / what was typed before
+        /// the sheet was put away.
         user: String,
         pass: Option<Secret>,
+        keep: bool,
         handlers: Vec<RcBlock<dyn Fn(isize, *mut AnyObject)>>,
-        /// The sheet's alert while it shows; `Some(None)` = about to.
-        sheet: Option<Option<Retained<AnyObject>>>,
+        sheet: Sheet,
+    }
+
+    enum Sheet {
+        /// Looking for a saved login.
+        Soon,
+        /// Waits for its tab to be on screen, or another sheet to go.
+        Waiting,
+        /// On this window.
+        Up {
+            alert: Retained<AnyObject>,
+            window: Retained<AnyObject>,
+        },
+    }
+
+    /// A login to save once the server has taken it.
+    struct Tried {
+        id: u64,
+        label: String,
+        space: Space,
+        user: String,
+        pass: Secret,
     }
 
     thread_local! {
         static APP: RefCell<Option<AppHandle>> = const { RefCell::new(None) };
         static ASKED: RefCell<Vec<Asked>> = const { RefCell::new(Vec::new()) };
-        /// (tab, space) the owner cancelled, until the tab's next page.
-        static REFUSED: RefCell<Vec<(String, Space)>> = const { RefCell::new(Vec::new()) };
+        static REFUSED: RefCell<Refusals> = const { RefCell::new(Refusals::new()) };
+        static TRIED: RefCell<Vec<Tried>> = const { RefCell::new(Vec::new()) };
         static SEQ: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -252,8 +328,15 @@ mod imp {
                 return;
             }
         }
-        let refused = REFUSED.with(|r| r.borrow().iter().any(|(l, s)| *l == label && *s == space));
-        if refused {
+        // Not accepted: nothing to save, but the owner still wants to.
+        let keep = failures > 0
+            && TRIED.with(|t| {
+                let mut t = t.borrow_mut();
+                let before = t.len();
+                t.retain(|t| !(t.label == label && t.space == space));
+                t.len() < before
+            });
+        if REFUSED.with(|r| r.borrow().covers(&label, &space)) {
             without(&handler);
             return;
         }
@@ -277,8 +360,9 @@ mod imp {
                 failed: failures > 0,
                 user,
                 pass: None,
+                keep,
                 handlers: vec![handler.clone()],
-                sheet: Some(None),
+                sheet: Sheet::Soon,
             });
             Some(id)
         });
@@ -286,8 +370,16 @@ mod imp {
             return;
         };
         // A saved login is filled in for the owner to send — not after it
-        // was just refused.
-        match space.site().filter(|_| failures == 0) {
+        // was just refused, and only for the site they are going to or on: a
+        // page could frame any other, and a habitual ↵ would log in there.
+        let page = view
+            .URL()
+            .and_then(|u| u.absoluteString())
+            .and_then(|u| Site::parse(&u.to_string()));
+        match space
+            .site()
+            .filter(|site| failures == 0 && page.as_ref() == Some(site))
+        {
             Some(site) => {
                 let realm = space.realm.clone();
                 let then = move |app: &AppHandle, found: Option<(String, Secret)>| {
@@ -309,7 +401,7 @@ mod imp {
     fn ready(id: u64, saved: Option<(String, Secret)>) {
         ASKED.with(|a| {
             if let Some(q) = a.borrow_mut().iter_mut().find(|q| q.id == id) {
-                q.sheet = None;
+                q.sheet = Sheet::Waiting;
                 if let Some((user, pass)) = saved {
                     q.user = user;
                     q.pass = Some(pass);
@@ -319,33 +411,83 @@ mod imp {
         present();
     }
 
-    /// Show the next question of a tab on screen.
+    /// The window `view` is on screen in.
+    unsafe fn on_screen(
+        view: &Weak<WKWebView>,
+    ) -> Option<(Retained<WKWebView>, Retained<AnyObject>)> {
+        let view = view.load()?;
+        let hidden: bool = msg_send![&*view, isHiddenOrHasHiddenAncestor];
+        let window: Option<Retained<AnyObject>> = msg_send![&*view, window];
+        window.filter(|_| !hidden).map(|w| (view, w))
+    }
+
+    fn same(a: &Retained<AnyObject>, b: &Retained<AnyObject>) -> bool {
+        Retained::as_ptr(a) == Retained::as_ptr(b)
+    }
+
+    /// Show the questions of tabs on screen, one per window at a time.
     fn present() {
-        let next = ASKED.with(|a| {
-            a.borrow()
-                .iter()
-                .filter(|q| q.sheet.is_none())
-                .find_map(|q| {
-                    let view = q.view.load()?;
-                    let hidden: bool = unsafe { msg_send![&*view, isHiddenOrHasHiddenAncestor] };
-                    let window: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, window] };
-                    // (Behind another sheet, AppKit queues it.)
-                    window.filter(|_| !hidden).map(|w| (q.id, view, w))
-                })
-        });
-        if let Some((id, view, window)) = next {
+        loop {
+            let next = ASKED.with(|a| {
+                let a = a.borrow();
+                let busy = |w: &Retained<AnyObject>| {
+                    a.iter()
+                        .any(|q| matches!(&q.sheet, Sheet::Up { window, .. } if same(window, w)))
+                };
+                a.iter()
+                    .filter(|q| matches!(q.sheet, Sheet::Waiting))
+                    .find_map(|q| {
+                        // (Behind another kind of sheet, AppKit queues it.)
+                        unsafe { on_screen(&q.view) }
+                            .filter(|(_, w)| !busy(w))
+                            .map(|(view, w)| (q.id, view, w))
+                    })
+            });
+            let Some((id, view, window)) = next else {
+                return;
+            };
             unsafe { show(id, &view, &window) };
         }
     }
 
-    /// The layout changed: a waiting question's tab may be on screen now.
-    /// Free while nothing waits.
+    /// Put away the sheets whose tab isn't what their window shows now.
+    fn put_away() {
+        let gone: Vec<_> = ASKED.with(|a| {
+            a.borrow()
+                .iter()
+                .filter_map(|q| match &q.sheet {
+                    Sheet::Up { alert, window } => {
+                        let here =
+                            unsafe { on_screen(&q.view) }.is_some_and(|(_, w)| same(&w, window));
+                        (!here).then(|| (alert.clone(), window.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        for (alert, window) in gone {
+            unsafe { end(&alert, &window, PUT_AWAY) };
+        }
+    }
+
+    unsafe fn end(alert: &AnyObject, window: &AnyObject, code: isize) {
+        let sheet: Retained<AnyObject> = msg_send![alert, window];
+        let parent: Option<Retained<AnyObject>> = msg_send![&*sheet, sheetParent];
+        let parent = parent.as_deref().unwrap_or(window);
+        let _: () = msg_send![parent, endSheet: &*sheet, returnCode: code];
+    }
+
+    /// The layout changed: a waiting question's tab may be on screen now, or
+    /// a sheet's tab not any more. Free while nobody asks.
     pub fn sync() {
-        let waiting = ASKED.with(|a| a.borrow().iter().any(|q| q.sheet.is_none()));
-        if waiting {
-            if let Some(app) = app() {
-                crate::tabs::defer_main(&app, |_| present());
-            }
+        if ASKED.with(|a| a.borrow().is_empty()) {
+            return;
+        }
+        if let Some(app) = app() {
+            crate::tabs::defer_main(&app, |_| {
+                put_away();
+                present();
+            });
         }
     }
 
@@ -360,23 +502,32 @@ mod imp {
         f
     }
 
-    unsafe fn show(id: u64, view: &WKWebView, window: &AnyObject) {
+    unsafe fn show(id: u64, view: &WKWebView, window: &Retained<AnyObject>) {
         let page = view
             .URL()
             .and_then(|u| u.host())
             .map(|h| h.to_string().to_ascii_lowercase())
             .unwrap_or_default();
         let private = is_private_view(view);
-        let Some((space, failed, user, pass)) = ASKED.with(|a| {
-            a.borrow()
-                .iter()
-                .find(|q| q.id == id)
-                .map(|q| (q.space.clone(), q.failed, q.user.clone(), q.pass.clone()))
+        let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
+        let Some((space, failed, user, pass, keep)) = ASKED.with(|a| {
+            let mut a = a.borrow_mut();
+            let q = a.iter_mut().find(|q| q.id == id)?;
+            q.sheet = Sheet::Up {
+                alert: alert.clone(),
+                window: window.clone(),
+            };
+            Some((
+                q.space.clone(),
+                q.failed,
+                q.user.clone(),
+                q.pass.take(),
+                q.keep,
+            ))
         }) else {
             return;
         };
         let (title, text) = wording(&space, &page, failed);
-        let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
         let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str(&title)];
         let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(&text)];
         let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: ns_string!("Sign In")];
@@ -411,6 +562,7 @@ mod imp {
                 action: None::<Sel>
             ];
             let _: () = msg_send![&*b, setFrameOrigin: NSPoint::new(0.0, 0.0)];
+            let _: () = msg_send![&*b, setState: isize::from(keep)];
             let _: () = msg_send![&*fields, addSubview: &*b];
             Some(b)
         } else {
@@ -422,43 +574,55 @@ mod imp {
         let first = if user.is_empty() { &name } else { &secret };
         let _: () = msg_send![&*sheet, setInitialFirstResponder: &**first];
 
-        let read = |f: &AnyObject| -> String {
+        let read = |f: &AnyObject| -> Zeroizing<String> {
             let s: Option<Retained<NSString>> = msg_send![f, stringValue];
-            s.map(|s| s.to_string()).unwrap_or_default()
+            Zeroizing::new(s.map(|s| s.to_string()).unwrap_or_default())
         };
         let on_end = RcBlock::new(move |response: isize| {
-            let login = (response == 1000).then(|| {
+            let login = matches!(response, SIGN_IN | PUT_AWAY).then(|| {
                 let keep = remember.as_ref().is_some_and(|b| {
                     let state: isize = msg_send![&**b, state];
                     state == 1
                 });
-                (read(&name), Secret::new(&read(&secret)), keep)
+                (read(&name).to_string(), Secret::new(&read(&secret)), keep)
             });
             let _: () = msg_send![&*secret, setStringValue: ns_string!("")];
-            answer(id, login);
-        });
-        ASKED.with(|a| {
-            if let Some(q) = a.borrow_mut().iter_mut().find(|q| q.id == id) {
-                q.sheet = Some(Some(alert.clone()));
-                q.pass = None;
+            match login {
+                Some(typed) if response == PUT_AWAY => put_back(id, typed),
+                login => answer(id, login),
             }
         });
         let _: () = msg_send![
             &*alert,
-            beginSheetModalForWindow: window,
+            beginSheetModalForWindow: &**window,
             completionHandler: &*on_end
         ];
     }
 
-    /// `webkit_probe` only: the questions waiting (id, space, failed).
+    /// `webkit_probe` only: the questions waiting (id, space, failed, how
+    /// many ask it, "Save" ticked).
     #[cfg(debug_assertions)]
-    pub(crate) fn waiting_for_probe() -> Vec<(u64, Space, bool, usize)> {
+    pub(crate) fn waiting_for_probe() -> Vec<(u64, Space, bool, usize, bool)> {
         ASKED.with(|a| {
             a.borrow()
                 .iter()
-                .map(|q| (q.id, q.space.clone(), q.failed, q.handlers.len()))
+                .map(|q| (q.id, q.space.clone(), q.failed, q.handlers.len(), q.keep))
                 .collect()
         })
+    }
+
+    /// The sheet of question `id` was put away: it comes back with its tab.
+    fn put_back(id: u64, (user, pass, keep): (String, Secret, bool)) {
+        ASKED.with(|a| {
+            if let Some(q) = a.borrow_mut().iter_mut().find(|q| q.id == id) {
+                q.sheet = Sheet::Waiting;
+                (q.user, q.pass, q.keep) = (user, Some(pass), keep);
+            }
+        });
+        // (Its window may have another tab's question to show.)
+        if let Some(app) = app() {
+            crate::tabs::defer_main(&app, |_| present());
+        }
     }
 
     /// The sheet of question `id` closed: a login, or `None` = Cancel.
@@ -485,13 +649,27 @@ mod imp {
                             Retained::as_ptr(&credential) as *mut AnyObject,
                         ));
                     }
-                    if let (true, Some(app), Some(site)) = (keep, app(), q.space.site()) {
-                        passwords::remember_prompt(&app, site, q.space.realm, user, pass);
+                    if keep {
+                        save_once_taken(q, user, pass);
                     }
                 },
                 None => {
-                    REFUSED.with(|r| r.borrow_mut().push((q.label.clone(), q.space.clone())));
-                    q.handlers.iter().for_each(without);
+                    // The same host's other questions here too, and all of
+                    // the tab's when it was the last straw.
+                    let too = ASKED.with(|a| {
+                        REFUSED.with(|r| {
+                            let (mut a, mut r) = (a.borrow_mut(), r.borrow_mut());
+                            r.add(&q.label, &q.space);
+                            let (too, stay): (Vec<_>, Vec<_>) = a
+                                .drain(..)
+                                .partition(|o| o.label == q.label && r.covers(&o.label, &o.space));
+                            *a = stay;
+                            too
+                        })
+                    });
+                    for q in std::iter::once(&q).chain(&too) {
+                        q.handlers.iter().for_each(without);
+                    }
                 }
             }
         }
@@ -501,9 +679,61 @@ mod imp {
         }
     }
 
+    /// "Save" was ticked: do it when the page this login opens arrives
+    /// (`taken`), not for a mistyped one the server is about to refuse.
+    fn save_once_taken(q: Asked, user: String, pass: Secret) {
+        let (id, label) = (q.id, q.label.clone());
+        TRIED.with(|t| {
+            t.borrow_mut().push(Tried {
+                id,
+                label: q.label,
+                space: q.space,
+                user,
+                pass,
+            })
+        });
+        if let Some(app) = app() {
+            std::thread::spawn(move || {
+                std::thread::sleep(TAKEN_AFTER);
+                let _ = app.run_on_main_thread(move || save(|t| t.id == id && t.label == label));
+            });
+        }
+    }
+
+    /// Tab (or pop-up) `label` got its page, or finished loading: the server
+    /// took the logins given on the way.
+    pub fn taken(label: &str) {
+        save(|t| t.label == label);
+    }
+
+    fn save(which: impl Fn(&Tried) -> bool) {
+        let taken: Vec<Tried> = TRIED.with(|t| {
+            let mut t = t.borrow_mut();
+            if t.is_empty() {
+                return Vec::new();
+            }
+            let (taken, stay) = t.drain(..).partition(|t| which(t));
+            *t = stay;
+            taken
+        });
+        for t in taken {
+            if let (Some(app), Some(site)) = (app(), t.space.site()) {
+                // (Maybe inside a WebKit callout.)
+                crate::tabs::defer_main(&app, move |app| {
+                    passwords::remember_prompt(app, site, t.space.realm, t.user, t.pass);
+                });
+            }
+        }
+    }
+
     /// Tab `label` goes to another page, or away: its questions are void.
-    pub fn left(label: &str) {
-        REFUSED.with(|r| r.borrow_mut().retain(|(l, _)| l != label));
+    /// Hosts the owner refused may ask again only when it was the `owner`
+    /// who went, not the page by itself.
+    pub fn left(label: &str, owner: bool) {
+        taken(label);
+        if owner {
+            REFUSED.with(|r| r.borrow_mut().forget(label));
+        }
         let gone: Vec<Asked> = ASKED.with(|a| {
             let mut a = a.borrow_mut();
             let (gone, stay) = a.drain(..).partition(|q| q.label == label);
@@ -512,22 +742,23 @@ mod imp {
         });
         for q in gone {
             q.handlers.iter().for_each(without);
-            if let Some(Some(alert)) = q.sheet {
-                unsafe {
-                    let sheet: Retained<AnyObject> = msg_send![&*alert, window];
-                    let parent: Option<Retained<AnyObject>> = msg_send![&*sheet, sheetParent];
-                    if let Some(parent) = parent {
-                        let _: () = msg_send![&*parent, endSheet: &*sheet, returnCode: 1001isize];
-                    }
-                }
+            if let Sheet::Up { alert, window } = q.sheet {
+                unsafe { end(&alert, &window, CANCEL) };
             }
         }
     }
 
-    /// Is tab `label` waiting for a login? (Cheap: usually nobody is.)
+    /// Has tab `label` anything to do with logins? (Cheap: usually not.)
     pub fn involved(label: &str) -> bool {
         ASKED.with(|a| a.borrow().iter().any(|q| q.label == label))
-            || REFUSED.with(|r| r.borrow().iter().any(|(l, _)| l == label))
+            || REFUSED.with(|r| r.borrow().any(label))
+            || TRIED.with(|t| t.borrow().iter().any(|t| t.label == label))
+    }
+
+    /// `webkit_probe` only: the logins to save once taken (their names).
+    #[cfg(debug_assertions)]
+    pub(crate) fn tried_for_probe() -> Vec<String> {
+        TRIED.with(|t| t.borrow().iter().map(|t| t.user.clone()).collect())
     }
 }
 
@@ -538,6 +769,7 @@ pub use imp::*;
 mod imp {
     pub fn init(_app: &tauri::AppHandle) {}
     pub fn sync() {}
+    pub fn taken(_label: &str) {}
 }
 #[cfg(not(target_os = "macos"))]
 pub use imp::*;
@@ -624,6 +856,32 @@ mod tests {
         assert_eq!(tame("a\n\nb\u{202e}c\u{0}"), "a b c");
         assert_eq!(tame(&"x".repeat(500)).chars().count(), 80);
         assert_eq!(tame(" \u{200b} "), "");
+    }
+
+    #[test]
+    fn cancel_means_no() {
+        let mut r = Refusals::default();
+        let of = |host: &str| Space {
+            host: host.into(),
+            ..space()
+        };
+        r.add("tab-1", &of("a.example"));
+        // Another realm or port of the host is no reason to ask again.
+        let other = Space {
+            port: 8080,
+            realm: "Now?".into(),
+            ..of("a.example")
+        };
+        assert!(r.covers("tab-1", &other));
+        assert!(!r.covers("tab-2", &other) && !r.covers("tab-1", &of("b.example")));
+        // Nor can a page go through host after host.
+        r.add("tab-1", &of("b.example"));
+        r.add("tab-1", &of("b.example"));
+        assert!(!r.covers("tab-1", &of("c.example")));
+        r.add("tab-1", &of("c.example"));
+        assert!(r.covers("tab-1", &of("d.example")) && !r.covers("tab-2", &of("d.example")));
+        r.forget("tab-1");
+        assert!(!r.any("tab-1") && !r.covers("tab-1", &of("a.example")));
     }
 
     #[test]

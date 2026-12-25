@@ -189,6 +189,7 @@ pub fn open_link(app: &AppHandle, opener_label: &str, url: Url) {
         Some(p) => {
             tabs::wake(app, p);
             if let Some(view) = app.get_webview(&state::label_for(p)) {
+                crate::native::owner_goes(view.label());
                 let _ = view.navigate(url);
             }
         }

@@ -99,17 +99,22 @@ rest of the system, and the app itself is a ~5 MB binary.
   its site: other subdomains, other ports and frames of other sites are never
   offered it (`www.` counts as the same site), and a login saved on `https`
   never goes to `http`. Settings ▸ Passwords: search, show, copy (it leaves
-  the clipboard after 90 seconds), edit, add, **import** a CSV from Chrome,
+  the clipboard after 90 seconds, and when you quit), edit, add, bring the
+  password before the last change back, **import** a CSV from Chrome,
   Edge, Brave, Safari, Firefox, 1Password or Bitwarden, and export. Showing,
   copying and exporting ask for **Touch ID** or your Mac's password; filling
-  can too. Private tabs can fill but never save; agents and installed web apps
+  can too. A suggested password is saved before it is filled in, so it can't
+  get lost. Private tabs can fill but never save; agents and installed web apps
   have no access; all profiles share one list.
 - **Login prompts** — routers, staging sites and intranets that ask for a name
   and password through HTTP (Basic, Digest, NTLM) get a sheet that says which
-  server asks and whether the password travels unencrypted.
+  server asks and whether the password travels unencrypted. Cancel is heard:
+  a page can't ask again and again. A login is saved, if you ticked that,
+  once the server has taken it.
 - **Reader** (⌥⌘R, or the button in the address field where a page has an
   article) — the text without everything around it, in serif or sans, the size
-  you like, light, sepia or dark; the page stays as it was underneath.
+  you like, light, sepia or dark; the page stays as it was underneath
+  (macOS 13.3+).
 - **Built-in blocking** — EasyList, EasyPrivacy, Peter Lowe's, NoCoin,
   URLhaus, phishing lists and the EasyList Cookie List compiled into ~170k
   WebKit content-blocker rules (ads & trackers, malware/phishing, cookie
@@ -648,10 +653,11 @@ mock control socket (`src-tauri/tests/agent_cli.rs`, with
 of who is listening); a release build ignores it.
 
 `cargo test --test webkit` drives the real WebKit hooks — per-site blocking,
-login prompts, the isolated world, filling and saving logins, the reader and
-the native panels — in web views that are never put on screen, against a
-server on localhost, with a temporary store and a made-up key (never the
-Keychain). `FOXLITE_PROBE_SHOTS=<folder>` also draws the panels to pictures.
+login prompts, what the address bar is told, the isolated world, filling and
+saving logins, the reader and the native panels — in web views that are never
+put on screen, against a server on localhost, with a temporary store and a
+made-up key (never the Keychain). `FOXLITE_PROBE_SHOTS=<folder>` also draws the
+panels to pictures.
 
 The basics test uses a private pasteboard, never your clipboard. The tests
 that change settings put back what they changed when they finish (the
@@ -815,7 +821,14 @@ Guardrails (from the 2026-08 audit and since — please keep them):
 - The Keychain is touched only when there is something to read or save, and
   never on the main thread (macOS may ask the owner first). The vault file is
   written whole and swapped in; a file that can't be read is kept, never
-  overwritten, until the owner says "Start over".
+  overwritten, until the owner says "Start over". Every change goes through
+  `Vault::change`: it takes turns with other running Foxlites and starts from
+  what is on disk. Debug builds have a file and a Keychain item of their own.
+- A password is never replaced without keeping the one before (`Login::old`),
+  and one Foxlite made up is in the vault before a page gets it.
+- The address bar shows where the tab **is**. A load the page started shows
+  only once its page is there; what the owner started shows at once — so call
+  `native::owner_goes` right before every load that is the owner's doing.
 - Scripts of ours in the owner's pages run in `page_world`'s isolated world
   only, and take what they read from a page as untrusted data.
 - `reader/Readability*.js` are Mozilla's files, unchanged; what they return is
@@ -823,7 +836,9 @@ Guardrails (from the 2026-08 audit and since — please keep them):
   inserted as HTML.
 - An authentication challenge's completion handler is called **exactly once**
   (`http_auth.rs`), like a dialog's; server and client certificates keep
-  WebKit's default handling.
+  WebKit's default handling. The sheet belongs to its tab (it goes when the
+  tab isn't on screen), is filled in only for the site in the tab, and a host
+  the owner refused stays refused until the owner goes somewhere.
 - Per-site blocking never lets the malware / phishing list go
   (`native_privacy::decide_with_preferences`).
 

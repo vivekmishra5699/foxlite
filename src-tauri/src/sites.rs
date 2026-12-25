@@ -366,7 +366,7 @@ pub fn handle_menu(app: &AppHandle, id: &str) {
             );
             tabs::reload_tab(app, tab);
         }
-        "site-settings" => tabs::open_settings(app, "sites"),
+        "site-settings" => crate::profiles::open_settings_at(app, "sites"),
         other => {
             // site-perm-<what>-<ask|allow|block>
             let Some(rest) = other.strip_prefix("site-perm-") else {

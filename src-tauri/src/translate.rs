@@ -198,6 +198,7 @@ pub fn translate_tab(app: &AppHandle, label: &str) {
         return;
     };
     if let (Some(target), Some(view)) = (target_for(app, &url, incognito), app.get_webview(label)) {
+        crate::native::owner_goes(view.label());
         let _ = view.navigate(target);
     }
 }

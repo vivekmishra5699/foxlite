@@ -70,8 +70,18 @@ export function initPasswordsSettings({ get, save, toast }) {
     $("pw-confirm").disabled = !s.fill_passwords;
   };
   for (const [id, field] of TOGGLES) {
-    $(id).addEventListener("change", (e) => {
-      get()[field] = e.target.checked;
+    $(id).addEventListener("change", async (e) => {
+      const on = e.target.checked;
+      if (field === "confirm_fill" && !on) {
+        // Whoever switches the question off has to answer it first.
+        try {
+          await invoke("passwords_confirm");
+        } catch (err) {
+          render();
+          return failed(err);
+        }
+      }
+      get()[field] = on;
       save();
       render();
     });
@@ -153,6 +163,22 @@ export function initPasswordsSettings({ get, save, toast }) {
     const end = el("div", "pw-end");
     end.append(error, textButton("Cancel", done), ok);
     f.append(end);
+    if (l && l.replaced != null) {
+      const day = new Date(l.replaced * 1000).toLocaleDateString();
+      const back = textButton("Restore Previous Password", async () => {
+        error.textContent = "";
+        try {
+          await invoke("passwords_restore", { id: l.id });
+          toast("The previous password is back");
+          done();
+        } catch (err) {
+          if (err !== "cancelled") error.textContent = String(err);
+        }
+      });
+      const old = el("div", "pw-old");
+      old.append(el("span", "muted", `Replaced on ${day}.`), back);
+      f.append(old);
+    }
     f.addEventListener("submit", async (e) => {
       e.preventDefault();
       error.textContent = "";
@@ -332,7 +358,8 @@ export function initPasswordsSettings({ get, save, toast }) {
     const parts = [`${r.added} new`];
     if (r.updated) parts.push(`${r.updated} updated`);
     if (r.skipped) parts.push(`${r.skipped} skipped (no web address or password)`);
-    note.textContent = `Imported from ${r.file}: ${parts.join(", ")}. That file holds your passwords in plain text — delete it now, and empty the Trash.`;
+    const kept = r.updated ? " Edit brings a replaced password back." : "";
+    note.textContent = `Imported from ${r.file}: ${parts.join(", ")}.${kept} That file holds your passwords in plain text — delete it now, and empty the Trash.`;
     note.hidden = false;
   });
 
