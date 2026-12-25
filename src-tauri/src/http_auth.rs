@@ -450,8 +450,19 @@ mod imp {
         ];
     }
 
+    /// `webkit_probe` only: the questions waiting (id, space, failed).
+    #[cfg(debug_assertions)]
+    pub(crate) fn waiting_for_probe() -> Vec<(u64, Space, bool, usize)> {
+        ASKED.with(|a| {
+            a.borrow()
+                .iter()
+                .map(|q| (q.id, q.space.clone(), q.failed, q.handlers.len()))
+                .collect()
+        })
+    }
+
     /// The sheet of question `id` closed: a login, or `None` = Cancel.
-    fn answer(id: u64, login: Option<(String, Secret, bool)>) {
+    pub(crate) fn answer(id: u64, login: Option<(String, Secret, bool)>) {
         let q = ASKED.with(|a| {
             let mut a = a.borrow_mut();
             let i = a.iter().position(|q| q.id == id)?;

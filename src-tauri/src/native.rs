@@ -1054,12 +1054,14 @@ mod imp {
     /// permissions — can name it.
     pub fn register_popup(webview: &Webview, label: &str) {
         let label = label.to_string();
-        with_view(webview, move |v| {
-            POPUPS.with(|p| {
-                let mut p = p.borrow_mut();
-                p.retain(|(w, _)| w.load().is_some());
-                p.push((objc2::rc::Weak::new(v), label));
-            });
+        with_view(webview, move |v| name_view(v, label));
+    }
+
+    pub(crate) fn name_view(view: &WKWebView, label: String) {
+        POPUPS.with(|p| {
+            let mut p = p.borrow_mut();
+            p.retain(|(w, _)| w.load().is_some());
+            p.push((objc2::rc::Weak::new(view), label));
         });
     }
 
@@ -3772,6 +3774,12 @@ mod imp {
 
     pub fn blocker_status() -> BlockerStatus {
         BLOCKER.with(|b| b.get())
+    }
+
+    /// `webkit_probe` only: pretend these lists were compiled.
+    #[cfg(debug_assertions)]
+    pub(crate) fn set_rules_for_probe(lists: Vec<(String, Retained<WKContentRuleList>)>) {
+        RULES.with(|r| *r.borrow_mut() = lists);
     }
 
     /// WebKit's names of the malware / phishing lists: they stay on where

@@ -5,6 +5,7 @@ import { PALETTES, applyAppearance } from "./appearance.js";
 import { brand, icon, loadBrands, paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
 import { initLayoutSettings } from "./layout_settings.js";
+import { initPasswordsSettings } from "./passwords_settings.js";
 import { initPrivacySettings } from "./privacy_settings.js";
 import { initSystemSettings } from "./system.js";
 import { PRESETS, changedFields, hostOf, paintFavicon, wallpaperCss } from "./util.js";
@@ -42,6 +43,8 @@ let saved = {};
 let layoutSettings = null;
 // Agents & automation (agents_settings.js), set up in init().
 let agentsSettings = null;
+// Saved passwords (passwords_settings.js), set up in init().
+let passwordsSettings = null;
 
 /// The settings just read from the backend become this page's copy.
 function adopt(s) {
@@ -767,6 +770,7 @@ async function init() {
     $("bmbar").checked = s.show_bookmarks_bar;
     layoutSettings?.render();
     agentsSettings?.render();
+    passwordsSettings?.render();
   });
   const s = await invoke("get_settings");
   adopt(s);
@@ -803,6 +807,8 @@ async function init() {
   initSystemSettings({ get: () => settings, save, toast });
   // Bangs, HTTPS-first, tracking prevention, fingerprinting, clear on quit.
   initPrivacySettings({ get: () => settings, save });
+  // Saved passwords (passwords_settings.js).
+  passwordsSettings = initPasswordsSettings({ get: () => settings, save, toast });
   // Sites installed as apps (webapps_settings.js).
   initWebAppsSettings({ toast });
   // Agent control: switch, opt-ins, setup lines, clients, activity.

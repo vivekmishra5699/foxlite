@@ -87,6 +87,13 @@ const SETS = {
       minus: ["minus"],
       // Settings ▸ Agents & automation; the badge on an agent's tab.
       robot: ["robot", "robot-fill"],
+      // Settings ▸ Passwords; the reader.
+      key: ["key", "key-fill"],
+      eye: ["eye"],
+      "eye-off": ["eye-slash"],
+      copy: ["copy-simple"],
+      pencil: ["pencil-simple"],
+      reader: ["article", "article-fill"],
     },
   },
   solar: {
@@ -146,6 +153,12 @@ const SETS = {
       grip: ["grip-vertical-linear"],
       minus: ["minus-linear"],
       robot: ["bot-linear", "bot-bold"],
+      key: ["key-minimalistic-linear", "key-minimalistic-bold"],
+      eye: ["eye-linear"],
+      "eye-off": ["eye-closed-linear"],
+      copy: ["copy-linear"],
+      pencil: ["pen-2-linear"],
+      reader: ["document-text-linear", "document-text-bold"],
     },
   },
   mingcute: {
@@ -205,6 +218,12 @@ const SETS = {
       grip: ["dots-vertical-line"],
       minus: ["subtract-line"],
       robot: ["robot-line", "robot-fill"],
+      key: ["key-2-line", "key-2-fill"],
+      eye: ["eye-2-line"],
+      "eye-off": ["eye-close-line"],
+      copy: ["copy-2-line"],
+      pencil: ["edit-2-line"],
+      reader: ["document-line", "document-fill"],
     },
   },
   lucide: {
@@ -229,6 +248,12 @@ Object.assign(SETS.lucide.map, {
   "bookmarks-bar": ["bookmark"],
   grip: ["grip-vertical"],
   robot: ["bot"],
+  key: ["key-round"],
+  eye: ["eye"],
+  "eye-off": ["eye-off"],
+  copy: ["copy"],
+  pencil: ["pencil"],
+  reader: ["book-open-text"],
 });
 
 // Brand marks (Simple Icons). Key → slug; a key whose brand is not in Simple

@@ -60,6 +60,9 @@ mod update;
 mod url_util;
 mod watchdog;
 mod webapp;
+#[cfg(all(debug_assertions, target_os = "macos"))]
+#[doc(hidden)]
+pub mod webkit_probe;
 mod windows;
 
 use std::sync::Mutex;

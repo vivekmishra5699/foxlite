@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="pages.css" />
     <link rel="stylesheet" href="settings.css" />
     <link rel="stylesheet" href="webapps.css" />
+    <link rel="stylesheet" href="passwords.css" />
     <link rel="stylesheet" href="agents.css" />
     <script type="module" src="settings.js"></script>
   </head>
@@ -25,6 +26,7 @@
           <a href="#downloads"><i data-icon="download" data-filled-icon></i>Downloads</a>
           <a href="#performance"><i data-icon="gauge" data-filled-icon></i>Performance</a>
           <a href="#privacy"><i data-icon="shield" data-filled-icon></i>Privacy &amp; security</a>
+          <a href="#passwords"><i data-icon="key" data-filled-icon></i>Passwords</a>
           <a href="#sites"><i data-icon="sliders-horizontal" data-filled-icon></i>Site permissions</a>
           <a href="#webapps"><i data-icon="app-window" data-filled-icon></i>Web apps</a>
           <a href="#developer"><i data-icon="code" data-filled-icon></i>Developer</a>
@@ -576,6 +578,86 @@
                 <label class="switch"><input type="checkbox" id="coe-downloads" /><span class="slider"></span></label>
               </div>
             </div>
+          </div>
+        </section>
+
+        <!-- ================= Passwords (passwords_settings.js) ================= -->
+        <section class="section" id="passwords">
+          <h2>Passwords</h2>
+          <div class="card">
+            <div class="row">
+              <div>
+                <div class="label">Offer to save passwords</div>
+                <div class="desc">
+                  When you sign in, Foxlite asks whether to save the login, and
+                  suggests a strong password where a site wants a new one. Never
+                  in a private tab.
+                </div>
+              </div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="pw-offer" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Show saved logins under login fields</div>
+                <div class="desc">
+                  Click one to fill it in; nothing is filled by itself. Edit ▸
+                  <i>Fill Password…</i> (<kbd data-shortcut="fill-password">⌘\</kbd>) works either way.
+                </div>
+              </div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="pw-fill" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Ask for Touch ID before filling</div>
+                <div class="desc">Or your Mac's login password. Showing, copying and exporting passwords always asks.</div>
+              </div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="pw-confirm" /><span class="slider"></span></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row">
+              <div>
+                <div class="label">Saved passwords</div>
+                <div class="desc">
+                  Kept in one encrypted file on this Mac; its key is in your
+                  Keychain. They are never sent anywhere, and agents can't reach
+                  them.
+                </div>
+              </div>
+              <div class="ctl"><button id="pw-add">Add…</button></div>
+            </div>
+            <div id="pw-note" class="pw-note" hidden></div>
+            <div id="pw-new" hidden></div>
+            <input type="search" id="pw-find" class="pw-find" placeholder="Search saved passwords" aria-label="Search saved passwords" hidden />
+            <div id="pw-list"></div>
+            <div class="row pw-foot" id="pw-foot">
+              <div class="desc">
+                Moving from another browser or password manager? Export a CSV file
+                there and import it here.
+              </div>
+              <div class="ctl pw-acts">
+                <button class="mini" id="pw-import">Import…</button>
+                <button class="mini" id="pw-export">Export…</button>
+                <button class="mini danger" id="pw-delete-all">Delete All…</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" id="pw-never-card" hidden>
+            <div class="row">
+              <div>
+                <div class="label">Never saved</div>
+                <div class="desc">Foxlite doesn't offer to save passwords on these sites.</div>
+              </div>
+            </div>
+            <div id="pw-never"></div>
           </div>
         </section>
 

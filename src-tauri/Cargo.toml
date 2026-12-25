@@ -10,6 +10,12 @@ repository = "https://github.com/vivekmishra5699/foxlite"
 name = "foxlite_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# Runs its checks on the main thread (WebKit wants that), so without the
+# test harness, which runs tests on others.
+[[test]]
+name = "webkit"
+harness = false
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

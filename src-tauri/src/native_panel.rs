@@ -63,6 +63,22 @@ fn drop_at(field: [f64; 4], size: (f64, f64), page: (f64, f64)) -> (f64, f64) {
     (inside(fx, size.0, page.0), inside(y, size.1, page.1))
 }
 
+/// `title` with its middle left out, `keep` characters long: both ends of
+/// an address say whose it is.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn shorten(title: &str, keep: usize) -> String {
+    let chars: Vec<char> = title.chars().collect();
+    if chars.len() <= keep {
+        return title.to_string();
+    }
+    let left = keep.saturating_sub(1).div_ceil(2);
+    let right = keep.saturating_sub(1) - left;
+    let mut out: String = chars[..left].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - right..]);
+    out
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::{Cell, RefCell};
@@ -77,7 +93,7 @@ mod imp {
     use objc2_web_kit::WKWebView;
     use tauri::Webview;
 
-    use super::{drop_at, Answer, Answered, Pick, Question, Row, TOO_SOON_MS};
+    use super::{drop_at, shorten, Answer, Answered, Pick, Question, Row, TOO_SOON_MS};
     use crate::native::with_view;
 
     const ROW: f64 = 28.0;
@@ -198,15 +214,11 @@ mod imp {
     }
 
     /// A menu-like row: symbol, title, highlighted under the mouse.
-    unsafe fn list_row(row: &Row, target: &Target, tag: isize) -> Retained<AnyObject> {
+    unsafe fn list_row(row: &Row, width: f64, target: &Target, tag: isize) -> Retained<AnyObject> {
         let b = button(&row.title, target, tag);
         let _: () = msg_send![&*b, setBezelStyle: 13usize]; // accessory bar
         let _: () = msg_send![&*b, setShowsBorderOnlyWhileMouseInside: true];
         let _: () = msg_send![&*b, setAlignment: 0isize]; // left
-        let cell: *mut AnyObject = msg_send![&*b, cell];
-        if !cell.is_null() {
-            let _: () = msg_send![cell, setLineBreakMode: 5isize];
-        }
         let symbol: Option<Retained<AnyObject>> = msg_send![
             class!(NSImage),
             imageWithSystemSymbolName: &*NSString::from_str(row.symbol),
@@ -215,7 +227,26 @@ mod imp {
         if let Some(symbol) = symbol {
             let _: () = msg_send![&*b, setImage: &*symbol];
             let _: () = msg_send![&*b, setImagePosition: 7isize]; // leading
-            let _: () = msg_send![&*b, setImageHugsTitle: true];
+        }
+        // As dark as a menu's items.
+        let ink: Retained<AnyObject> = msg_send![class!(NSColor), labelColor];
+        let _: () = msg_send![&*b, setContentTintColor: &*ink];
+        // A title that doesn't fit is shortened here: left to AppKit, it
+        // would push the symbol out of line with the other rows'.
+        let mut keep = row.title.chars().count();
+        loop {
+            let size: NSSize = msg_send![&*b, intrinsicContentSize];
+            if size.width <= width || keep <= 8 {
+                break;
+            }
+            keep = ((keep as f64 * width / size.width) as usize).clamp(8, keep - 1);
+            let short = NSString::from_str(&shorten(&row.title, keep));
+            let _: () = msg_send![&*b, setTitle: &*short];
+        }
+        if keep < row.title.chars().count() {
+            let full = NSString::from_str(&row.title);
+            let _: () = msg_send![&*b, setToolTip: &*full];
+            let _: () = msg_send![&*b, setAccessibilityLabel: &*full];
         }
         b
     }
@@ -230,7 +261,7 @@ mod imp {
         let h = rows.len() as f64 * ROW + 2.0 * PAD;
         let card = card(w, h);
         for (i, row) in rows.iter().enumerate() {
-            let b = list_row(row, target, i as isize);
+            let b = list_row(row, w - 2.0 * PAD, target, i as isize);
             let top = PAD + i as f64 * ROW;
             put(&card, &b, PAD, top + 2.0, w - 2.0 * PAD, ROW - 4.0);
         }
@@ -276,50 +307,56 @@ mod imp {
     /// pixels of the page area); an earlier list goes.
     pub fn show_list(webview: &Webview, field: [f64; 4], rows: Vec<Row>, pick: Pick) {
         let label = webview.label().to_string();
-        let field = field.map(Finite);
         let pick = MainOnly(pick);
-        with_view(webview, move |page| unsafe {
+        with_view(webview, move |page| {
             let pick = pick; // the whole wrapper, not its field
-            hide_list();
-            let hidden: bool = msg_send![page, isHiddenOrHasHiddenAncestor];
-            if hidden || rows.is_empty() || field.iter().any(|v| !v.0.is_finite()) {
-                return;
-            }
-            let zoom: f64 = msg_send![page, pageZoom];
-            let field = field.map(|v| v.0 * zoom);
-            let Some(target) = target(Box::new(move |i| {
-                // One click, meant for this list.
-                let ready = LIST.with(|l| {
-                    l.borrow()
-                        .as_ref()
-                        .is_some_and(|l| l.since.elapsed().as_millis() >= TOO_SOON_MS)
-                });
-                if ready {
-                    hide_list_soon();
-                    (pick.0)(i.max(0) as usize);
-                }
-            })) else {
-                return;
-            };
-            let (card, w, h) = list_card(&rows, field[2], &target);
-            let (x, y) = drop_at(field, (w, h), page_size(page));
-            attach(page, &card, x, y);
-            LIST.with(|l| {
-                *l.borrow_mut() = Some(List {
-                    label,
-                    panel: Panel {
-                        view: card,
-                        page: objc2::rc::Weak::new(page),
-                        _target: target,
-                    },
-                    since: Instant::now(),
-                })
-            });
+            unsafe { list_over(page, label, field, &rows, pick.0) }
         });
     }
 
-    #[derive(Clone, Copy)]
-    struct Finite(f64);
+    pub(crate) unsafe fn list_over(
+        page: &WKWebView,
+        label: String,
+        field: [f64; 4],
+        rows: &[Row],
+        pick: Pick,
+    ) {
+        hide_list();
+        let hidden: bool = msg_send![page, isHiddenOrHasHiddenAncestor];
+        if hidden || rows.is_empty() || field.iter().any(|v| !v.is_finite()) {
+            return;
+        }
+        let zoom: f64 = msg_send![page, pageZoom];
+        let field = field.map(|v| v * zoom);
+        let Some(target) = target(Box::new(move |i| {
+            // One click, meant for this list.
+            let ready = LIST.with(|l| {
+                l.borrow()
+                    .as_ref()
+                    .is_some_and(|l| l.since.elapsed().as_millis() >= TOO_SOON_MS)
+            });
+            if ready {
+                hide_list_soon();
+                pick(i.max(0) as usize);
+            }
+        })) else {
+            return;
+        };
+        let (card, w, h) = list_card(rows, field[2], &target);
+        let (x, y) = drop_at(field, (w, h), page_size(page));
+        attach(page, &card, x, y);
+        LIST.with(|l| {
+            *l.borrow_mut() = Some(List {
+                label,
+                panel: Panel {
+                    view: card,
+                    page: objc2::rc::Weak::new(page),
+                    _target: target,
+                },
+                since: Instant::now(),
+            })
+        });
+    }
 
     /// `with_view` wants `Send`; it runs its closure right here on the main
     /// thread (see there), so nothing crosses a thread.
@@ -391,26 +428,29 @@ mod imp {
         let _: () = msg_send![&*user, setPlaceholderString: &*hint];
         let _: () = msg_send![&*user, setAccessibilityLabel: &*hint];
         put(&card, &user, 14.0, 57.0, inner, 24.0);
-        let mut right = ASK_W - 9.0;
+        // Buttons by what one sees of them: older systems draw them smaller
+        // than their frame.
+        let place = |b: &AnyObject, left: Option<f64>, right: f64| -> f64 {
+            let _: () = msg_send![b, sizeToFit];
+            let frame: NSRect = msg_send![b, frame];
+            let seen: NSRect = msg_send![b, alignmentRectForFrame: frame];
+            let w = seen.size.width.max(74.0);
+            let x = left.unwrap_or(right - w);
+            let want = rect(x, 14.0, w.min(right - x), seen.size.height);
+            let _: () = msg_send![b, setFrame: {
+                let f: NSRect = msg_send![b, frameForAlignmentRect: want];
+                f
+            }];
+            let content: Retained<AnyObject> = msg_send![&*card, contentView];
+            let _: () = msg_send![&*content, addSubview: b];
+            x
+        };
+        let mut right = ASK_W - 14.0;
         for (title, tag) in [(q.yes, 1), ("Not Now", 0)] {
-            let b = button(title, target, tag);
-            if tag == 1 {
-                // The accent colour, but no Return key: the page may be
-                // where the owner is typing.
-                let accent: Retained<AnyObject> = msg_send![class!(NSColor), controlAccentColor];
-                let _: () = msg_send![&*b, setBezelColor: &*accent];
-            }
-            let _: () = msg_send![&*b, sizeToFit];
-            let f: NSRect = msg_send![&*b, frame];
-            let w = f.size.width.max(74.0);
-            right -= w;
-            put(&card, &b, right, 97.0, w, 32.0);
+            right = place(&button(title, target, tag), None, right) - 8.0;
         }
         if !q.never.is_empty() {
-            let b = button(q.never, target, 2);
-            let _: () = msg_send![&*b, sizeToFit];
-            let f: NSRect = msg_send![&*b, frame];
-            put(&card, &b, 9.0, 97.0, f.size.width.min(right - 12.0), 32.0);
+            place(&button(q.never, target, 2), Some(14.0), right);
         }
         let _: () = msg_send![&*card, setAccessibilityLabel: &*NSString::from_str(&q.title)];
         (card, user)
@@ -420,43 +460,47 @@ mod imp {
     /// dropped (its `done` never runs).
     pub fn ask(webview: &Webview, q: Question, done: Answered) {
         let label = webview.label().to_string();
-        let done = MainOnly(Cell::new(Some(done)));
-        with_view(webview, move |page| unsafe {
+        let done = MainOnly(done);
+        with_view(webview, move |page| {
             let done = done;
-            drop_ask(&label);
-            type Read = RefCell<Option<Retained<AnyObject>>>;
-            let field: std::rc::Rc<Read> = std::rc::Rc::default();
-            let (read, whose) = (field.clone(), label.clone());
-            let Some(target) = target(Box::new(move |tag| {
-                let Some(done) = done.0.take() else { return };
-                let user: Option<Retained<NSString>> = read
-                    .borrow()
-                    .as_ref()
-                    .and_then(|f| msg_send![&**f, stringValue]);
-                let user = user.map(|s| s.to_string()).unwrap_or_default();
-                read.borrow_mut().take();
-                if let Some(p) = ASKS.with(|a| a.borrow_mut().remove(&whose)) {
-                    let _: () = msg_send![&*p.view, setHidden: true];
-                    drop_later(p);
-                }
-                done(match tag {
-                    1 => Answer::Yes(user.trim().to_string()),
-                    2 => Answer::Never,
-                    _ => Answer::NotNow,
-                });
-            })) else {
-                return;
-            };
-            let (card, user) = ask_card(&q, &target);
-            *field.borrow_mut() = Some(user);
-            let panel = Panel {
-                view: card,
-                page: objc2::rc::Weak::new(page),
-                _target: target,
-            };
-            place_ask(&panel, page);
-            ASKS.with(|a| a.borrow_mut().insert(label, panel));
+            unsafe { ask_over(page, label, &q, done.0) }
         });
+    }
+
+    pub(crate) unsafe fn ask_over(page: &WKWebView, label: String, q: &Question, done: Answered) {
+        type Read = RefCell<Option<Retained<AnyObject>>>;
+        drop_ask(&label);
+        let done = Cell::new(Some(done));
+        let field: std::rc::Rc<Read> = std::rc::Rc::default();
+        let (read, whose) = (field.clone(), label.clone());
+        let Some(target) = target(Box::new(move |tag| {
+            let Some(done) = done.take() else { return };
+            let user: Option<Retained<NSString>> = read
+                .borrow_mut()
+                .take()
+                .and_then(|f| msg_send![&*f, stringValue]);
+            let user = user.map(|s| s.to_string()).unwrap_or_default();
+            if let Some(p) = ASKS.with(|a| a.borrow_mut().remove(&whose)) {
+                let _: () = msg_send![&*p.view, setHidden: true];
+                drop_later(p);
+            }
+            done(match tag {
+                1 => Answer::Yes(user.trim().to_string()),
+                2 => Answer::Never,
+                _ => Answer::NotNow,
+            });
+        })) else {
+            return;
+        };
+        let (card, user) = ask_card(q, &target);
+        *field.borrow_mut() = Some(user);
+        let panel = Panel {
+            view: card,
+            page: objc2::rc::Weak::new(page),
+            _target: target,
+        };
+        place_ask(&panel, page);
+        ASKS.with(|a| a.borrow_mut().insert(label, panel));
     }
 
     unsafe fn place_ask(p: &Panel, page: &WKWebView) {
@@ -475,6 +519,15 @@ mod imp {
                 let _: () = msg_send![&*p.view, removeFromSuperview];
             }
         }
+    }
+
+    /// `webkit_probe` only: the panels' views (list, question of `label`).
+    #[cfg(debug_assertions)]
+    pub(crate) fn views_for_probe(label: &str) -> [Option<Retained<AnyObject>>; 2] {
+        [
+            LIST.with(|l| l.borrow().as_ref().map(|l| l.panel.view.clone())),
+            ASKS.with(|a| a.borrow().get(label).map(|p| p.view.clone())),
+        ]
     }
 
     /// After a layout pass: questions follow their page's place and
@@ -571,6 +624,17 @@ pub use imp::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_names_keep_both_ends() {
+        assert_eq!(shorten("me@example.com", 20), "me@example.com");
+        assert_eq!(shorten("me@example.com", 14), "me@example.com");
+        assert_eq!(shorten("somebody@example.com", 9), "some….com");
+        assert_eq!(shorten("ünïcödé nâme", 5), "ün…me");
+        for keep in 1..12 {
+            assert_eq!(shorten("abcdefghijklm", keep).chars().count(), keep);
+        }
+    }
 
     #[test]
     fn the_list_opens_under_its_field_and_stays_in_the_page() {

@@ -1,0 +1,772 @@
+//! Foxlite's WebKit hooks against the real WebKit, without the app: a web
+//! view in a window that is never put on screen, a delegate class like
+//! wry's, and a small local server. Run by `tests/webkit.rs` (`cargo test`);
+//! debug builds only, part of no release.
+//!
+//! Covers what no unit test can: the per-site blocking switch, login
+//! prompts, the isolated world with the login script in it, and the native
+//! panels. `FOXLITE_PROBE_SHOTS=<folder>` also draws the panels to PNGs.
+
+use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use block2::{Block, RcBlock};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, NSObject};
+use objc2::{class, define_class, msg_send, sel, ClassType, MainThreadMarker, MainThreadOnly};
+use objc2_foundation::{
+    ns_string, NSError, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL,
+};
+use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKWebView, WKWebViewConfiguration};
+
+use crate::native_panel::{self, Answer, Question, Row};
+use crate::page_world::{self, FromPage};
+use crate::passwords::vault::Secret;
+use crate::{http_auth, native, native_privacy};
+
+const LOGIN: &str = include_str!("passwords/page.js");
+const FILL: &str = "return foxliteLogin.fill(Number(token), origin, user, pass);";
+
+thread_local! {
+    static FINISHED: RefCell<u32> = const { RefCell::new(0) };
+    static SAID: RefCell<Vec<FromPage>> = const { RefCell::new(Vec::new()) };
+}
+
+define_class!(
+    /// What wry's navigation delegate has, as far as our hooks care.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[name = "FoxliteProbeNavigation"]
+    struct Navigation;
+
+    impl Navigation {
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide(&self, _view: &AnyObject, _action: &AnyObject, handler: &Block<dyn Fn(isize)>) {
+            handler.call((1,));
+        }
+
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn finished(&self, _view: &AnyObject, _navigation: *mut AnyObject) {
+            FINISHED.with(|f| *f.borrow_mut() += 1);
+        }
+    }
+
+    unsafe impl NSObjectProtocol for Navigation {}
+);
+
+/// A window that is never put on screen, but tells WebKit it is the one the
+/// owner works in: pages get focus events only then. (Made at run time: the
+/// crate's `NSWindow` bindings aren't compiled in.)
+fn window_class() -> &'static AnyClass {
+    use objc2::runtime::{Bool, ClassBuilder, Sel};
+    extern "C-unwind" fn yes(_: *mut AnyObject, _: Sel) -> Bool {
+        Bool::YES
+    }
+    extern "C-unwind" fn visible(_: *mut AnyObject, _: Sel) -> usize {
+        1 << 1 // NSWindowOcclusionStateVisible
+    }
+    if let Some(c) = AnyClass::get(c"FoxliteProbeWindow") {
+        return c;
+    }
+    let mut b = ClassBuilder::new(c"FoxliteProbeWindow", class!(NSWindow)).expect("window class");
+    unsafe {
+        b.add_method(sel!(isKeyWindow), yes as extern "C-unwind" fn(_, _) -> _);
+        b.add_method(sel!(isVisible), yes as extern "C-unwind" fn(_, _) -> _);
+        b.add_method(
+            sel!(occlusionState),
+            visible as extern "C-unwind" fn(_, _) -> _,
+        );
+    }
+    b.register()
+}
+
+/// Run the main loop until `done`, at most `secs`.
+fn wait(secs: f64, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs_f64(secs);
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() > end {
+            return false;
+        }
+        unsafe {
+            let run: Retained<AnyObject> = msg_send![class!(NSRunLoop), currentRunLoop];
+            let soon: Retained<AnyObject> =
+                msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.01f64];
+            let _: bool = msg_send![
+                &*run,
+                runMode: ns_string!("kCFRunLoopDefaultMode"),
+                beforeDate: &*soon
+            ];
+        }
+    }
+}
+
+fn pause(secs: f64) {
+    wait(secs, || false);
+}
+
+// ---- the server -------------------------------------------------------------------
+
+/// Requests seen: "host path authorization".
+type Seen = Arc<Mutex<Vec<String>>>;
+
+fn serve(seen: Seen) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = listener.local_addr().expect("address").port();
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let seen = seen.clone();
+            std::thread::spawn(move || answer(s, &seen));
+        }
+    });
+    port
+}
+
+fn answer(mut s: TcpStream, seen: &Seen) {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match s.read(&mut byte) {
+            Ok(1) if head.len() < 64 * 1024 => head.push(byte[0]),
+            _ => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let path = head.split(' ').nth(1).unwrap_or("/").to_string();
+    let header = |name: &str| {
+        head.lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_default()
+    };
+    let (host, auth) = (header("host"), header("authorization"));
+    seen.lock().unwrap().push(format!("{host} {path} {auth}"));
+    let port = host.rsplit(':').next().unwrap_or("");
+    let other = if host.starts_with("127.") {
+        "localhost"
+    } else {
+        "127.0.0.1"
+    };
+    let (mut status, mut kind, mut more) = ("200 OK", "text/html", String::new());
+    let route = path.split('?').next().unwrap_or("/");
+    let body = match route {
+        "/ads" => "<title>ads</title><script src='/ad.js'></script><script src='/bad.js'></script>\
+                   <script src='/ok.js'></script>"
+            .to_string(),
+        "/ad.js" | "/bad.js" | "/ok.js" => {
+            kind = "text/javascript";
+            format!("window.got = (window.got || '') + '{route} ';")
+        }
+        // base64("me:secret")
+        "/basic" | "/basic2" if auth != "Basic bWU6c2VjcmV0" => {
+            status = "401 Unauthorized";
+            more = "WWW-Authenticate: Basic realm=\"The Router\"\r\n".into();
+            "<title>refused</title>no".to_string()
+        }
+        "/basic" | "/basic2" => "<title>welcome</title>in".to_string(),
+        "/login" => "<title>login</title><body style='margin:0'>\
+             <form action='/done' style='position:absolute;left:40px;top:60px'>\
+             <input name=user autocomplete=username style='width:200px;height:20px'><br>\
+             <input name=pass type=password style='width:200px;height:20px'><br>\
+             <button style='width:100px;height:30px'>Go</button></form>"
+            .to_string(),
+        "/frames" => format!(
+            "<title>frames</title><body style='margin:0'>\
+             <iframe id=same src='/login' style='position:absolute;left:100px;top:200px;width:400px;height:200px;border:0'></iframe>\
+             <iframe id=other src='http://{other}:{port}/login' style='width:300px;height:150px;border:0'></iframe>"
+        ),
+        "/done" => "<title>done</title>signed in".to_string(),
+        _ => "<title>page</title>hello".to_string(),
+    };
+    let _ = write!(
+        s,
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\n{more}Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+// ---- the web view ------------------------------------------------------------------
+
+struct Probe {
+    view: Retained<WKWebView>,
+    window: Retained<AnyObject>,
+    _nav: Retained<Navigation>,
+    port: u16,
+    seen: Seen,
+    failed: Vec<String>,
+}
+
+impl Probe {
+    fn check(&mut self, what: &str, ok: bool) {
+        eprintln!("{} {what}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            self.failed.push(what.to_string());
+        }
+    }
+
+    fn url(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.port)
+    }
+
+    /// Start loading without waiting.
+    fn go(&self, url: &str) {
+        FINISHED.with(|f| *f.borrow_mut() = 0);
+        SAID.with(|s| s.borrow_mut().clear());
+        self.seen.lock().unwrap().clear();
+        let url = NSURL::URLWithString(&NSString::from_str(url)).expect("url");
+        let _ = unsafe { self.view.loadRequest(&NSURLRequest::requestWithURL(&url)) };
+    }
+
+    fn finished(&self) -> bool {
+        FINISHED.with(|f| *f.borrow() > 0)
+    }
+
+    fn load(&self, url: &str) -> bool {
+        self.go(url);
+        wait(15.0, || self.finished())
+    }
+
+    /// Run a script in the page's own world.
+    fn eval(&self, js: &str) -> String {
+        let out: Rc<RefCell<Option<String>>> = Rc::default();
+        let set = out.clone();
+        let done = RcBlock::new(move |r: *mut AnyObject, _e: *mut NSError| {
+            let s: Option<Retained<NSString>> =
+                unsafe { r.as_ref() }.map(|r| unsafe { msg_send![r, description] });
+            *set.borrow_mut() = Some(s.map(|s| s.to_string()).unwrap_or_default());
+        });
+        unsafe {
+            self.view
+                .evaluateJavaScript_completionHandler(&NSString::from_str(js), Some(&done))
+        };
+        wait(10.0, || out.borrow().is_some());
+        let got = out.borrow_mut().take();
+        got.unwrap_or_else(|| "no answer".into())
+    }
+
+    /// Run a script in Foxlite's world, like `page_world::call`.
+    fn call(&self, frame: Option<u64>, js: &str, args: Vec<(&'static str, String)>) -> Reply {
+        let out: Arc<Mutex<Reply>> = Arc::new(Mutex::new(Reply::Silent));
+        let set = out.clone();
+        let done: page_world::Reply = Box::new(move |r| {
+            *set.lock().unwrap() = Reply::Said(r);
+        });
+        unsafe {
+            page_world::call_in(
+                &self.view,
+                "tab-1",
+                frame,
+                js,
+                args,
+                Arc::new(Mutex::new(Some(done))),
+            )
+        };
+        wait(10.0, || *out.lock().unwrap() != Reply::Silent);
+        let got = out.lock().unwrap().clone();
+        got
+    }
+
+    fn click(&self, x: f64, y: f64) {
+        for (kind, pressure) in [(1usize, 1.0f32), (2, 0.0)] {
+            unsafe {
+                let bounds: NSRect = msg_send![&*self.view, bounds];
+                let number: isize = msg_send![&*self.window, windowNumber];
+                let info: Retained<AnyObject> = msg_send![class!(NSProcessInfo), processInfo];
+                let now: f64 = msg_send![&*info, systemUptime];
+                let event: Retained<AnyObject> = msg_send![
+                    class!(NSEvent),
+                    mouseEventWithType: kind,
+                    location: NSPoint::new(x, bounds.size.height - y),
+                    modifierFlags: 0usize,
+                    timestamp: now,
+                    windowNumber: number,
+                    context: std::ptr::null::<AnyObject>(),
+                    eventNumber: 0isize,
+                    clickCount: 1isize,
+                    pressure: pressure
+                ];
+                if kind == 1 {
+                    let _: () = msg_send![&*self.view, mouseDown: &*event];
+                } else {
+                    let _: () = msg_send![&*self.view, mouseUp: &*event];
+                }
+            }
+            pause(0.05);
+        }
+        pause(0.15);
+    }
+
+    fn type_text(&self, text: &str) {
+        let text = NSString::from_str(text);
+        // NSNotFound: at the caret.
+        let caret = objc2_foundation::NSRange::new(isize::MAX as usize, 0);
+        let _: () = unsafe { msg_send![&*self.view, insertText: &*text, replacementRange: caret] };
+        pause(0.2);
+    }
+
+    fn said(&self, kind: &str) -> Option<serde_json::Value> {
+        SAID.with(|s| {
+            s.borrow()
+                .iter()
+                .rev()
+                .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.body).ok())
+                .find(|v| v["t"] == kind)
+        })
+    }
+
+    fn last_frame(&self) -> Option<u64> {
+        SAID.with(|s| s.borrow().last().map(|m| m.frame))
+    }
+
+    fn titled(&self, title: &str) -> bool {
+        wait(10.0, || {
+            unsafe { self.view.title() }.is_some_and(|t| t.to_string() == title)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Reply {
+    Silent,
+    Said(Option<String>),
+}
+
+fn yes() -> Reply {
+    Reply::Said(Some("true".into()))
+}
+
+fn build(mtm: MainThreadMarker) -> Probe {
+    let seen = Seen::default();
+    let port = serve(seen.clone());
+    let nav: Retained<Navigation> = unsafe { msg_send![Navigation::alloc(mtm), init] };
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 600.0));
+    unsafe {
+        // As in the app: before a view gets the delegate.
+        native_privacy::install_nav_methods(Navigation::class() as *const AnyClass as *mut AnyClass);
+        let config = WKWebViewConfiguration::new(mtm);
+        let store: Retained<AnyObject> =
+            msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
+        let _: () = msg_send![&*config, setWebsiteDataStore: &*store];
+        let view = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
+        let _: () = msg_send![&*view, setNavigationDelegate: &*nav];
+        let window: Retained<AnyObject> = msg_send![
+            msg_send![window_class(), alloc],
+            initWithContentRect: frame,
+            styleMask: 0usize,
+            backing: 2usize,
+            defer: true
+        ];
+        let _: () = msg_send![&*window, setReleasedWhenClosed: false];
+        let content: Retained<AnyObject> = msg_send![&*window, contentView];
+        let _: () = msg_send![&*content, addSubview: &*view];
+        let _: bool = msg_send![&*window, makeFirstResponder: &*view];
+        native::name_view(&view, "tab-1".into());
+        Probe {
+            view,
+            window,
+            _nav: nav,
+            port,
+            seen,
+            failed: Vec::new(),
+        }
+    }
+}
+
+// ---- the checks ----------------------------------------------------------------------
+
+/// A rule list blocking `path`, compiled in a folder of the test's own.
+fn rules(name: &str, path: &str, dir: &std::path::Path) -> Option<Retained<WKContentRuleList>> {
+    let json = format!(r#"[{{"trigger":{{"url-filter":"{path}"}},"action":{{"type":"block"}}}}]"#);
+    let out: Rc<RefCell<Option<Option<Retained<WKContentRuleList>>>>> = Rc::default();
+    let set = out.clone();
+    let done = RcBlock::new(move |list: *mut WKContentRuleList, _e: *mut NSError| {
+        *set.borrow_mut() = Some(unsafe { Retained::retain(list) });
+    });
+    unsafe {
+        let url: Retained<NSURL> = msg_send![
+            class!(NSURL),
+            fileURLWithPath: &*NSString::from_str(&dir.to_string_lossy())
+        ];
+        let store: Retained<WKContentRuleListStore> =
+            msg_send![class!(WKContentRuleListStore), storeWithURL: &*url];
+        store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+            Some(&NSString::from_str(name)),
+            Some(&NSString::from_str(&json)),
+            Some(&done),
+        );
+    }
+    wait(20.0, || out.borrow().is_some());
+    let got = out.borrow_mut().take();
+    got.flatten()
+}
+
+fn blocking(p: &mut Probe, dir: &std::path::Path) {
+    let (Some(ads), Some(bad)) = (
+        rules("ads", "/ad\\\\.js", dir),
+        rules("bad", "/bad\\\\.js", dir),
+    ) else {
+        p.check("blocking: rule lists compile", false);
+        return;
+    };
+    unsafe {
+        let config: Retained<AnyObject> = msg_send![&*p.view, configuration];
+        let ucc: Retained<AnyObject> = msg_send![&*config, userContentController];
+        let _: () = msg_send![&*ucc, addContentRuleList: &*ads];
+        let _: () = msg_send![&*ucc, addContentRuleList: &*bad];
+    }
+    native::set_rules_for_probe(vec![
+        ("ads".into(), ads),
+        (crate::blocklist::CATEGORY_SECURITY.into(), bad),
+    ]);
+    native_privacy::set_blocking_lookup(Box::new(|host, private| {
+        assert!(private, "the probe's data store is a temporary one");
+        host != "localhost"
+    }));
+    for (host, want) in [
+        ("127.0.0.1", "/ok.js "),
+        ("localhost", "/ad.js /ok.js "),
+        ("127.0.0.1", "/ok.js "),
+    ] {
+        let ok = p.load(&p.url(host, "/ads")) && p.eval("window.got") == want;
+        p.check(&format!("blocking: {host} loads “{}”", want.trim()), ok);
+    }
+}
+
+fn prompts(p: &mut Probe) {
+    let waiting = || http_auth::waiting_for_probe();
+    // Cancel: the site's own page, and not asked again by the same page.
+    p.go(&p.url("127.0.0.1", "/basic"));
+    let asked = wait(10.0, || !waiting().is_empty());
+    p.check("login prompt: a 401 asks", asked);
+    let Some((id, space, failed, _)) = waiting().pop() else {
+        return;
+    };
+    p.check(
+        "login prompt: knows who asks",
+        space.host == "127.0.0.1" && space.realm == "The Router" && space.plain && !failed,
+    );
+    p.check(
+        "login prompt: tab is involved",
+        http_auth::involved("tab-1"),
+    );
+    http_auth::answer(id, None);
+    let ok = p.titled("refused") && waiting().is_empty();
+    p.check("login prompt: Cancel shows the site's page", ok);
+    let status = p.eval("fetch('/basic2').then(r => window.st = r.status); 0");
+    let ok = status == "0" && wait(5.0, || p.eval("window.st") == "401") && waiting().is_empty();
+    p.check("login prompt: not asked again on the same page", ok);
+
+    // A wrong login is asked again, a right one gets in and is kept.
+    p.go(&p.url("127.0.0.1", "/basic"));
+    let ok = wait(10.0, || !waiting().is_empty());
+    p.check("login prompt: the next page asks again", ok);
+    let Some((id, ..)) = waiting().pop() else {
+        return;
+    };
+    http_auth::answer(id, Some(("me".into(), Secret::new("wrong"), false)));
+    let ok = wait(10.0, || waiting().first().is_some_and(|q| q.0 != id && q.2));
+    p.check("login prompt: a wrong login asks again and says so", ok);
+    let Some((id, ..)) = waiting().pop() else {
+        return;
+    };
+    http_auth::answer(id, Some(("me".into(), Secret::new("secret"), false)));
+    p.check("login prompt: the right one gets in", p.titled("welcome"));
+    let ok = p.load(&p.url("127.0.0.1", "/basic?again")) && p.titled("welcome");
+    p.check(
+        "login prompt: kept for the session",
+        ok && waiting().is_empty(),
+    );
+
+    // Leaving the page answers its question.
+    p.go(&p.url("localhost", "/basic"));
+    wait(10.0, || !waiting().is_empty());
+    let ok = waiting().len() == 1 && p.load(&p.url("localhost", "/page")) && waiting().is_empty();
+    p.check("login prompt: leaving withdraws the question", ok);
+}
+
+fn args(token: &serde_json::Value, origin: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("token", token.to_string()),
+        ("origin", origin.to_string()),
+        ("user", "me@example.com".into()),
+        ("pass", "it's \"quoted\" \\ ünï".into()),
+    ]
+}
+
+fn login(p: &mut Probe) {
+    page_world::set_handler(Box::new(|m| SAID.with(|s| s.borrow_mut().push(m))));
+    unsafe { page_world::install_in(&p.view, LOGIN) };
+    let origin = p.url("127.0.0.1", "");
+
+    p.load(&p.url("127.0.0.1", "/login"));
+    let ok = p
+        .eval("typeof foxliteLogin + typeof (window.webkit && webkit.messageHandlers.foxlite)")
+        == "undefinedundefined";
+    p.check("world: the page sees nothing of it", ok);
+    p.click(100.0, 72.0);
+    let field = p.said("field").unwrap_or_default();
+    p.check(
+        "login: a click in the field is reported",
+        field["kind"] == "login",
+    );
+    let at: Vec<f64> = serde_json::from_value(field["at"].clone()).unwrap_or_default();
+    let near = at.len() == 4 && (at[0] - 40.0).abs() < 1.0 && (at[1] - 60.0).abs() < 1.0;
+    p.check("login: with its place", near);
+    let from = SAID.with(|s| {
+        s.borrow()
+            .last()
+            .map(|m| (m.label.clone(), m.private, m.site.origin()))
+    });
+    p.check(
+        "world: WebKit names tab, data store and site",
+        from == Some(("tab-1".into(), true, origin.clone())),
+    );
+
+    let frame = p.last_frame();
+    let wrong = p.call(frame, FILL, args(&field["token"], "http://other.example"));
+    p.check(
+        "fill: refused for another origin",
+        wrong == Reply::Said(Some("false".into())),
+    );
+    let filled = p.call(frame, FILL, args(&field["token"], &origin));
+    p.check("fill: done", filled == yes());
+    let values = p.eval("document.forms[0].user.value + '|' + document.forms[0].pass.value");
+    p.check(
+        "fill: exactly the saved text",
+        values == "me@example.com|it's \"quoted\" \\ ünï",
+    );
+    // Send it: button at about (50, 60 + 2 × 26).
+    p.click(80.0, 125.0);
+    let sent = p.said("sent").unwrap_or_default();
+    p.check(
+        "save: a sent login is reported",
+        sent["user"] == "me@example.com" && sent["pass"] == "it's \"quoted\" \\ ünï",
+    );
+    p.check("save: the form was really sent", p.titled("done"));
+    let stale = p.call(frame, FILL, args(&field["token"], &origin));
+    p.check("fill: a frame that is gone gets nothing", stale != yes());
+
+    // Typed, not filled.
+    p.load(&p.url("127.0.0.1", "/login"));
+    p.click(100.0, 72.0);
+    p.type_text("bob");
+    p.click(100.0, 94.0);
+    p.type_text("hunter2");
+    p.click(80.0, 125.0);
+    let sent = p.said("sent").unwrap_or_default();
+    let ok = sent["user"] == "bob" && sent["pass"] == "hunter2" && sent["fresh"] == false;
+    p.check("save: a typed login is reported", ok);
+
+    // Frames: the site's own is served, with the right place; others not.
+    p.load(&p.url("127.0.0.1", "/frames"));
+    pause(0.3);
+    p.click(200.0, 272.0);
+    let field = p.said("field").unwrap_or_default();
+    let at: Vec<f64> = serde_json::from_value(field["at"].clone()).unwrap_or_default();
+    let ok = at.len() == 4 && (at[0] - 140.0).abs() < 1.0 && (at[1] - 260.0).abs() < 1.0;
+    p.check("frames: the site's own frame, in page coordinates", ok);
+    let filled = p.call(p.last_frame(), FILL, args(&field["token"], &origin));
+    let inside = p.eval("document.getElementById('same').contentDocument.forms[0].user.value");
+    p.check(
+        "frames: filled there",
+        filled == yes() && inside == "me@example.com",
+    );
+    SAID.with(|s| s.borrow_mut().clear());
+    p.click(100.0, 72.0);
+    p.check(
+        "frames: another site's frame is not",
+        p.said("field").is_none(),
+    );
+
+    // Edit ▸ Fill Password, and switched off.
+    p.load(&p.url("127.0.0.1", "/login"));
+    let r = p.call(
+        None,
+        "return globalThis.foxliteLogin ? foxliteLogin.request() : '';",
+        Vec::new(),
+    );
+    let ok = matches!(&r, Reply::Said(Some(j)) if j.contains("\"kind\":\"login\""));
+    p.check("menu: finds the login", ok);
+    unsafe { page_world::install_in(&p.view, "") };
+    p.load(&p.url("127.0.0.1", "/login"));
+    let r = p.call(None, "return typeof foxliteLogin;", Vec::new());
+    p.check(
+        "settings off: nothing is injected",
+        r == Reply::Said(Some("undefined".into())),
+    );
+}
+
+/// Buttons of a panel, by title.
+unsafe fn button(view: &AnyObject, title: &str) -> Option<Retained<AnyObject>> {
+    let is: bool = msg_send![view, isKindOfClass: class!(NSButton)];
+    if is {
+        let t: Retained<NSString> = msg_send![view, title];
+        return (t.to_string() == title).then(|| {
+            Retained::retain(view as *const AnyObject as *mut AnyObject).expect("a button")
+        });
+    }
+    let subs: Retained<AnyObject> = msg_send![view, subviews];
+    let n: usize = msg_send![&*subs, count];
+    (0..n).find_map(|i| {
+        let v: Retained<AnyObject> = msg_send![&*subs, objectAtIndex: i];
+        button(&v, title)
+    })
+}
+
+unsafe fn press(view: &AnyObject, title: &str) -> bool {
+    match button(view, title) {
+        Some(b) => {
+            let _: () = msg_send![&*b, performClick: std::ptr::null::<AnyObject>()];
+            true
+        }
+        None => false,
+    }
+}
+
+/// Draw `view` to a PNG in both appearances.
+unsafe fn shoot(view: &AnyObject, name: &str) {
+    let Some(dir) = std::env::var_os("FOXLITE_PROBE_SHOTS") else {
+        return;
+    };
+    for (look, tag) in [
+        ("NSAppearanceNameAqua", "light"),
+        ("NSAppearanceNameDarkAqua", "dark"),
+    ] {
+        let look: Retained<AnyObject> =
+            msg_send![class!(NSAppearance), appearanceNamed: &*NSString::from_str(look)];
+        let _: () = msg_send![view, setAppearance: &*look];
+        let _: () = msg_send![view, layoutSubtreeIfNeeded];
+        let bounds: NSRect = msg_send![view, bounds];
+        let rep: Retained<AnyObject> =
+            msg_send![view, bitmapImageRepForCachingDisplayInRect: bounds];
+        let _: () = msg_send![view, cacheDisplayInRect: bounds, toBitmapImageRep: &*rep];
+        let none: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionary];
+        let png: Retained<AnyObject> =
+            msg_send![&*rep, representationUsingType: 4usize, properties: &*none];
+        let path = std::path::Path::new(&dir).join(format!("{name}-{tag}.png"));
+        let path = NSString::from_str(&path.to_string_lossy());
+        let _: bool = msg_send![&*png, writeToFile: &*path, atomically: true];
+    }
+}
+
+fn panels(p: &mut Probe) {
+    let picked: Rc<RefCell<Vec<usize>>> = Rc::default();
+    let row = |title: &str, symbol| Row {
+        title: title.into(),
+        symbol,
+    };
+    let rows = [
+        row("me@example.com", "person.crop.circle"),
+        row(
+            "a.very.long.user.name.that.does.not.fit@subdomain.example.com",
+            "person.crop.circle",
+        ),
+        row("Manage Passwords…", "gearshape"),
+    ];
+    let set = picked.clone();
+    unsafe {
+        native_panel::list_over(
+            &p.view,
+            "tab-1".into(),
+            [40.0, 60.0, 200.0, 20.0],
+            &rows,
+            Box::new(move |i| set.borrow_mut().push(i)),
+        );
+    }
+    let Some(list) = native_panel::views_for_probe("tab-1")[0].take() else {
+        p.check("list: shown", false);
+        return;
+    };
+    unsafe {
+        let superview: *mut AnyObject = msg_send![&*list, superview];
+        p.check("list: over the page", !superview.is_null());
+        let f: NSRect = msg_send![&*list, frame];
+        let top = 600.0 - f.origin.y - f.size.height;
+        p.check(
+            "list: right under the field",
+            (f.origin.x - 40.0).abs() < 1.0 && (top - 84.0).abs() < 1.0,
+        );
+        shoot(&list, "list");
+        press(&list, "me@example.com");
+        p.check(
+            "list: a click right after it appears is ignored",
+            picked.borrow().is_empty() && native_panel::views_for_probe("tab-1")[0].is_some(),
+        );
+        pause(0.4);
+        press(&list, "Manage Passwords…");
+        p.check("list: a click picks", *picked.borrow() == [2]);
+        pause(0.1);
+        let superview: *mut AnyObject = msg_send![&*list, superview];
+        p.check(
+            "list: and closes it",
+            superview.is_null() && native_panel::views_for_probe("tab-1")[0].is_none(),
+        );
+    }
+
+    let answers: Rc<RefCell<Vec<Answer>>> = Rc::default();
+    let q = Question {
+        title: "Save this password?".into(),
+        detail: "accounts.example.com".into(),
+        user: "me@example.com".into(),
+        yes: "Save",
+        never: "Never for This Site",
+    };
+    for (press_this, want) in [
+        ("Save", Answer::Yes("me@example.com".into())),
+        ("Not Now", Answer::NotNow),
+        ("Never for This Site", Answer::Never),
+    ] {
+        let set = answers.clone();
+        unsafe {
+            let done = Box::new(move |a| set.borrow_mut().push(a));
+            native_panel::ask_over(&p.view, "tab-1".into(), &q, done);
+            let Some(card) = native_panel::views_for_probe("tab-1")[1].take() else {
+                p.check("question: shown", false);
+                return;
+            };
+            if want == Answer::NotNow {
+                shoot(&card, "question");
+            }
+            press(&card, press_this);
+        }
+        pause(0.05);
+        let got = answers.borrow_mut().pop();
+        p.check(&format!("question: {press_this}"), got == Some(want));
+    }
+    let gone = native_panel::views_for_probe("tab-1")[1].is_none();
+    p.check("question: gone after an answer", gone);
+}
+
+/// Everything; exits with the number of failures.
+pub fn run() -> ! {
+    let mtm = MainThreadMarker::new().expect("the main thread");
+    unsafe {
+        // Never in the Dock, never in front.
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let _: bool = msg_send![&*app, setActivationPolicy: 2isize]; // prohibited
+    }
+    let dir = std::env::temp_dir().join(format!("foxlite-webkit-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch folder");
+    let mut p = build(mtm);
+    let loaded = p.load(&p.url("127.0.0.1", "/page"));
+    p.check("a page loads", loaded);
+    if loaded {
+        blocking(&mut p, &dir);
+        prompts(&mut p);
+        login(&mut p);
+        panels(&mut p);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if !p.failed.is_empty() {
+        eprintln!("\n{} failed:\n  {}", p.failed.len(), p.failed.join("\n  "));
+    }
+    std::process::exit(i32::from(!p.failed.is_empty()));
+}
