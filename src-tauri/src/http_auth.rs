@@ -8,7 +8,7 @@
 //! the page's window that says which site asks, whether the password will
 //! travel unencrypted, and — when it isn't the site in the address bar —
 //! that too. WebKit keeps an accepted login for the session (a private tab's
-//! with its own store).
+//! with its own store), or until the owner clears the site data.
 //!
 //! - A tab in the background doesn't put a sheet over the page in front: its
 //!   question waits until the tab is shown (`sync`).
@@ -195,7 +195,8 @@ mod imp {
         label: String,
         view: Weak<WKWebView>,
         space: Space,
-        /// The host of the page the owner is on, or going to.
+        /// The host of the page the owner is on, or going to, as the address
+        /// bar has it.
         page: String,
         /// The page itself is behind this login, not something in it.
         main: bool,
@@ -312,7 +313,13 @@ mod imp {
     /// The address of the page the owner is on or going to, and whether it
     /// is that page's own load that asks. A page can start a load that hangs
     /// and meanwhile ask in a frame: that is not where the owner is.
-    unsafe fn where_asked(label: &str, view: &WKWebView, challenge: &AnyObject) -> (String, bool) {
+    /// Third: the address the owner is shown meanwhile — not yet the one a
+    /// redirect led to.
+    unsafe fn where_asked(
+        label: &str,
+        view: &WKWebView,
+        challenge: &AnyObject,
+    ) -> (String, bool, String) {
         let (url, page) = crate::native::addresses(view);
         let response: Option<Retained<AnyObject>> = msg_send![challenge, failureResponse];
         let asker: Option<Retained<NSURL>> = response.and_then(|r| msg_send![&*r, URL]);
@@ -320,7 +327,8 @@ mod imp {
         let bare = |u: &str| u.split('#').next().unwrap_or_default().to_string();
         let main = view.isLoading() && asker.is_some_and(|a| bare(&a.to_string()) == bare(&url));
         let elsewhere = !main && url != page && crate::native::page_started(label);
-        (if elsewhere { page } else { url }, main)
+        let shown = crate::native::address_to_show(label, &url, &page);
+        (if elsewhere { page } else { url }, main, shown)
     }
 
     unsafe extern "C-unwind" fn challenged(
@@ -370,9 +378,10 @@ mod imp {
             return;
         }
         let user = proposed.map(|c| string(&c, sel!(user))).unwrap_or_default();
-        let (page, main) = where_asked(&label, view, challenge);
+        let (page, main, shown) = where_asked(&label, view, challenge);
         // (A page a site made up, `blob:https://…`, is that site's.)
-        let page = Site::parse(page.strip_prefix("blob:").unwrap_or(&page));
+        let site = |u: &str| Site::parse(u.strip_prefix("blob:").unwrap_or(u));
+        let (page, shown) = (site(&page), site(&shown));
         let asked = ASKED.with(|a| {
             let mut a = a.borrow_mut();
             // The same question from another frame of the page.
@@ -389,7 +398,7 @@ mod imp {
                 label,
                 view: Weak::new(view),
                 space: space.clone(),
-                page: page
+                page: (if main { &shown } else { &page })
                     .as_ref()
                     .map(|p| p.host().to_string())
                     .unwrap_or_default(),
@@ -540,17 +549,49 @@ mod imp {
 
     /// Nobody has read a sheet this soon: a page can time its question for
     /// when the owner is about to press Return or click there.
-    pub(crate) unsafe fn not_at_once(button: Retained<AnyObject>) {
+    /// The time counts from when it is there (`seen`): behind a page's own
+    /// alert, AppKit keeps it back until that is gone.
+    pub(crate) unsafe fn not_at_once(
+        button: Retained<AnyObject>,
+        seen: impl Fn() -> Option<bool> + 'static,
+    ) {
         let _: () = msg_send![&*button, setEnabled: false];
-        let on = RcBlock::new(move |_: *mut AnyObject| {
-            let _: () = msg_send![&*button, setEnabled: true];
+        let since: Cell<Option<std::time::Instant>> = Cell::new(None);
+        let look = RcBlock::new(move |timer: *mut AnyObject| {
+            let there = seen();
+            if there == Some(false) {
+                return;
+            }
+            let at = since.get().unwrap_or_else(std::time::Instant::now);
+            since.set(Some(at));
+            if there.is_none() || at.elapsed().as_millis() >= 500 {
+                let _: () = msg_send![&*button, setEnabled: true];
+                let _: () = msg_send![timer, invalidate];
+            }
         });
         let _: *mut AnyObject = msg_send![
             class!(NSTimer),
-            scheduledTimerWithTimeInterval: 0.5f64,
-            repeats: false,
-            block: &*on
+            scheduledTimerWithTimeInterval: 0.05f64,
+            repeats: true,
+            block: &*look
         ];
+    }
+
+    /// [`not_at_once`] for `button` of `alert`, about to be a sheet of
+    /// `window`.
+    pub(crate) unsafe fn not_at_once_in(
+        button: Retained<AnyObject>,
+        alert: &AnyObject,
+        window: &Retained<AnyObject>,
+    ) {
+        let sheet: Retained<AnyObject> = msg_send![alert, window];
+        let (of, mine) = (Weak::from_retained(window), Weak::from_retained(&sheet));
+        not_at_once(button, move || {
+            // (`None`: gone, nothing to wait for.)
+            let (of, mine) = (of.load()?, mine.load()?);
+            let up: Option<Retained<AnyObject>> = msg_send![&*of, attachedSheet];
+            Some(up.is_some_and(|up| same(&up, &mine)))
+        });
     }
 
     unsafe fn show(id: u64, view: &WKWebView, window: &Retained<AnyObject>) {
@@ -580,7 +621,7 @@ mod imp {
         let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(&text)];
         let sign_in: Retained<AnyObject> =
             msg_send![&*alert, addButtonWithTitle: ns_string!("Sign In")];
-        not_at_once(sign_in);
+        not_at_once_in(sign_in, &alert, window);
         let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: ns_string!("Cancel")];
         if locked {
             let title = ns_string!("Use Saved Password…");

@@ -544,8 +544,10 @@ fn add_chrome(app: &AppHandle, window: &Window, chrome: &str, look: Look) -> tau
         layout::chrome_prefs_query(prefs, bookmarks_bar),
         crate::webapp::chrome_query()
     );
-    let mut builder =
-        WebviewBuilder::new(chrome, WebviewUrl::App(query.into())).disable_drag_drop_handler();
+    let mut builder = WebviewBuilder::new(chrome, WebviewUrl::App(query.into()))
+        .disable_drag_drop_handler()
+        // Foxlite's own page (`native::INSPECT_OURS`).
+        .devtools(cfg!(debug_assertions));
     if let Some(store) = store_id {
         // The chrome fetches site icons: with its own profile's cookies.
         builder = builder.data_store_identifier(store);

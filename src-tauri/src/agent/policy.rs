@@ -9,6 +9,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Deserialize;
+use serde_json::Value;
 use url::Url;
 
 /// Longest URL an agent may pass.
@@ -437,9 +438,10 @@ pub fn own_tab_url_ok(url: &str) -> bool {
 }
 
 /// Before a page helper or script runs in a tab, and again before its
-/// answer is used: the address the web view shows *now* (read on the main
-/// thread). Own tabs: a web page or blank (`None`: nothing loaded yet).
-/// The owner's tab: a web page only, and not one of Foxlite's pages.
+/// answer is used: the address of the page the web view shows *now*, and of
+/// the one it is loading (`mac::check`). Own tabs: a web page or blank
+/// (`None`: nothing loaded yet). The owner's tab: a web page only, and not
+/// one of Foxlite's pages.
 pub fn live_url_ok(url: Option<&str>, own: bool) -> Result<(), String> {
     let url = url.unwrap_or("");
     let web = Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
@@ -454,6 +456,87 @@ pub fn live_url_ok(url: Option<&str>, own: bool) -> Result<(), String> {
         Err("the tab left the web (it isn't on an http(s) page any more) — nothing was run".into())
     } else {
         Err("the owner's tab isn't a web page any more — nothing was read".into())
+    }
+}
+
+/// The page helpers' arguments for a tab (`own`: the caller's). In the
+/// owner's they are told so, and take no selector: whether one matches tells
+/// what the page's attributes hold — hidden tokens, and on many sites
+/// (React's) what was typed, passwords too.
+pub fn helper_args(mut args: Value, own: bool) -> Result<Value, String> {
+    if own {
+        return Ok(args);
+    }
+    if !args["selector"].is_null() || !args["locator"]["selector"].is_null() {
+        return Err(
+            "selectors work only in your own tabs — in the owner's tab use find, or snapshot \
+             and its refs"
+                .into(),
+        );
+    }
+    args["owner"] = Value::Bool(true);
+    Ok(args)
+}
+
+/// What a picture of the owner's tab must not show: its filled fields and
+/// its frames, as `fields` in helpers.js finds them (CSS px, from the top
+/// left of a page area of `width` × `height`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Covers {
+    width: f64,
+    height: f64,
+    all: bool,
+    boxes: Vec<[f64; 4]>,
+}
+
+impl Covers {
+    /// `Err` when they couldn't all be found.
+    pub fn read(found: Value) -> Result<Covers, String> {
+        serde_json::from_value(found)
+            .ok()
+            .filter(|c: &Covers| c.all)
+            .ok_or_else(|| {
+                "Foxlite can't find every form field of the owner's page (it is zoomed with \
+                 the trackpad, or this macOS is too old), so it takes no picture of it"
+                    .into()
+            })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.boxes.is_empty()
+    }
+
+    /// The pixels to paint over (x, y, width, height, from the top left) in
+    /// a picture of `image` pixels showing `area` of a view of size `view`.
+    /// `Err` when the page doesn't fill the view as expected.
+    pub fn pixels(
+        &self,
+        view: (f64, f64),
+        area: (f64, f64, f64, f64),
+        image: (f64, f64),
+    ) -> Result<Vec<(f64, f64, f64, f64)>, String> {
+        // (The page's own size is in whole CSS px: off by up to one, which
+        // the margin around each box makes up for.)
+        const MARGIN: f64 = 2.0;
+        let zoom = view.0 / self.width;
+        if !zoom.is_normal() || (view.1 / zoom - self.height).abs() > 3.0 {
+            return Err("the page's form fields could not be measured".into());
+        }
+        let span = |at: f64, len: f64, from: f64, shown: f64, px: f64| {
+            let to_px = |v: f64| ((v * zoom - from) * px / shown).clamp(0.0, px);
+            let start = to_px(at - MARGIN).floor();
+            (start, to_px(at + len + MARGIN).ceil() - start)
+        };
+        Ok(self
+            .boxes
+            .iter()
+            .map(|[x, y, w, h]| {
+                let (x, w) = span(*x, *w, area.0, area.2, image.0);
+                let (y, h) = span(*y, *h, area.1, area.3, image.1);
+                (x, y, w, h)
+            })
+            .filter(|(_, _, w, h)| *w > 0.0 && *h > 0.0)
+            .collect())
     }
 }
 
@@ -600,6 +683,8 @@ pub fn display_text(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -925,6 +1010,73 @@ mod tests {
         ] {
             assert!(live_url_ok(u, false).is_err(), "{u:?}");
         }
+    }
+
+    #[test]
+    fn no_selectors_in_the_owners_tab() {
+        let sel = json!({"selector": "input[value^=a]"});
+        for args in [
+            sel.clone(),
+            json!({"locator": sel, "scroll": false}),
+            json!({"text": "x", "selector": ""}),
+        ] {
+            assert_eq!(helper_args(args.clone(), true), Ok(args.clone()));
+            let e = helper_args(args, false).unwrap_err();
+            assert!(e.contains("find") && e.contains("refs"), "{e}");
+        }
+        // The rest goes through, and says whose tab it is.
+        let args = json!({"selector": null, "locator": {"ref": "e1", "selector": null}});
+        assert_eq!(helper_args(args.clone(), true), Ok(args.clone()));
+        let own = helper_args(args, false).unwrap();
+        assert_eq!(
+            (&own["owner"], &own["locator"]["ref"]),
+            (&json!(true), &json!("e1"))
+        );
+        assert_eq!(helper_args(json!({}), false), Ok(json!({"owner": true})));
+    }
+
+    #[test]
+    fn covers_are_where_the_fields_are() {
+        let found = json!({
+            "width": 800, "height": 500, "all": true,
+            "boxes": [[100, 50, 200, 20], [0, 480, 800, 100], [100, 900, 10, 10]]
+        });
+        let c = Covers::read(found.clone()).unwrap();
+        assert!(!c.is_empty());
+        // Retina: two pixels a point; what is below the fold isn't in it.
+        let all = (0.0, 0.0, 800.0, 500.0);
+        assert_eq!(
+            c.pixels((800.0, 500.0), all, (1600.0, 1000.0)),
+            Ok(vec![(196.0, 96.0, 408.0, 48.0), (0.0, 956.0, 1600.0, 44.0)])
+        );
+        // One part of the page, scaled down to half.
+        assert_eq!(
+            c.pixels((800.0, 500.0), (90.0, 40.0, 100.0, 100.0), (50.0, 50.0)),
+            Ok(vec![(4.0, 4.0, 46.0, 12.0)])
+        );
+        // The owner zoomed the page to 125 %.
+        assert_eq!(
+            c.pixels((1000.0, 625.0), (0.0, 0.0, 1000.0, 625.0), (1000.0, 625.0)),
+            Ok(vec![(122.0, 60.0, 256.0, 30.0), (0.0, 597.0, 1000.0, 28.0)])
+        );
+        // The page isn't laid out as the view is: nothing to go by.
+        assert!(c.pixels((800.0, 560.0), all, (800.0, 560.0)).is_err());
+        assert!(c.pixels((0.0, 0.0), all, (800.0, 500.0)).is_err());
+        let mut none = found.clone();
+        none["width"] = json!(0);
+        let none = Covers::read(none).unwrap();
+        assert!(none.pixels((800.0, 500.0), all, (800.0, 500.0)).is_err());
+        // Some may be missing: no picture.
+        for (k, v) in [
+            ("all", json!(false)),
+            ("all", json!(null)),
+            ("boxes", json!([[1, 2, 3]])),
+        ] {
+            let mut bad = found.clone();
+            bad[k] = v;
+            assert!(Covers::read(bad).is_err(), "{k}");
+        }
+        assert!(Covers::read(json!({"error": "x"})).is_err());
     }
 
     #[test]

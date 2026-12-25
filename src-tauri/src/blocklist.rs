@@ -577,20 +577,28 @@ mod tests {
         assert_eq!(chunks.len(), meta.chunks.len());
         assert!(meta.categories.contains_key("ads") && meta.categories.contains_key("security"));
         let mut total = 0;
-        for c in &chunks {
+        for (c, chunk) in chunks.iter().zip(&meta.chunks) {
             let v: serde_json::Value = serde_json::from_str(c).unwrap();
             let arr = v.as_array().unwrap();
             assert!(arr.len() <= 150_000);
-            total += arr.len();
+            assert_eq!(arr.len(), chunk.rules);
+            // Every chunk additionally carries the global exception rules,
+            // but no list can excuse a malware or phishing host.
+            let exceptions = arr
+                .iter()
+                .filter(|r| r["action"]["type"] == "ignore-previous-rules")
+                .count();
+            let security = chunk.category == super::CATEGORY_SECURITY;
+            assert_eq!(exceptions, if security { 0 } else { meta.exceptions });
+            total += arr.len() - exceptions;
             // Every rule has a trigger with a url-filter and an action type.
             for r in arr.iter().take(200) {
                 assert!(r["trigger"]["url-filter"].is_string());
                 assert!(r["action"]["type"].is_string());
             }
         }
-        // `meta.rules` counts block+hide rules; every chunk additionally
-        // carries the global exception rules.
-        assert_eq!(total, meta.rules + chunks.len() * meta.exceptions);
+        // `meta.rules` counts block+hide rules.
+        assert_eq!(total, meta.rules);
         assert!(set.identifier.starts_with("foxlite-rules-"));
         assert_eq!(set.categories.len(), chunks.len());
     }

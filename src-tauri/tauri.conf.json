@@ -11,7 +11,7 @@
     "macOSPrivateApi": true,
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: wallpaper: asset:; connect-src 'self' ipc: http://ipc.localhost; font-src 'self'; frame-src 'none'; object-src 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: wallpaper: asset:; connect-src 'self' ipc: http://ipc.localhost; font-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     }
   },
   "bundle": {
@@ -29,6 +29,7 @@
     "macOS": {
       "signingIdentity": "-",
       "hardenedRuntime": true,
+      "entitlements": "./Entitlements.plist",
       "minimumSystemVersion": "12.0"
     },
     "copyright": "Copyright 2026 Vivek Mishra. Licensed under the Apache License 2.0.",

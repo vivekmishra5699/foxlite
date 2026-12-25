@@ -12,8 +12,9 @@
 //!     dropped link or Paste and Go — see `url_util::from_address_bar`)
 //!     loads as typed — in that tab, and the tabs and pop-ups it opens, until
 //!     it closes. Another tab still tries https first.
-//!   - "Continue" on the interstitial: for every normal tab until Foxlite
-//!     quits; in a private tab only for that tab (and what it opens).
+//!   - "Continue" on the interstitial: for every normal tab of that profile
+//!     until Foxlite quits; in a private tab, or an agent's, only for that
+//!     tab (and what it opens).
 //!
 //! A choice made in a normal tab never reaches a private one, and one made
 //! in a private tab never leaves it.
@@ -43,6 +44,13 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 use url::Url;
+
+use crate::profiles::StoreId;
+
+/// Where the interstitial comes from, as far as WebKit knows. Not the site it
+/// is about, whose scripts could then press its Continue from another frame
+/// or window. No web page can be here: nothing answers for this scheme.
+pub const OWN_PAGE: &str = "foxlite-page://https-first/";
 
 /// Upgraded loads give up after this long without a response (a host that
 /// silently drops port 443 would otherwise hang for WebKit's 60 s).
@@ -98,9 +106,14 @@ pub struct NavCheck {
     pub user: Option<bool>,
     /// The view is private (its data store isn't persistent).
     pub private: bool,
+    /// The data store of the profile it belongs to (`None`: the default one,
+    /// or a private view's).
+    pub store: Option<StoreId>,
     /// Host of the frame that asked for the navigation (`sourceFrame`'s
     /// security origin), when WebKit tells us.
     pub source: Option<String>,
+    /// The interstitial asked, on screen in this very view ([`OWN_PAGE`]).
+    pub from_interstitial: bool,
 }
 
 /// Where address-bar text came from (`url_util::from_address_bar`).
@@ -119,8 +132,9 @@ pub enum Source<'a> {
 /// Where a "plain http is fine for this site" choice applies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Scope {
-    /// Every normal (non-private) tab and pop-up, until Foxlite quits.
-    Normal,
+    /// Every normal (non-private) tab and pop-up of the profile with this
+    /// data store, until Foxlite quits.
+    Normal(Option<StoreId>),
     /// One tab or pop-up (by label) and the ones it opens later
     /// ([`State::inherit`]), until it closes.
     Tab(String),
@@ -203,12 +217,12 @@ impl State {
         }
     }
 
-    /// May tab `label` (private or not) load `host` over plain http?
-    fn is_allowed(&self, label: &str, private: bool, host: &str) -> bool {
+    /// May tab `label`, which `nav` is of, load `host` over plain http?
+    fn is_allowed(&self, label: &str, nav: &NavCheck, host: &str) -> bool {
         self.allowed.iter().any(|(scope, h)| {
             h == host
                 && match scope {
-                    Scope::Normal => !private,
+                    Scope::Normal(store) => !nav.private && *store == nav.store,
                     Scope::Tab(l) => l == label,
                 }
         })
@@ -299,12 +313,17 @@ impl State {
         // choice; Reload retries https; anything else leaves it.
         if let Some(i) = self.shown.iter().position(|(l, _)| l == label) {
             if same_url(&self.shown[i].1, &nav.url) {
-                if nav.kind == NavKind::Link && nav.user != Some(false) {
+                // (The page before it, still there for a moment, or the one
+                // that opened this pop-up can have links there too.)
+                let pressed = nav.kind == NavKind::Link && nav.user != Some(false);
+                if pressed && nav.from_interstitial {
                     self.shown.remove(i);
-                    let scope = if nav.private {
+                    // (An agent's yes isn't the owner's.)
+                    let agent = label.starts_with(crate::state::AGENT_LABEL_PREFIX);
+                    let scope = if nav.private || agent {
                         Scope::Tab(label.to_string())
                     } else {
-                        Scope::Normal
+                        Scope::Normal(nav.store)
                     };
                     self.allow(scope, &host);
                     return Decision::Allow;
@@ -326,7 +345,7 @@ impl State {
         if url.scheme() != "http" || !enabled || !nav.get || is_exempt(&url) {
             return Decision::Allow;
         }
-        if self.is_allowed(label, nav.private, &host) {
+        if self.is_allowed(label, nav, &host) {
             return Decision::Allow;
         }
         // Did the site itself ask (or is it unknown who did)? Another page
@@ -578,15 +597,15 @@ pub fn forget(label: &str) {
     state().forget(label);
 }
 
-/// Self-tests: let `url`'s host load over http in every normal tab (as
-/// after "Continue").
+/// Self-tests: let `url`'s host load over http in every normal tab of the
+/// built-in profile (as after "Continue").
 #[cfg(debug_assertions)]
 pub fn allow_host_of(url: &str) {
     if let Some(h) = Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
     {
-        state().allow(Scope::Normal, &h.to_ascii_lowercase());
+        state().allow(Scope::Normal(None), &h.to_ascii_lowercase());
     }
 }
 
@@ -616,6 +635,25 @@ fn on_policy(app: &AppHandle, label: &str, nav: &NavCheck) -> bool {
             true
         }
     }
+}
+
+/// `webkit_probe` only: the decisions, without the app.
+#[cfg(debug_assertions)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn decide_for_probe(label: &str, nav: &NavCheck) -> Decision {
+    state().decide(label, nav, true, Instant::now())
+}
+
+/// `webkit_probe` only: see [`State::failed`].
+#[cfg(debug_assertions)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn failed_for_probe(
+    label: &str,
+    failing: Option<&str>,
+    domain: &str,
+    code: isize,
+) -> Option<(String, Reason)> {
+    state().failed(label, failing, domain, code, Instant::now())
 }
 
 /// Failure hook (main thread).
@@ -681,7 +719,9 @@ fn escape(s: &str) -> String {
 }
 
 /// The "continue over http?" page. Its Continue link is the http URL
-/// itself — [`State::decide`] recognises the click.
+/// itself — [`State::decide`] recognises the click. A page can time this one
+/// to come up under a click meant for itself: Continue takes one only after a
+/// moment without.
 pub fn interstitial_html(http: &str, reason: Reason, private: bool) -> String {
     let host = escape(&host_of(http));
     let url = escape(http);
@@ -716,7 +756,8 @@ small{{display:block;margin-top:20px;color:var(--dim);font-size:12.5px}}
 <p>Foxlite tried this site over HTTPS first, but {why}.</p>
 <p>If you continue, the page and anything you type on it travel unencrypted — others on the network can read or change them.</p>
 <div class="row"><button id="back" onclick="history.back()">Go back</button><a id="continue" href="{url}">Continue to {host} (not secure)</a></div>
-<script>if(history.length<2)document.getElementById('back').hidden=true</script>
+<script>if(history.length<2)document.getElementById('back').hidden=true;
+(()=>{{const c=document.getElementById('continue');let t;const wait=()=>{{c.style.pointerEvents='none';clearTimeout(t);t=setTimeout(()=>c.style.pointerEvents='',700)}};wait();for(const e of ['mousedown','visibilitychange'])document.addEventListener(e,ev=>{{if(ev.target!==c)wait()}},true)}})()</script>
 <small>Foxlite remembers this choice for {host} {until}. HTTPS-first can be turned off in Settings ▸ Privacy &amp; security.</small>
 </main></body></html>"#
     )
@@ -733,6 +774,15 @@ mod tests {
             get: true,
             redirect: Some(false),
             ..Default::default()
+        }
+    }
+
+    /// The interstitial's Continue.
+    fn pressed(nav: NavCheck) -> NavCheck {
+        NavCheck {
+            user: Some(true),
+            from_interstitial: true,
+            ..nav
         }
     }
 
@@ -830,7 +880,7 @@ mod tests {
             Decision::Allow
         );
         // A site the user chose http for stays http.
-        s.allow(Scope::Normal, "example.net");
+        s.allow(Scope::Normal(None), "example.net");
         assert_eq!(
             s.decide(
                 "tab-2",
@@ -866,7 +916,7 @@ mod tests {
         assert_eq!(
             s.decide(
                 "tab-1",
-                &nav("http://http.example/", NavKind::Link),
+                &pressed(nav("http://http.example/", NavKind::Link)),
                 true,
                 t
             ),
@@ -1168,7 +1218,7 @@ mod tests {
             )
             .is_some());
         assert_eq!(
-            s.decide("tab-5", &private("http://old.example/"), true, t),
+            s.decide("tab-5", &pressed(private("http://old.example/")), true, t),
             Decision::Allow
         );
         assert_eq!(
@@ -1190,7 +1240,7 @@ mod tests {
             Decision::Upgrade(_)
         ));
         // "Continue" in a normal tab: every normal tab, no private one.
-        s.allow(Scope::Normal, "plain.example");
+        s.allow(Scope::Normal(None), "plain.example");
         assert_eq!(
             s.decide(
                 "tab-2",
@@ -1202,6 +1252,71 @@ mod tests {
         );
         assert!(matches!(
             s.decide("tab-6", &private("http://plain.example/"), true, t),
+            Decision::Upgrade(_)
+        ));
+    }
+
+    #[test]
+    fn continue_belongs_to_one_profile() {
+        const WORK: Option<StoreId> = Some([1; 16]);
+        const HOME: Option<StoreId> = Some([2; 16]);
+        let t = Instant::now();
+        let of = |store, u: &str| NavCheck {
+            store,
+            ..nav(u, NavKind::Link)
+        };
+        for (own, others) in [(WORK, [HOME, None]), (None, [WORK, HOME])] {
+            let mut s = State::new();
+            s.decide("tab-1", &of(own, "http://old.example/"), true, t);
+            let error = ("NSURLErrorDomain", -1004);
+            assert!(s
+                .failed("tab-1", Some("https://old.example/"), error.0, error.1, t)
+                .is_some());
+            let go = pressed(of(own, "http://old.example/"));
+            assert_eq!(s.decide("tab-1", &go, true, t), Decision::Allow);
+            // The profile's other tabs and pop-ups; the tab itself once it
+            // slept and woke up; tabs opened after it closed.
+            s.forget("tab-1");
+            for label in ["tab-1", "tab-2", "popup-0"] {
+                assert_eq!(
+                    s.decide(label, &of(own, "http://old.example/a"), true, t),
+                    Decision::Allow,
+                    "{label}"
+                );
+            }
+            // Not another profile's, nor a private tab.
+            for store in others {
+                assert!(matches!(
+                    s.decide("tab-3", &of(store, "http://old.example/a"), true, t),
+                    Decision::Upgrade(_)
+                ));
+            }
+            let private = NavCheck {
+                private: true,
+                ..nav("http://old.example/a", NavKind::Link)
+            };
+            assert!(matches!(
+                s.decide("tab-4", &private, true, t),
+                Decision::Upgrade(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn an_agents_continue_is_its_own() {
+        let mut s = State::new();
+        let t = Instant::now();
+        let link = nav("http://old.example/", NavKind::Link);
+        s.decide("agent-1", &link, true, t);
+        let error = ("NSURLErrorDomain", -1004);
+        assert!(s
+            .failed("agent-1", Some("https://old.example/"), error.0, error.1, t)
+            .is_some());
+        let go = pressed(link.clone());
+        assert_eq!(s.decide("agent-1", &go, true, t), Decision::Allow);
+        assert_eq!(s.decide("agent-1", &link, true, t), Decision::Allow);
+        assert!(matches!(
+            s.decide("tab-1", &link, true, t),
             Decision::Upgrade(_)
         ));
     }
@@ -1220,13 +1335,21 @@ mod tests {
                 t
             )
             .is_some());
-        let mut click = nav("http://old.example/", NavKind::Link);
-        click.user = Some(false);
-        assert!(matches!(
-            s.decide("tab-1", &click, true, t),
-            Decision::Upgrade(_)
-        ));
-        assert!(s.allowed.is_empty());
+        // Nor another page's link, with a click of the owner's behind it:
+        // the opener's of this pop-up, the one that was here before.
+        for (user, own) in [(false, true), (true, false)] {
+            s.shown = vec![("tab-1".into(), "http://old.example/".into())];
+            let click = NavCheck {
+                user: Some(user),
+                from_interstitial: own,
+                ..nav("http://old.example/", NavKind::Link)
+            };
+            assert!(matches!(
+                s.decide("tab-1", &click, true, t),
+                Decision::Upgrade(_)
+            ));
+            assert!(s.allowed.is_empty());
+        }
     }
 
     #[test]

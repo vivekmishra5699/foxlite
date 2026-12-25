@@ -65,6 +65,15 @@ pub struct Tab {
     /// hidden (`layout.rs`). Not sent to the UI.
     #[serde(skip)]
     pub viewport: Option<(f64, f64)>,
+    /// `url` is a page a site made up (`url_util::made_up`): address and
+    /// title of the last real one before it (see [`Tab::lasting`]). Not sent
+    /// to the UI.
+    #[serde(skip)]
+    pub behind: Option<(String, String)>,
+    /// What the web view about to be built loads instead of `url`: the
+    /// address with the login that is in it. Not sent to the UI.
+    #[serde(skip)]
+    pub first_load: Option<String>,
 }
 
 /// Who opened an agent tab, and how it is kept apart from the owner.
@@ -98,6 +107,20 @@ impl Tab {
     /// Label of the webview hosting this tab's page.
     pub fn label(&self) -> String {
         label_for(self.id)
+    }
+
+    /// Address and title to keep this page by (session, Reopen Closed
+    /// Tab…). One a site made up can't be loaded later: then the last real
+    /// page before it, else its site's front page.
+    pub fn lasting(&self) -> Option<(String, String)> {
+        let made_up = crate::url_util::made_up(&self.url);
+        match &self.behind {
+            Some(real) if made_up => Some(real.clone()),
+            _ => {
+                let title = if made_up { "" } else { &self.title };
+                Some((crate::url_util::lasting(&self.url)?, title.to_string()))
+            }
+        }
     }
 
     /// True when the tab shows one of our bundled pages rather than the web.
@@ -445,7 +468,7 @@ impl BrowserState {
         if !tab.owners() {
             return;
         }
-        let Some(url) = crate::url_util::lasting(&tab.url) else {
+        let Some((url, _)) = tab.lasting() else {
             return;
         };
         self.recently_closed.push(ClosedTab {
@@ -680,6 +703,8 @@ mod tests {
             group: None,
             agent: None,
             viewport: None,
+            behind: None,
+            first_load: None,
         }
     }
 

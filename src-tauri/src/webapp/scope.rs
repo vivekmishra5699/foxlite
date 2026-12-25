@@ -199,7 +199,15 @@ pub fn title_bar(url: &str, start_url: &str) -> TitleBar {
     };
     // (A blob: page is shown as the origin that made it.)
     let Some((scheme, page)) = shown_host(&u.origin()) else {
-        return TitleBar::default();
+        // One without an origin (`blob:null/…`, a blank one that was written
+        // into) is nobody's: never taken for the app's own.
+        return TitleBar {
+            host: crate::url_util::made_up(url).then(|| match u.scheme() {
+                "about" => "about:blank".to_string(),
+                s => format!("{s}:"),
+            }),
+            not_secure: false,
+        };
     };
     let start = Url::parse(start_url)
         .ok()
@@ -300,6 +308,17 @@ mod tests {
     }
 
     #[test]
+    fn title_bar_names_pages_of_nobody() {
+        let t = |url: &str| title_bar(url, "https://bank.example/").host;
+        assert_eq!(t("blob:null/1-2").as_deref(), Some("blob:"));
+        assert_eq!(t("about:blank").as_deref(), Some("about:blank"));
+        assert_eq!(t("data:text/html,x").as_deref(), Some("data:"));
+        assert_eq!(t("blob:https://bank.example/1-2"), None);
+        assert_eq!(t(""), None);
+        assert_eq!(t("tauri://localhost/newtab.html"), None);
+    }
+
+    #[test]
     fn title_bar_names_every_host_but_the_apps_own() {
         let start = "https://docs.google.com/document/u/0/";
         let t = |url: &str| title_bar(url, start);
@@ -341,7 +360,6 @@ mod tests {
         );
         // Nothing (yet) / not a web page: nothing to add.
         assert_eq!(t(""), TitleBar::default());
-        assert_eq!(t("about:blank"), TitleBar::default());
         // Ports count; default ports don't.
         let local = "http://localhost:5173/";
         assert_eq!(title_bar("http://localhost:5173/a", local).host, None);

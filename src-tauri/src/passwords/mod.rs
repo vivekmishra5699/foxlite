@@ -448,10 +448,7 @@ pub fn on_message(app: &AppHandle, m: FromPage) {
                 cut(&user)
             };
             // A made-up password that was sent may be the account's now.
-            locked(&MADE).retain(|(label, _, id)| {
-                *label != m.label
-                    || with(|v| v.get(*id).map(|l| l.pass == pass)) != Some(Some(true))
-            });
+            made_was_sent(&m.label, &pass);
             let page = address(app, &m.label);
             locked(&SENT).get_or_insert_with(HashMap::new).insert(
                 m.label,
@@ -491,7 +488,7 @@ fn name_typed_before(label: &str, site: &Site) -> Option<String> {
 /// The page a tab shows, without query and fragment.
 fn address(app: &AppHandle, label: &str) -> String {
     app.get_webview(label)
-        .and_then(|v| v.url().ok())
+        .and_then(|v| crate::native::page_url(&v))
         .map(|u| u[..url::Position::AfterPath].to_string())
         .unwrap_or_default()
 }
@@ -662,7 +659,7 @@ fn fill_made(app: &AppHandle, field: Field, pass: Secret) {
                     let what = Filling::Made { id, again };
                     fill(app, field, what, String::new(), pass)
                 }
-                Err(e) => tabs::notice(app, &format!("No password filled in: {e}")),
+                Err(e) => notice(app, &field.label, &format!("No password filled in: {e}")),
             }
         }),
     );
@@ -683,7 +680,18 @@ enum Filling {
 /// Passwords made up in a tab and not sent yet: (tab, site, id).
 static MADE: Mutex<Vec<(String, Site, u64)>> = Mutex::new(Vec::new());
 
+/// Tell the owner something about the page `label`. A pop-up says it itself:
+/// it has no toolbar, and the browser window's may be behind it.
+fn notice(app: &AppHandle, label: &str, text: &str) {
+    let popup = cfg!(target_os = "macos") && label.starts_with(tabs::POPUP_PREFIX);
+    match app.get_webview(label).filter(|_| popup) {
+        Some(view) => panel::say(&view, text),
+        None => tabs::notice(app, text),
+    }
+}
+
 fn fill(app: &AppHandle, field: Field, what: Filling, user: String, pass: Secret) {
+    let label = field.label.clone();
     let not_filled = move |app: &AppHandle| {
         if let Filling::Made { id, again } = what {
             let _ = with(|v| match again {
@@ -691,7 +699,7 @@ fn fill(app: &AppHandle, field: Field, what: Filling, user: String, pass: Secret
                 false => v.delete(id),
             });
         }
-        tabs::notice(app, "The page changed — nothing was filled in");
+        notice(app, &label, "The page changed — nothing was filled in");
     };
     let Some(view) = app.get_webview(&field.label) else {
         not_filled(app);
@@ -737,7 +745,7 @@ fn fill(app: &AppHandle, field: Field, what: Filling, user: String, pass: Secret
                             made.push((field.label.clone(), field.site.clone(), id));
                         }
                         commands::changed(app);
-                        tabs::notice(app, "Strong password filled in and saved");
+                        notice(app, &field.label, "Strong password filled in and saved");
                         let page = address(app, &field.label);
                         locked(&SENT).get_or_insert_with(HashMap::new).insert(
                             field.label,
@@ -769,7 +777,7 @@ pub fn fill_from_menu(app: &AppHandle) {
     // (The page on screen, not one it is on its way to.)
     let site = page_world::shown_site(&view);
     let Some(site) = site.filter(|_| !crate::webapp::active()) else {
-        tabs::notice(app, "There's no login on this page");
+        notice(app, &label, "There's no login on this page");
         return;
     };
     let h = app.clone();
@@ -788,7 +796,7 @@ pub fn fill_from_menu(app: &AppHandle) {
                     max,
                 }) = said
                 else {
-                    tabs::notice(app, "There's no login on this page");
+                    notice(app, &label, "There's no login on this page");
                     return;
                 };
                 let field = Field {
@@ -813,7 +821,7 @@ pub fn fill_from_menu(app: &AppHandle) {
 
 fn menu_at(app: &AppHandle, field: Field, opened: Result<(), Locked>) {
     if let Err(why) = opened {
-        tabs::notice(app, &why.message());
+        notice(app, &field.label, &why.message());
         return;
     }
     let (rows, choices): (Vec<Row>, Vec<Choice>) = choices(app, &field).into_iter().unzip();
@@ -822,7 +830,7 @@ fn menu_at(app: &AppHandle, field: Field, opened: Result<(), Locked>) {
     };
     if rows.is_empty() {
         let site = field.site.name();
-        tabs::notice(app, &format!("No saved password for {site}"));
+        notice(app, &field.label, &format!("No saved password for {site}"));
         return;
     }
     let (h, at) = (app.clone(), field.at);
@@ -901,9 +909,21 @@ pub fn on_load(app: &AppHandle, label: &str, finished: bool) {
     );
 }
 
+/// The password made up in `label` isn't to be replaced by the next one if
+/// it is `pass`, which was sent: an account may have it now.
+fn made_was_sent(label: &str, pass: &Secret) {
+    locked(&MADE).retain(|(l, _, id)| {
+        l != label || with(|v| v.get(*id).map(|l| l.pass == *pass)) != Some(Some(true))
+    });
+}
+
 /// The login sent from `label` seems to have worked: save it?
 fn settle(app: &AppHandle, label: &str) {
     let sent = locked(&SENT).as_mut().and_then(|s| s.remove(label));
+    if let Some(sent) = &sent {
+        // (Also when the page never told that it was sent.)
+        made_was_sent(label, &sent.pass);
+    }
     if let Some(sent) = sent.filter(|p| p.at.elapsed() < PENDING) {
         ask_to_save(app, label.to_string(), sent);
     }
@@ -958,13 +978,13 @@ fn ask_to_save(app: &AppHandle, label: String, sent: Pending) {
             panel::ask(
                 &view,
                 question,
-                Box::new(move |answer| answered(&h, sent.site, sent.pass, answer)),
+                Box::new(move |answer| answered(&h, label, sent.site, sent.pass, answer)),
             );
         }),
     );
 }
 
-fn answered(app: &AppHandle, site: Site, pass: Secret, answer: Answer) {
+fn answered(app: &AppHandle, label: String, site: Site, pass: Secret, answer: Answer) {
     if answer == Answer::NotNow {
         return;
     }
@@ -984,7 +1004,8 @@ fn answered(app: &AppHandle, site: Site, pass: Secret, answer: Answer) {
                 .unwrap_or_else(|| Err("the saved passwords are locked".into())),
             };
             commands::changed(app);
-            tabs::notice(app, &done.unwrap_or_else(|e| format!("Not saved: {e}")));
+            let done = done.unwrap_or_else(|e| format!("Not saved: {e}"));
+            notice(app, &label, &done);
         }),
     );
 }

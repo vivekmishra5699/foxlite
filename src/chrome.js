@@ -807,8 +807,28 @@ let addressFocused = false;
 // Text the user typed and hasn't submitted: kept when focus moves away (e.g.
 // to another app to copy a link) — until the tab changes or it's submitted.
 let addressEdited = false;
+// The text was just submitted (`onNavigate`).
+let addressSent = false;
 let addressTabId = null;
 let addressUrl = null;
+
+/// At rest a host too long for the field shows its end — whose site it is —,
+/// not its start, which can read like any other site's.
+const ruler = document.createElement("canvas").getContext("2d");
+function showHostEnd() {
+  if (addressFocused) return;
+  const upTo = /^https?:\/\/[^/?#]*/i.exec(addressEl.value)?.[0] || "";
+  let left = 0;
+  if (upTo.length > 16) {
+    const s = getComputedStyle(addressEl);
+    ruler.font = `${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
+    const room = addressEl.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
+    left = Math.max(0, Math.ceil(ruler.measureText(upTo).width - room) + 8);
+    if (left <= 8) left = 0;
+  }
+  if (addressEl.scrollLeft !== left) addressEl.scrollLeft = left;
+}
+new ResizeObserver(showHostEnd).observe(addressEl);
 
 function renderAddressAndStar() {
   const active = activeTab();
@@ -826,16 +846,18 @@ function renderAddressAndStar() {
   if (active && !addressFocused && !addressEdited) {
     const url = active.url || "";
     if (addressEl.value !== url) addressEl.value = url;
+    showHostEnd();
   }
   renderSite(active);
   renderReader(active);
   renderZoom(active);
   renderProgress(active);
-  const url = active?.url || "";
-  const bookmarked = !!url && chromeData.bookmarks.some((b) => b.url === url);
+  // (A page a site made up is bookmarked as the real one before it.)
+  const star = current.star;
+  const bookmarked = !!star && chromeData.bookmarks.some((b) => b.url === star);
   setIcon(starEl, bookmarked ? "starFill" : "star");
   starEl.classList.toggle("on", bookmarked);
-  starEl.disabled = !url;
+  starEl.disabled = !star;
 
   backEl.disabled = !active?.can_back;
   forwardEl.disabled = !active?.can_forward;
@@ -1479,6 +1501,7 @@ const suggest = attachSuggest(addressEl, {
       invoke("open_url_new_tab", { url: text, typed });
     } else {
       invoke("navigate", { input: text, typed });
+      addressSent = addressFocused;
     }
     addressEl.blur();
   },
@@ -1514,6 +1537,12 @@ addressEl.addEventListener("focus", () => {
 });
 addressEl.addEventListener("blur", () => {
   addressFocused = false;
+  // The page may have gone elsewhere meanwhile, and nothing else may tell.
+  // (Not after ↵: the address it opens is on its way.)
+  if (!addressSent) renderAddressAndStar();
+  addressSent = false;
+  // (The engine scrolls a field it leaves back to its start.)
+  requestAnimationFrame(showHostEnd);
 });
 addressEl.addEventListener("input", () => {
   addressEdited = true;

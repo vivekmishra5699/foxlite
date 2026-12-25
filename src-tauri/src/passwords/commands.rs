@@ -3,6 +3,7 @@
 //! copying or exporting a password first asks for Touch ID or the login
 //! password.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -14,15 +15,18 @@ use super::site::Site;
 use super::vault::{Login, Secret};
 use super::{csv, mac, open, open_to_write, with, Locked};
 use crate::store::now_secs;
-use crate::{native, url_util};
+use crate::{native, own_pages, url_util};
 
-/// After Touch ID, the next requests within this time don't ask again.
+/// After Touch ID, the next requests for the same login within this time
+/// don't ask again: show it, then copy or change it.
 const GRACE: Duration = Duration::from_secs(60);
 /// A copied password leaves the clipboard after this.
 const CLIPBOARD_KEPT: Duration = Duration::from_secs(90);
 
 /// By both clocks: `Instant` stands still while the Mac sleeps.
-static CONFIRMED: Mutex<Option<(Instant, SystemTime)>> = Mutex::new(None);
+type When = (Instant, SystemTime);
+/// The logins (by id) the owner gave Touch ID for, and when.
+static CONFIRMED: Mutex<BTreeMap<u64, When>> = Mutex::new(BTreeMap::new());
 /// The clipboard's change count after the last password was copied.
 static COPIED: Mutex<Option<isize>> = Mutex::new(None);
 
@@ -96,8 +100,14 @@ fn is_settings(label: &str, url: &str) -> bool {
 }
 
 fn guard(webview: &Webview) -> Result<(), String> {
-    let url = webview.url().map_err(|e| e.to_string())?;
-    if is_settings(webview.label(), url.as_str()) && !crate::webapp::active() {
+    // (The page that is there, not one on its way.)
+    let url = crate::native::page_url(webview);
+    let url = url.as_ref().map_or("", |u| u.as_str());
+    // The address alone doesn't say so: `own_pages`.
+    if is_settings(webview.label(), url)
+        && own_pages::shown(webview.label()) == Some(own_pages::SETTINGS)
+        && !crate::webapp::active()
+    {
         Ok(())
     } else {
         Err("only Foxlite's settings can do this".into())
@@ -126,26 +136,31 @@ async fn answer<T: Send + 'static>(
 }
 
 /// Is what the owner did at `at` less than `GRACE` ago?
-fn lately(at: (Instant, SystemTime)) -> bool {
+fn lately(at: When) -> bool {
     // (A clock that was set back says nothing: ask.)
     at.0.elapsed() < GRACE && at.1.elapsed().is_ok_and(|t| t < GRACE)
 }
 
-/// Touch ID or the login password, unless given a moment ago.
-async fn owner(app: &AppHandle, reason: &'static str) -> Result<(), String> {
-    let at = *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner());
-    if at.is_some_and(lately) {
+/// Did the owner give Touch ID for login `id` a moment ago?
+fn given(confirmed: &mut BTreeMap<u64, When>, id: u64) -> bool {
+    confirmed.retain(|_, at| lately(*at));
+    confirmed.contains_key(&id)
+}
+
+/// Touch ID or the login password, unless given for login `id` a moment ago.
+async fn owner(app: &AppHandle, id: u64, reason: &'static str) -> Result<(), String> {
+    let confirmed = || CONFIRMED.lock().unwrap_or_else(|e| e.into_inner());
+    if given(&mut confirmed(), id) {
         return Ok(());
     }
     owner_anew(app, reason).await?;
-    let now = (Instant::now(), SystemTime::now());
-    *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    confirmed().insert(id, (Instant::now(), SystemTime::now()));
     Ok(())
 }
 
-/// Touch ID or the login password in any case: for what gives away every
-/// password at once, or for good. Looking at one a moment ago isn't a yes to
-/// that.
+/// Touch ID or the login password in any case: for what gives away or
+/// deletes every password at once, or for good. Looking at one a moment ago
+/// isn't a yes to that.
 async fn owner_anew(app: &AppHandle, reason: &'static str) -> Result<(), String> {
     let ok = answer(app, move |_, tx| {
         mac::confirm_owner(
@@ -225,7 +240,7 @@ pub async fn passwords_list(app: AppHandle, webview: Webview) -> Result<List, Cl
 #[tauri::command]
 pub async fn passwords_show(app: AppHandle, webview: Webview, id: u64) -> Result<String, String> {
     guard(&webview)?;
-    owner(&app, "show a saved password").await?;
+    owner(&app, id, "show a saved password").await?;
     // The page may have gone elsewhere while macOS asked.
     guard(&webview)?;
     with(|v| v.get(id).map(|l| l.pass.show().to_string()))
@@ -237,7 +252,7 @@ pub async fn passwords_show(app: AppHandle, webview: Webview, id: u64) -> Result
 #[tauri::command]
 pub async fn passwords_copy(app: AppHandle, webview: Webview, id: u64) -> Result<(), String> {
     guard(&webview)?;
-    owner(&app, "copy a saved password").await?;
+    owner(&app, id, "copy a saved password").await?;
     let count = answer(&app, move |_, tx| {
         let copied = with(|v| v.get(id).and_then(|l| mac::copy_secret(l.pass.show())));
         let _ = tx.send(copied.flatten());
@@ -275,7 +290,7 @@ pub async fn passwords_ask_first(app: AppHandle, webview: Webview, on: bool) -> 
 #[tauri::command]
 pub async fn passwords_restore(app: AppHandle, webview: Webview, id: u64) -> Result<(), String> {
     guard(&webview)?;
-    owner(&app, "bring back an earlier password").await?;
+    owner(&app, id, "bring back an earlier password").await?;
     write(&app, move |v| v.restore(id, now_secs())).await
 }
 
@@ -310,7 +325,7 @@ pub async fn passwords_edit(
     pass: Option<Secret>,
 ) -> Result<(), String> {
     guard(&webview)?;
-    owner(&app, "change a saved password").await?;
+    owner(&app, id, "change a saved password").await?;
     let pass = pass.filter(|p| !p.is_empty());
     write(&app, move |v| v.edit(id, user.trim(), pass, now_secs())).await
 }
@@ -324,7 +339,8 @@ pub async fn passwords_delete(app: AppHandle, webview: Webview, id: u64) -> Resu
 #[tauri::command]
 pub async fn passwords_delete_all(app: AppHandle, webview: Webview) -> Result<(), String> {
     guard(&webview)?;
-    owner(&app, "delete all saved passwords").await?;
+    owner_anew(&app, "delete all saved passwords").await?;
+    guard(&webview)?;
     write(&app, |v| v.delete_all()).await
 }
 
@@ -343,9 +359,21 @@ pub async fn passwords_ask_again(
 #[tauri::command]
 pub async fn passwords_start_over(app: AppHandle, webview: Webview) -> Result<(), String> {
     guard(&webview)?;
+    // Look once more: what couldn't be opened when the page was drawn may be
+    // a good file by now (put back from a backup, or another Foxlite's).
     answer(&app, |app, tx| {
-        let _ = tx.send(super::start_over(app));
-        changed(app);
+        open(
+            app,
+            true,
+            Box::new(move |app, opened| {
+                let _ = tx.send(match opened {
+                    Err(Locked::Unreadable) => super::start_over(app),
+                    Err(why) => Err(why.message()),
+                    Ok(()) => Ok(()),
+                });
+                changed(app);
+            }),
+        )
     })
     .await?
 }
@@ -454,6 +482,17 @@ mod tests {
         if let Some(before) = now.checked_sub(ago) {
             assert!(!lately((before, clock)));
         }
+    }
+
+    #[test]
+    fn touch_id_counts_for_that_login_only() {
+        let (now, clock) = (Instant::now(), SystemTime::now());
+        let long_ago = clock - Duration::from_secs(61);
+        let mut confirmed = BTreeMap::from([(4, (now, clock)), (5, (now, long_ago))]);
+        assert!(given(&mut confirmed, 4), "shown, now copied");
+        assert!(!given(&mut confirmed, 3), "another one asks");
+        assert!(!given(&mut confirmed, 5));
+        assert_eq!(confirmed.len(), 1, "old ones are forgotten");
     }
 
     #[test]

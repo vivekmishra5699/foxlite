@@ -182,6 +182,10 @@ pub struct AppNav {
     pub marked: bool,
     /// A server's redirect led here, whoever started the load.
     pub redirect: bool,
+    /// Into a frame of a page (or a new window), not a tab's whole page.
+    pub in_frame: bool,
+    /// Into a pop-up window.
+    pub popup: bool,
 }
 
 /// May it go ahead? Only when Foxlite did it — never because a web page
@@ -189,9 +193,10 @@ pub struct AppNav {
 /// `<iframe>`): a web page must not be able to put one of Foxlite's pages,
 /// with their access to the app, in its tab or inside itself. A redirect is
 /// always a server's doing: a new tab, a reload and a link on one of our
-/// pages can all end in one.
+/// pages can all end in one. Frames and pop-ups never show our pages.
 pub fn app_navigation_allowed(n: &AppNav) -> bool {
-    !n.redirect && (n.from_app_page || n.history || n.first_load || n.marked)
+    !(n.redirect || n.in_frame || n.popup)
+        && (n.from_app_page || n.history || n.first_load || n.marked)
 }
 
 /// Path component of `url` if (and only if) it is on the app origin. Each
@@ -235,6 +240,28 @@ pub fn without_login(url: &str) -> Cow<'_, str> {
     }
 }
 
+/// Longest host shown whole in the link preview.
+const LINK_HOST: usize = 48;
+
+/// `url` for the link preview, which leaves out the middle of what doesn't
+/// fit: no login in front of the host, and a long host loses its start,
+/// never its end (whose it is).
+pub fn shown_link(url: &str) -> Cow<'_, str> {
+    let url = without_login(url);
+    let long = Url::parse(&url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .filter(|h| h.len() > LINK_HOST);
+    match long {
+        // (Hosts of web addresses are ASCII.)
+        Some(h) if h.is_ascii() => {
+            let end = format!("…{}", &h[h.len() - (LINK_HOST - 1)..]);
+            Cow::Owned(url.replacen(&h, &end, 1))
+        }
+        _ => url,
+    }
+}
+
 /// The address that brings a tab at `url` back later (session, Reopen
 /// Closed Tab). A made-up page is gone with its tab: then its site's front
 /// page, if it is a site's.
@@ -254,7 +281,17 @@ const POPUP_WHO: usize = 32;
 /// What the title bar of a pop-up says. A pop-up has no address bar, so
 /// whose page it is always comes first; what the page calls itself follows.
 pub fn popup_title(url: &str, title: &str) -> String {
-    let who = match Url::parse(url) {
+    let who = whose(url);
+    match crate::http_auth::tame(title) {
+        t if t.is_empty() => who,
+        t => format!("{who} — {t}"),
+    }
+}
+
+/// Whose page is at `url`, in a few words of ours: where there is no address
+/// bar (pop-ups, full screen).
+pub fn whose(url: &str) -> String {
+    match Url::parse(url) {
         Ok(u) => match u.origin() {
             Origin::Tuple(scheme, host, port) => {
                 let (start, usual) = match scheme.as_str() {
@@ -278,10 +315,6 @@ pub fn popup_title(url: &str, title: &str) -> String {
             Origin::Opaque(_) => format!("{}:", u.scheme()),
         },
         Err(_) => "about:blank".to_string(),
-    };
-    match crate::http_auth::tame(title) {
-        t if t.is_empty() => who,
-        t => format!("{who} — {t}"),
     }
 }
 
@@ -448,7 +481,20 @@ mod tests {
             first_load: true,
             marked: true,
             redirect: true,
+            ..Default::default()
         }));
+        // Nor into a frame or a pop-up, however it came about.
+        for (in_frame, popup) in [(true, false), (false, true)] {
+            assert!(!app_navigation_allowed(&AppNav {
+                from_app_page: true,
+                history: true,
+                first_load: true,
+                marked: true,
+                redirect: false,
+                in_frame,
+                popup,
+            }));
+        }
         for ok in [
             AppNav {
                 from_app_page: true,
@@ -513,6 +559,25 @@ mod tests {
         ] {
             assert_eq!(w(u), u);
         }
+    }
+
+    #[test]
+    fn a_link_shows_whose_it_is() {
+        for u in [
+            "",
+            "https://a.example/x",
+            "mailto:me@a.example",
+            "about:blank",
+        ] {
+            assert_eq!(shown_link(u), u);
+        }
+        assert_eq!(
+            shown_link("https://www.bank.example%2Flogin%2Fsecure@evil.example/x"),
+            "https://evil.example/x"
+        );
+        let long = format!("https://www.bank.example.{}.evil.example/x", "a".repeat(60));
+        let shown = shown_link(&long).into_owned();
+        assert!(shown.starts_with("https://…aaa") && shown.ends_with("a.evil.example/x"));
     }
 
     #[test]

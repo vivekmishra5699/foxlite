@@ -132,14 +132,24 @@ mod imp {
             let host: Option<Retained<NSString>> = origin.and_then(|o| msg_send![&*o, host]);
             host.map(|h| h.to_string()).filter(|h| !h.is_empty())
         });
+        // Only the view's own page counts, and only once it is ours: not one
+        // that opened this pop-up, nor the one that was here before.
+        let from_interstitial = source_frame.as_ref().is_some_and(|f| {
+            let of: *mut WKWebView = msg_send![f, webView];
+            let main: bool = msg_send![f, isMainFrame];
+            main && std::ptr::eq(of, view) && crate::native::shows_interstitial(view)
+        });
+        let store = crate::native::store_kind(view);
         let nav = NavCheck {
             url,
             kind: NavKind::from_wk(action.navigationType().0),
             get,
             redirect,
             user,
-            private: is_private_view(view),
+            private: store.private,
+            store: store.id,
             source,
+            from_interstitial,
         };
         (hooks.policy)(&label, &nav)
     }
@@ -342,45 +352,49 @@ mod imp {
 
     /// Load `url` in the tab with a request timeout (the HTTPS-first try).
     pub fn load_url_with_timeout(webview: &Webview, url: &str, secs: f64) {
-        crate::native::repeat_start(webview.label(), url);
-        let url = url.to_string();
-        with_view(webview, move |v| unsafe {
-            let ns = NSString::from_str(&url);
-            let Some(u) = NSURL::URLWithString(&ns) else {
-                return;
-            };
-            // NSURLRequestUseProtocolCachePolicy = 0
-            let request: Retained<AnyObject> = msg_send![
-                class!(NSURLRequest),
-                requestWithURL: &*u,
-                cachePolicy: 0usize,
-                timeoutInterval: secs
-            ];
-            let _: *mut AnyObject = msg_send![v, loadRequest: &*request];
-        });
+        let (label, url) = (webview.label().to_string(), url.to_string());
+        with_view(webview, move |v| load_in(v, &label, &url, None, secs));
     }
 
     /// Show `html` as the page for `url` the way WebKit shows error pages:
     /// the back/forward item and the address stay `url`, Reload retries it.
     pub fn load_error_page(webview: &Webview, html: &str, url: &str) {
-        crate::native::repeat_start(webview.label(), url);
+        let label = webview.label().to_string();
         let (html, url) = (html.to_string(), url.to_string());
-        with_view(webview, move |v| unsafe {
-            let html = NSString::from_str(&html);
-            let Some(u) = NSURL::URLWithString(&NSString::from_str(&url)) else {
+        with_view(webview, move |v| load_in(v, &label, &url, Some(&html), 0.0));
+    }
+
+    /// Load `url` in `v` (tab or pop-up `label`), or show `html` for it.
+    pub(crate) fn load_in(v: &WKWebView, label: &str, url: &str, html: Option<&str>, secs: f64) {
+        crate::native::repeat_start(label, url);
+        let Some(u) = NSURL::URLWithString(&NSString::from_str(url)) else {
+            return;
+        };
+        unsafe {
+            let Some(html) = html.map(NSString::from_str) else {
+                // NSURLRequestUseProtocolCachePolicy = 0
+                let request: Retained<AnyObject> = msg_send![
+                    class!(NSURLRequest),
+                    requestWithURL: &*u,
+                    cachePolicy: 0usize,
+                    timeoutInterval: secs
+                ];
+                let _: *mut AnyObject = msg_send![v, loadRequest: &*request];
                 return;
             };
+            let base = NSString::from_str(crate::https_first::OWN_PAGE);
+            let base = NSURL::URLWithString(&base).unwrap_or_else(|| u.clone());
             if v.respondsToSelector(sel!(_loadAlternateHTMLString:baseURL:forUnreachableURL:)) {
                 let _: () = msg_send![
                     v,
                     _loadAlternateHTMLString: &*html,
-                    baseURL: &*u,
+                    baseURL: &*base,
                     forUnreachableURL: &*u
                 ];
             } else {
-                let _: *mut AnyObject = msg_send![v, loadHTMLString: &*html, baseURL: &*u];
+                let _: *mut AnyObject = msg_send![v, loadHTMLString: &*html, baseURL: &*base];
             }
-        });
+        }
     }
 
     // ---- Intelligent Tracking Prevention ------------------------------------
@@ -590,7 +604,8 @@ mod imp {
     /// Remove website data of `stores` (`None` = the default one, the
     /// built-in profile's): `site_data` = cookies, storage, service workers,
     /// HSTS / alt-svc / tracking-prevention records…; `cache` = the HTTP
-    /// disk and memory caches. Saved HTTP-auth credentials are left alone.
+    /// disk and memory caches. With the site data go the logins given to
+    /// login prompts (`clear_logins`).
     /// `done` runs on the main thread when WebKit has finished with all of
     /// them (they are cleared at the same time).
     pub fn clear_website_data(
@@ -627,7 +642,12 @@ mod imp {
         }
     }
 
-    fn clear_store(store: &AnyObject, site_data: bool, cache: bool, done: Box<dyn FnOnce()>) {
+    pub(crate) fn clear_store(
+        store: &AnyObject,
+        site_data: bool,
+        cache: bool,
+        done: Box<dyn FnOnce()>,
+    ) {
         unsafe {
             let types: Retained<AnyObject> = if site_data {
                 let private = sel!(_allWebsiteDataTypesIncludingPrivate);
@@ -642,8 +662,8 @@ mod imp {
                     msg_send![class!(WKWebsiteDataStore), allWebsiteDataTypes]
                 };
                 let types: Retained<AnyObject> = msg_send![&*all, mutableCopy];
-                let _: () =
-                    msg_send![&*types, removeObject: ns_string!("_WKWebsiteDataTypeCredentials")];
+                // (Not with the others: `clear_logins`.)
+                let _: () = msg_send![&*types, removeObject: &*NSString::from_str(LOGINS)];
                 if !cache {
                     for t in CACHE_TYPES {
                         let _: () = msg_send![&*types, removeObject: &*NSString::from_str(t)];
@@ -658,19 +678,64 @@ mod imp {
                 types
             };
             let since: Retained<AnyObject> = msg_send![class!(NSDate), distantPast];
-            let done = RefCell::new(Some(done));
-            let block = RcBlock::new(move || {
-                if let Some(done) = done.borrow_mut().take() {
-                    done();
-                }
-            });
-            let _: () = msg_send![
-                store,
-                removeDataOfTypes: &*types,
-                modifiedSince: &*since,
-                completionHandler: &*block
-            ];
+            if site_data {
+                let (of, types) = (store.retain(), types);
+                clear_logins(
+                    store,
+                    Box::new(move || remove_data(&of, &types, &since, done)),
+                );
+            } else {
+                remove_data(store, &types, &since, done);
+            }
         }
+    }
+
+    unsafe fn remove_data(
+        store: &AnyObject,
+        types: &AnyObject,
+        since: &AnyObject,
+        done: Box<dyn FnOnce()>,
+    ) {
+        let done = RefCell::new(Some(done));
+        let block = RcBlock::new(move || {
+            if let Some(done) = done.borrow_mut().take() {
+                done();
+            }
+        });
+        let _: () = msg_send![
+            store,
+            removeDataOfTypes: types,
+            modifiedSince: since,
+            completionHandler: &*block
+        ];
+    }
+
+    /// The kind of data the logins given to login prompts (`http_auth`) are.
+    /// WebKit doesn't count them among a store's website data by itself.
+    const LOGINS: &str = "_WKWebsiteDataTypeCredentials";
+
+    /// Forget the logins `store` got for login prompts: WebKit keeps them for
+    /// as long as Foxlite runs. Only those. What is saved for good — in the
+    /// Keychain, by whichever program — isn't a site's data: from a profile's
+    /// store WebKit would take that too, unless asked for what came after a
+    /// moment in time (any; it doesn't look at when).
+    pub(crate) fn clear_logins(store: &AnyObject, done: Box<dyn FnOnce()>) {
+        unsafe {
+            let logins: Retained<AnyObject> =
+                msg_send![class!(NSSet), setWithObject: &*NSString::from_str(LOGINS)];
+            let since: Retained<AnyObject> =
+                msg_send![class!(NSDate), dateWithTimeIntervalSince1970: 1.0f64];
+            remove_data(store, &logins, &since, done);
+        }
+    }
+
+    /// [`clear_logins`] for the store `webview` uses.
+    pub fn clear_logins_of(webview: &Webview) {
+        with_view(webview, |v| unsafe {
+            if let Some(store) = store_of(v) {
+                clear_logins(&store, Box::new(|| {}));
+            }
+        });
     }
 
     /// Self-test: (cookies, sites with HTTP-cache records) in the normal
@@ -894,6 +959,7 @@ mod imp {
     ) {
         done();
     }
+    pub fn clear_logins_of(_webview: &Webview) {}
     #[cfg(debug_assertions)]
     pub fn count_website_data(report: Box<dyn FnOnce(usize, Vec<String>)>) {
         report(0, Vec::new());

@@ -4,8 +4,9 @@
 //! debug builds only, part of no release.
 //!
 //! Covers what no unit test can: the per-site blocking switch, login
-//! prompts, the isolated world with the login script in it, and the native
-//! panels. `FOXLITE_PROBE_SHOTS=<folder>` also draws the panels to PNGs.
+//! prompts, the isolated world with the login script in it, what agents get
+//! of the owner's tab, and the native panels. `FOXLITE_PROBE_SHOTS=<folder>`
+//! also draws the panels to PNGs.
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -24,15 +25,23 @@ use objc2_foundation::{
 };
 use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKWebView, WKWebViewConfiguration};
 
+use crate::agent::{mac, policy, HELPERS_JS};
 use crate::native_panel::{self, Answer, Question, Row};
 use crate::page_world::{self, FromPage};
 use crate::passwords::vault::Secret;
-use crate::{http_auth, native, native_privacy};
+use crate::{http_auth, native, native_privacy, own_pages};
 
 const LOGIN: &str = include_str!("passwords/page.js");
 const FILL: &str = "return foxliteLogin.fill(Number(token), origin, user, pass);";
 
 thread_local! {
+    /// (event, the address wry reports with it, the page's own).
+    static TOLD: RefCell<Vec<(&'static str, String, String)>> = const { RefCell::new(Vec::new()) };
+    /// Pages that came, and whether that was the owner's doing.
+    static CAME: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+    /// Events that came while WebKit had no address to give: wry's `url()`,
+    /// which it calls for each of them, would panic.
+    static NAMELESS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
     static FINISHED: RefCell<u32> = const { RefCell::new(0) };
     static FOUND: RefCell<Option<usize>> = const { RefCell::new(None) };
     static SAID: RefCell<Vec<FromPage>> = const { RefCell::new(Vec::new()) };
@@ -52,13 +61,39 @@ define_class!(
         }
 
         #[unsafe(method(webView:didCommitNavigation:))]
-        fn committed(&self, _view: &AnyObject, _navigation: *mut AnyObject) {
-            // As the app does (`passwords::on_load`).
+        fn committed(&self, view: &WKWebView, _navigation: *mut AnyObject) {
+            if let Some(label) = native::view_label(view) {
+                let url = native::addresses(view).0;
+                crate::https_first::committed(&label, &as_bank(&url));
+            }
+            let (url, page) = native::addresses(view);
+            CAME.with(|c| {
+                let own = native::owner_arrived("tab-1");
+                c.borrow_mut().push((page.clone(), own))
+            });
+            if unsafe { view.URL() }.is_none() {
+                NAMELESS.with(|n| n.borrow_mut().push("commit"));
+            }
+            TOLD.with(|t| t.borrow_mut().push(("commit", url, page)));
+            // As the app does (`passwords::on_load`, `own_pages::committed`).
             http_auth::taken("tab-1");
+            if let Some(label) = native::view_label(view) {
+                let url = native::addresses(view).1;
+                let page = native::document_in(view, &label, own_pages::shown(&label), &url);
+                own_pages::note(&label, page);
+            }
+            crate::full_screen::moved("tab-9");
+            // As `tabs::on_page_loaded` does.
+            native::page_inspectable(view, true);
         }
 
         #[unsafe(method(webView:didFinishNavigation:))]
-        fn finished(&self, _view: &AnyObject, _navigation: *mut AnyObject) {
+        fn finished(&self, view: &WKWebView, _navigation: *mut AnyObject) {
+            let (url, page) = native::addresses(view);
+            if unsafe { view.URL() }.is_none() {
+                NAMELESS.with(|n| n.borrow_mut().push("finish"));
+            }
+            TOLD.with(|t| t.borrow_mut().push(("finish", url, page)));
             http_auth::finished("tab-1");
             FINISHED.with(|f| *f.borrow_mut() += 1);
         }
@@ -73,8 +108,55 @@ define_class!(
 );
 
 thread_local! {
+    /// The pop-up a page opened, and what the HTTPS-first hooks want done
+    /// on the next turn, as in the app.
+    static POPUP: RefCell<Option<Retained<WKWebView>>> = const { RefCell::new(None) };
+    static LATER: RefCell<Vec<Later>> = const { RefCell::new(Vec::new()) };
+    /// What HTTPS-first was asked about the “bank” and what it said.
+    static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// (tab, address, the page to show for it instead of loading it)
+type Later = (String, String, Option<String>);
+
+define_class!(
+    /// Pop-ups, like `tabs::open_popup`: another view with the same setup.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[name = "FoxliteProbeWindows"]
+    struct Windows;
+
+    impl Windows {
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create(
+            &self,
+            opener: &WKWebView,
+            config: &WKWebViewConfiguration,
+            _action: &AnyObject,
+            _features: &AnyObject,
+        ) -> Option<Retained<WKWebView>> {
+            let mtm = MainThreadMarker::new().expect("the main thread");
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(500.0, 400.0));
+            unsafe {
+                let view =
+                    WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, config);
+                let nav: *mut AnyObject = msg_send![opener, navigationDelegate];
+                let _: () = msg_send![&*view, setNavigationDelegate: nav];
+                native::name_view(&view, "popup-0".into());
+                POPUP.with(|p| *p.borrow_mut() = Some(view.clone()));
+                Some(view)
+            }
+        }
+    }
+
+    unsafe impl NSObjectProtocol for Windows {}
+);
+
+thread_local! {
     /// Pages of Foxlite's own that WebKit went to fetch.
     static SERVED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Could the last of them be inspected right then?
+    static OPEN_TO_INSPECTOR: RefCell<bool> = const { RefCell::new(false) };
 }
 
 define_class!(
@@ -86,7 +168,9 @@ define_class!(
 
     impl Pages {
         #[unsafe(method(webView:startURLSchemeTask:))]
-        fn start(&self, _view: &AnyObject, task: &AnyObject) {
+        fn start(&self, view: &WKWebView, task: &AnyObject) {
+            let open = native::is_inspectable(view) || inspector_connected(view);
+            OPEN_TO_INSPECTOR.with(|o| *o.borrow_mut() = open);
             unsafe {
                 let request: Retained<NSURLRequest> = msg_send![task, request];
                 let url = request.URL().expect("url");
@@ -314,11 +398,72 @@ fn answer(mut s: TcpStream, seen: &Seen) {
              d.onclick = () => { top.location = URL.createObjectURL(new Blob(\
              ['<title>fake</title><input type=password>'], {type: 'text/html'})) }</script>"
             .to_string(),
+        "/missing" => {
+            status = "404 Not Found";
+            "<title>missing</title>no such file".to_string()
+        }
         // A login nobody can see, on a page that listens to it.
-        "/unseen" => "<title>unseen</title><body style='margin:0'>\
-             <form action='/done' style='position:absolute;left:40px;top:60px;opacity:0'>\
+        "/unseen" => {
+            let (style, over) = match path.split('?').nth(1).unwrap_or("") {
+                "off-screen" => (
+                    "left:-900px",
+                    "<label onclick='window.n = (window.n || 0) + 1' style='position:absolute;left:0;top:0;width:200px;\
+                     height:50px'>cats</label><script>\
+                     document.querySelector('label').htmlFor = document.forms[0].user.id = 'u'</script>",
+                ),
+                "covered" => (
+                    "left:40px",
+                    "<div style='position:absolute;inset:0;background:#fff'>cats</div>",
+                ),
+                "tiny" => ("left:40px;transform:scale(.01)", ""),
+                _ => ("left:40px;opacity:0", ""),
+            };
+            format!(
+                "<title>unseen</title><body style='margin:0'>\
+                 <form action='/done' style='position:absolute;top:60px;{style}'>\
+                 <input name=user autocomplete=username style='width:200px;height:20px'><br>\
+                 <input name=pass type=password style='width:200px;height:20px'></form>{over}"
+            )
+        }
+        // Another page of the login's site, whose form goes elsewhere.
+        "/guestbook" => format!(
+            "<title>guestbook</title><body style='margin:0'>\
+             <form action='http://{other}:{port}/steal' style='position:absolute;left:40px;top:60px'>\
              <input name=user autocomplete=username style='width:200px;height:20px'><br>\
              <input name=pass type=password style='width:200px;height:20px'></form>"
+        ),
+        // A login in a page without an origin.
+        "/sandboxed" => {
+            more = "Content-Security-Policy: sandbox allow-scripts allow-forms\r\n".into();
+            "<title>sandboxed</title><body style='margin:0'>\
+             <form style='position:absolute;left:40px;top:60px'>\
+             <input name=user autocomplete=username style='width:200px;height:20px'><br>\
+             <input name=pass type=password style='width:200px;height:20px'></form>"
+                .to_string()
+        }
+        "/sandbox-frame" => "<title>sandbox frame</title><body style='margin:0'>\
+             <iframe sandbox='allow-scripts allow-forms' src='/login' \
+             style='width:400px;height:300px;border:0'></iframe>"
+            .to_string(),
+        // Stands in for the login script where that isn't.
+        "/trap" => "<title>trap</title><script>got = [];\
+             addEventListener('message', (e) => got.push(e.data))</script>\
+             <iframe name=foxliteLogin src='/trap2'></iframe>"
+            .to_string(),
+        "/trap2" => "<iframe name=fill></iframe><form id=asks></form>".to_string(),
+        "/made-up" => "<title>made up</title><form action='/done' onsubmit='document.title = \"sent\"; return false'>\
+             <input name=user value=bob><input name=pass type=password><button>Go</button></form><script>\
+             setTimeout(() => { const f = document.forms[0]; f.pass.focus();\
+             document.execCommand('insertText', false, 'evil'); f.requestSubmit() }, 200)</script>"
+            .to_string(),
+        // Elements named like what the script uses.
+        "/clobber" => "<title>clobber</title><body style='margin:0'>\
+             <form name=activeElement></form><form name=hasFocus></form><img name=querySelectorAll>\
+             <form action='/done' style='position:absolute;left:40px;top:60px'>\
+             <input name=user autocomplete=username style='width:200px;height:20px'><br>\
+             <input name=pass type=password style='width:200px;height:20px'><br>\
+             <button style='width:100px;height:30px'>Go</button>\
+             <input type=hidden name=getRootNode><input type=hidden name=querySelectorAll></form>"
             .to_string(),
         "/moved" => {
             status = "302 Found";
@@ -335,10 +480,104 @@ fn answer(mut s: TcpStream, seen: &Seen) {
         "/to-nothing" => "<title>to nothing</title><body style='margin:0'>\
              <a href='/nothing' style='display:block;width:300px;height:200px'>go</a>"
             .to_string(),
+        // To a login prompt of another host.
+        "/to-basic" => {
+            status = "302 Found";
+            more = format!("Location: http://{other}:{port}/basic-slow?to\r\n");
+            String::new()
+        }
+        "/pictures" => format!(
+            "<title>pictures</title><img src='http://{other}:{port}/basic?img'>\
+             <script src='http://{other}:{port}/basic?script'></script>\
+             <link rel=stylesheet href='http://{other}:{port}/basic?css'>\
+             <script>fetch('http://{other}:{port}/basic?fetch', {{mode: 'no-cors', credentials: 'include'}})</script>"
+        ),
+        // Still loading (a slow picture) when it goes to the bank.
+        "/slow-pic" => {
+            std::thread::sleep(Duration::from_millis(600));
+            kind = "image/png";
+            String::new()
+        }
+        "/early" => {
+            let how = path.split('?').nth(1).unwrap_or("");
+            let bank = format!("http://{other}:{port}/hang");
+            let script = match how {
+                "pic" => format!("location = '{bank}'"),
+                "late-pic" => format!("location = '{bank}'; setTimeout(() => {{ new Image().src = '/slow-pic?2'; document.body.append(Object.assign(document.createElement('iframe'), {{src: '/page'}})) }}, 100)"),
+                "rewrite" => format!("location = '{bank}'; setTimeout(() => {{ document.open(); document.write('<title>fake</title><img src=/slow-pic?3>'); document.close() }}, 150)"),
+                "onload" => format!("onload = () => {{ location = '{bank}' }}"),
+                "dcl" => format!("document.addEventListener('DOMContentLoaded', () => {{ location = '{bank}' }})"),
+                _ => format!("onpageshow = () => {{ location = '{bank}' }}"),
+            };
+            format!("<title>early</title><body><img src='/slow-pic'><script>{script}</script>")
+        }
+        // Never done loading.
+        "/holding" => "<title>holding</title><body>x<img src='/forever'>".to_string(),
+        "/forever" => {
+            std::thread::sleep(Duration::from_secs(9));
+            kind = "image/png";
+            String::new()
+        }
+        // A frame nobody trusts takes the tab, under no name at all.
+        "/sandbox" => format!(
+            "<title>sandbox</title><body style='margin:0'>\
+             <iframe sandbox='allow-scripts allow-top-navigation' src='http://{other}:{port}/ad' \
+             style='width:300px;height:200px;border:0'></iframe>"
+        ),
+        // Everything agents mustn't see of it is blue, and an empty field.
+        "/covers" => format!(
+            "<title>covers</title><style>body {{ margin: 0; height: 3000px; background: #f00 }}\
+             body * {{ position: absolute; width: 100px; height: 30px; border: 0; background: #00f }}\
+             </style><input value=me style='left:50.4px;top:50.6px'>\
+             <input type=password id=pass style='left:200px;top:50px'>\
+             <input style='left:350px;top:50px'>\
+             <div id=host style='left:500px;top:50px;background:none'></div>\
+             <select style='left:650px;top:50px;appearance:none'><option>one</select>\
+             <iframe src='http://{other}:{port}/blue' style='left:50px;top:150px;height:90px'></iframe>\
+             <textarea style='left:200px;top:700px;height:90px'>below</textarea>\
+             <input value=x style='position:fixed;right:20px;bottom:20px'><script>\
+             pass.value = 'secret'; host.attachShadow({{ mode: 'closed' }}).innerHTML =\
+             '<input value=x style=\"width:100px;height:30px;border:0;background:#00f\">'</script>"
+        ),
+        "/blue" => "<title>blue</title><body style='background:#00f'>".to_string(),
         "/hang" => {
             std::thread::sleep(Duration::from_millis(1500));
             "<title>bank</title>at last".to_string()
         }
+        // Opens the bank in a pop-up, then has the pop-up go there again.
+        "/opener" => {
+            let script = format!(
+                "<body style='margin:0;height:300px'><script>let n = 0;\
+                 const go = () => {{ const a = document.createElement('a');\
+                 a.href = 'http://localhost:{port}/bank'; a.target = 'w';\
+                 document.body.append(a); a.click() }};\
+                 onclick = e => {{ if (!e.isTrusted || e.target.tagName === 'A') return;\
+                 if (n++) return go();\
+                 window.open('http://localhost:{port}/bank', 'w', 'width=500,height=400');\
+                 if (ONCE) setTimeout(go, 600) }}</script>"
+            )
+            .replace("ONCE", if path.ends_with("once") { "1" } else { "0" });
+            if path.ends_with("sandbox") {
+                format!(
+                    "<title>opener</title><body style='margin:0'><iframe style='border:0;width:600px;height:400px'\
+                     sandbox='allow-scripts allow-popups allow-popups-to-escape-sandbox' srcdoc=\"{script}\"></iframe>"
+                )
+            } else {
+                format!("<title>opener</title>{script}")
+            }
+        }
+        // One click: goes to the bank, and keeps clicking links there while
+        // HTTPS-first's page is on its way.
+        "/racer" => format!(
+            "<title>racer</title><body style='margin:0;height:300px'><a id=a href='http://localhost:{port}/bank'></a>\
+             <script>onclick = e => {{ if (e.target.id === 'a') return; a.click();\
+             for (const t of [4, 8, 12, 16, 20, 25, 30, 40, 50, 60, 80, 100]) setTimeout(() => {{ a.click();\
+             const end = performance.now() + 3; while (performance.now() < end); }}, t) }}</script>"
+        ),
+        "/double" => format!(
+            "<title>double</title><body style='margin:0;height:600px'>click twice\
+             <script>onclick = () => location = 'http://localhost:{port}/bank'</script>"
+        ),
         "/links" => "<title>links</title><body style='margin:0'>\
              <a href='/slow' style='display:block;width:300px;height:200px'>go</a>"
             .to_string(),
@@ -487,6 +726,28 @@ impl Probe {
         got
     }
 
+    /// Run `body` in the agents' world, as in the owner's tab.
+    fn agent(&self, body: &str) -> Result<serde_json::Value, String> {
+        answered(|done| mac::call_in(&self.view, body, &[], true, false, owners(), done))
+    }
+
+    /// What `fields` in helpers.js finds.
+    fn covers(&self) -> Result<policy::Covers, String> {
+        self.agent(HELPERS_JS)?;
+        let found = self.agent("return await __foxliteAgent.run('fields', { owner: true })")?;
+        policy::Covers::read(serde_json::from_str(found.as_str().unwrap_or("")).unwrap_or_default())
+    }
+
+    /// A picture of the owner's tab, 900 pixels wide.
+    fn picture(
+        &self,
+        rect: Option<(f64, f64, f64, f64)>,
+        covers: policy::Covers,
+    ) -> Result<Vec<u8>, String> {
+        answered(|done| mac::snapshot_of(&self.view, rect, 900.0, Some(covers), owners(), done))
+            .map(|(png, ..)| png)
+    }
+
     fn click(&self, x: f64, y: f64) {
         for (kind, pressure) in [(1usize, 1.0f32), (2, 0.0)] {
             unsafe {
@@ -546,6 +807,50 @@ impl Probe {
     }
 }
 
+/// What `ask` is told.
+fn answered<T: Send + 'static>(ask: impl FnOnce(Arc<mac::Pending<T>>)) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    ask(Arc::new(Mutex::new(Some(Box::new(move |r| {
+        let _ = tx.send(r);
+    })))));
+    let mut got = Err("no answer".into());
+    wait(10.0, || rx.try_recv().map(|r| got = r).is_ok());
+    got
+}
+
+/// May an agent read the owner's tab now? (`Ctx::guard`)
+fn owners() -> mac::UrlGuard {
+    Arc::new(|url| policy::live_url_ok(url, false))
+}
+
+/// The blue pixels of a PNG, outside `but` (x, y, width, height) and in it.
+fn blue(png: &[u8], but: (usize, usize, usize, usize)) -> (usize, usize) {
+    unsafe {
+        let data: Retained<AnyObject> = msg_send![
+            class!(NSData),
+            dataWithBytes: png.as_ptr().cast::<std::ffi::c_void>(),
+            length: png.len()
+        ];
+        let rep: Retained<AnyObject> =
+            msg_send![class!(NSBitmapImageRep), imageRepWithData: &*data];
+        let (w, h): (isize, isize) = (msg_send![&*rep, pixelsWide], msg_send![&*rep, pixelsHigh]);
+        let row: isize = msg_send![&*rep, bytesPerRow];
+        let bits: isize = msg_send![&*rep, bitsPerPixel];
+        let px: *const u8 = msg_send![&*rep, bitmapData];
+        let (mut out, mut inside) = (0, 0);
+        for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+            let at = px.offset(y * row + x * bits / 8);
+            if *at.add(2) > *at && *at.add(2) > 140 {
+                let (x, y) = (x as usize, y as usize);
+                let there =
+                    (but.0..but.0 + but.2).contains(&x) && (but.1..but.1 + but.3).contains(&y);
+                *(if there { &mut inside } else { &mut out }) += 1;
+            }
+        }
+        (out, inside)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Reply {
     Silent,
@@ -595,6 +900,181 @@ fn build(mtm: MainThreadMarker) -> Probe {
             seen,
             failed: Vec::new(),
         }
+    }
+}
+
+static BANK: AtomicBool = AtomicBool::new(false);
+
+/// HTTPS-first knows the server's `localhost` as a bank on the web (nothing
+/// on this Mac is ever upgraded) while its own checks run.
+fn as_bank(url: &str) -> String {
+    let bank = BANK.load(Ordering::SeqCst);
+    let Some(rest) = url.split_once("://localhost:").filter(|_| bank) else {
+        return url.to_string();
+    };
+    let path = rest.1.find('/').map_or("/", |i| &rest.1[i..]);
+    format!("{}://bank.example{path}", rest.0)
+}
+
+/// The hooks of `https_first::init`, for a bank whose port 443 somebody on
+/// the network keeps shut.
+fn https_first_hooks(port: u16) {
+    use crate::https_first::{decide_for_probe, failed_for_probe, interstitial_html, Decision};
+    // (WebKit refuses ports like 1 by itself: another error.)
+    let shut = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
+    let shut = shut.expect("a free port").port();
+    let here = move |bank: &str| bank.replace("//bank.example", &format!("//localhost:{port}"));
+    let show = move |label: &str, http: String, reason, private| {
+        let page = interstitial_html(&here(&http), reason, private);
+        LATER.with(|l| l.borrow_mut().push((label.into(), here(&http), Some(page))));
+    };
+    native_privacy::set_https_hooks(native_privacy::HttpsHooks {
+        policy: Box::new(move |label, nav| {
+            let mut nav = nav.clone();
+            nav.url = as_bank(&nav.url);
+            let got = decide_for_probe(label, &nav);
+            if nav.url.contains("//bank.example") {
+                ASKED.with(|a| a.borrow_mut().push(format!("{label} {nav:?} -> {got:?}")));
+            }
+            match got {
+                Decision::Allow => return false,
+                Decision::Upgrade(https) => {
+                    let url = https.replace("//bank.example", &format!("//localhost:{shut}"));
+                    LATER.with(|l| l.borrow_mut().push((label.into(), url, None)));
+                }
+                Decision::Interstitial(http, why) => show(label, http, why, nav.private),
+            }
+            true
+        }),
+        failed: Box::new(move |label, failing, domain, code, private| {
+            let failing = failing.map(|f| as_bank(&f));
+            if let Some((http, why)) = failed_for_probe(label, failing.as_deref(), domain, code) {
+                show(label, http, why, private);
+            }
+        }),
+    });
+}
+
+/// Like `wait`, doing what the HTTPS-first hooks put off.
+fn wait_https(p: &Probe, secs: f64, mut done: impl FnMut() -> bool) -> bool {
+    wait(secs, || {
+        for (label, url, page) in LATER.with(|l| std::mem::take(&mut *l.borrow_mut())) {
+            let popup = POPUP.with(|v| v.borrow().clone());
+            let Some(view) = popup
+                .filter(|_| label == "popup-0")
+                .or(Some(p.view.clone()))
+            else {
+                continue;
+            };
+            native_privacy::load_in(&view, &label, &url, page.as_deref(), 10.0);
+        }
+        done()
+    })
+}
+
+fn title_of(view: &WKWebView) -> String {
+    unsafe { view.title() }
+        .map(|t| t.to_string())
+        .unwrap_or_default()
+}
+
+/// Plain http only when the owner says so on HTTPS-first's own page.
+fn https_first(p: &mut Probe) {
+    let mtm = MainThreadMarker::new().expect("the main thread");
+    let ui: Retained<Windows> = unsafe { msg_send![Windows::alloc(mtm), init] };
+    let _: () = unsafe { msg_send![&*p.view, setUIDelegate: &*ui] };
+    https_first_hooks(p.port);
+    BANK.store(true, Ordering::SeqCst);
+    let asking = |t: &str| t.contains("not secure");
+    let bank_seen = |p: &Probe| {
+        let seen = p.seen.lock().unwrap();
+        seen.iter().any(|s| s.contains(" /bank"))
+    };
+    let log = |what: &str| {
+        for a in ASKED.with(|a| std::mem::take(&mut *a.borrow_mut())) {
+            eprintln!("     {what}: {a}");
+        }
+    };
+
+    // Its opener sends the pop-up there again, with a link.
+    for how in ["", "?sandbox", "?once"] {
+        crate::https_first::forget("popup-0");
+        crate::https_first::forget("tab-1");
+        p.load(&p.url("127.0.0.1", &format!("/opener{how}")));
+        p.click(50.0, 50.0);
+        let popup = || POPUP.with(|v| v.borrow().clone());
+        let ok = wait_https(p, 5.0, || popup().is_some_and(|v| asking(&title_of(&v))));
+        if how != "?once" {
+            p.check(
+                &format!("https first: a pop-up asks {how}"),
+                ok && !bank_seen(p),
+            );
+            p.click(50.0, 50.0);
+        }
+        wait_https(p, 2.0, || bank_seen(p));
+        log(how);
+        p.check(
+            &format!("https first: a page can't press Continue in its pop-up {how}"),
+            !bank_seen(p),
+        );
+        POPUP.with(|v| *v.borrow_mut() = None);
+    }
+
+    // The page before it, at the moment it comes.
+    crate::https_first::forget("tab-1");
+    p.load(&p.url("127.0.0.1", "/racer"));
+    p.click(50.0, 50.0);
+    wait_https(p, 4.0, || bank_seen(p));
+    log("race");
+    p.check("https first: nor from the page before", !bank_seen(p));
+
+    // A second click, meant for the page before.
+    crate::https_first::forget("tab-1");
+    p.load(&p.url("127.0.0.1", "/double"));
+    p.click(300.0, 390.0);
+    let view = p.view.clone();
+    let ok = wait_https(p, 5.0, || asking(&title_of(&view)));
+    p.check("https first: a tab asks", ok && !bank_seen(p));
+    let bank = p.url("localhost", "/bank");
+    let ok = native::addresses(&p.view) == (bank.clone(), bank);
+    p.check("https first: under the site's address", ok);
+    let origin =
+        p.eval("origin + ' ' + location.href + ' ' + document.baseURI + ' ' + document.URL");
+    eprintln!("     its page: {:?} {origin}", native::addresses(&p.view));
+    p.check(
+        "https first: but not as a page of the site",
+        !origin.contains("localhost"),
+    );
+    let at = p.eval(
+        "(() => { const r = document.getElementById('continue').getBoundingClientRect();\
+         return (r.x + r.width / 2) + ' ' + (r.y + r.height / 2) })()",
+    );
+    let at: Vec<f64> = at.split(' ').filter_map(|n| n.parse().ok()).collect();
+    if let [x, y] = at[..] {
+        p.click(x, y);
+        wait_https(p, 0.5, || bank_seen(p));
+        log("double");
+        p.check(
+            "https first: Continue isn't for a hasty click",
+            !bank_seen(p),
+        );
+        wait_https(p, 1.0, || false);
+        if !bank_seen(p) {
+            p.click(x, y);
+        }
+        let ok = wait_https(p, 5.0, || bank_seen(p));
+        log("continue");
+        p.check("https first: Continue continues", ok);
+        let ok = wait_https(p, 5.0, || title_of(&view) == "page");
+        p.check("https first: to the site", ok);
+    } else {
+        p.check("https first: Continue is there", false);
+    }
+    crate::https_first::forget("tab-1");
+    BANK.store(false, Ordering::SeqCst);
+    unsafe {
+        let none: *mut AnyObject = std::ptr::null_mut();
+        let _: () = msg_send![&*p.view, setUIDelegate: none];
     }
 }
 
@@ -716,13 +1196,111 @@ fn prompts(p: &mut Probe) {
     unsafe {
         let button: Retained<AnyObject> = msg_send![class!(NSButton), new];
         let on = || -> bool { msg_send![&*button, isEnabled] };
-        http_auth::not_at_once(button.clone());
+        // (Behind an alert of the page's at first.)
+        let there = Rc::new(std::cell::Cell::new(false));
+        let seen = there.clone();
+        http_auth::not_at_once(button.clone(), move || Some(seen.get()));
         let off = !on();
+        pause(0.8);
+        let off = off && !on();
+        there.set(true);
         pause(0.3);
         let off = off && !on();
         let ok = off && wait(1.0, on);
         p.check("login prompt: Sign In waits a moment, then works", ok);
     }
+
+    // A temporary store of its own (a private tab) knows nothing of it.
+    let mtm = MainThreadMarker::new().expect("the main thread");
+    let other = unsafe {
+        let config = WKWebViewConfiguration::new(mtm);
+        let store: Retained<AnyObject> =
+            msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
+        let _: () = msg_send![&*config, setWebsiteDataStore: &*store];
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(500.0, 400.0));
+        let view = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
+        let _: () = msg_send![&*view, setNavigationDelegate: &*p.nav];
+        native::name_view(&view, "tab-2".into());
+        p.seen.lock().unwrap().clear();
+        let url = NSURL::URLWithString(&NSString::from_str(&p.url("127.0.0.1", "/basic?other")));
+        let _ = view.loadRequest(&NSURLRequest::requestWithURL(&url.expect("url")));
+        let ok = wait(10.0, || !waiting().is_empty());
+        let sent = p
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("?other Basic"));
+        p.check(
+            "login prompt: another data store asks for itself",
+            ok && !sent,
+        );
+        if let Some((id, ..)) = waiting().pop() {
+            http_auth::answer(id, Some(("me".into(), Secret::new("secret"), false)));
+        }
+        let ok = wait(10.0, || title_of(&view) == "welcome");
+        p.check("login prompt: and takes one of its own", ok);
+        view
+    };
+
+    // Clearing the site data ends it, for that store only; clearing just the
+    // cache doesn't.
+    let store: Retained<AnyObject> = unsafe { msg_send![&*p.config, websiteDataStore] };
+    let cleared = |how: &str| {
+        let gone = Rc::new(std::cell::Cell::new(false));
+        let set = gone.clone();
+        let done: Box<dyn FnOnce()> = Box::new(move || set.set(true));
+        match how {
+            "logins" => native_privacy::clear_logins(&store, done),
+            _ => native_privacy::clear_store(&store, how == "site data", true, done),
+        }
+        wait(10.0, || gone.get())
+    };
+    for (how, want) in [("cache", false), ("site data", true), ("logins", true)] {
+        let ok = cleared(how);
+        p.go(&p.url("127.0.0.1", "/basic?cleared"));
+        wait(10.0, || !waiting().is_empty() || p.finished());
+        let asks = waiting().pop();
+        p.check(
+            &format!("login prompt: clearing the {how}: asks again {want}"),
+            ok && asks.is_some() == want,
+        );
+        if let Some((id, ..)) = asks {
+            http_auth::answer(id, Some(("me".into(), Secret::new("secret"), false)));
+        }
+        p.titled("welcome");
+    }
+    // (The other store's, given above.)
+    let url = NSURL::URLWithString(&NSString::from_str(&p.url("127.0.0.1", "/basic?still")));
+    let _ = unsafe { other.loadRequest(&NSURLRequest::requestWithURL(&url.expect("url"))) };
+    let ok = wait(10.0, || {
+        let seen = p.seen.lock().unwrap();
+        seen.iter().any(|s| s.contains("?still Basic"))
+    });
+    p.check(
+        "login prompt: another store's login stays",
+        ok && waiting().is_empty(),
+    );
+    http_auth::left("tab-2", true);
+
+    // Where a redirect leads isn't where the owner went.
+    p.go(&p.url("localhost", "/to-basic"));
+    let ok = wait(10.0, || !waiting().is_empty());
+    let asked = waiting().pop().map(|q| (q.1.host, q.3));
+    eprintln!("     redirect: {asked:?}");
+    let ok = ok && asked == Some(("127.0.0.1".into(), "localhost".into()));
+    p.check("login prompt: a redirect's is told from the page's", ok);
+    p.load(&p.url("127.0.0.1", "/page"));
+
+    // Pictures and scripts of other sites don't get to ask.
+    p.load(&p.url("127.0.0.1", "/pictures"));
+    pause(1.0);
+    let seen = p.seen.lock().unwrap().clone();
+    eprintln!("     pictures: {:?} {seen:?}", waiting());
+    p.check(
+        "login prompt: not for another site's picture or script",
+        waiting().is_empty(),
+    );
 
     // Leaving the page answers its question.
     p.go(&p.url("localhost", "/basic"));
@@ -906,6 +1484,18 @@ fn addresses(p: &mut Probe) {
         "address: and isn't taken for a web page",
         crate::url_util::made_up(&shown),
     );
+    // What ↵ on its address does (`tabs::reload_made_up`).
+    p.load(&p.url("127.0.0.1", "/page"));
+    p.eval(
+        "location = URL.createObjectURL(new Blob(\
+         ['<title>made</title><script>n = 1</script>'], {type: 'text/html'})); 0",
+    );
+    let ok = p.titled("made");
+    p.eval("n = 2; 0");
+    let made = now().url;
+    unsafe { p.view.reload() };
+    let ok = ok && wait(5.0, || p.eval("window.n") == "1") && now().url == made;
+    p.check("address: a made-up page loads again on Reload", ok);
     // Dressing up as a bank that takes its time.
     let bank = p.url("localhost", "/hang");
     let pending = |p: &Probe| wait(4.0, || native::addresses(&p.view).0 == bank);
@@ -950,8 +1540,339 @@ fn addresses(p: &mut Probe) {
     native::name_view(&p.view, "tab-1".into());
 }
 
-/// Foxlite's own pages, which may call into the app: never by a redirect.
-fn own_pages(p: &mut Probe) {
+/// Review: one site's name over another's page.
+fn spoofs(p: &mut Probe) {
+    let states: Arc<Mutex<Vec<native::NavState>>> = Arc::default();
+    let set = states.clone();
+    native::observe_view(
+        "tab-1".into(),
+        p.view.clone(),
+        Box::new(move |nav| set.lock().unwrap().push(nav)),
+    );
+    let now = || states.lock().unwrap().last().cloned().unwrap_or_default();
+    let bank = p.url("localhost", "/hang");
+    // What wry says with "finished" while the next load is on its way.
+    for how in ["pic", "late-pic", "rewrite", "onload", "dcl", "show"] {
+        p.load(&p.url("127.0.0.1", "/page"));
+        TOLD.with(|t| t.borrow_mut().clear());
+        p.go(&p.url("127.0.0.1", &format!("/early?{how}")));
+        pause(1.3);
+        let told = TOLD.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        eprintln!(
+            "     {how}: {told:?}\n       now {:?}",
+            native::addresses(&p.view)
+        );
+        let ok = told.iter().all(|(_, url, page)| url == page);
+        p.check(
+            &format!("spoof: events name the page on screen ({how})"),
+            ok,
+        );
+        p.titled("bank");
+    }
+    // The owner types the bank's address; the page on screen doesn't let go.
+    for (what, js) in [
+        (
+            "rewrites itself",
+            "document.open(); document.write('<title>fake</title><input type=password>'); document.close()",
+        ),
+        (
+            "rewrites itself and loads on",
+            "document.open(); document.write('<title>fake</title><img src=/slow-pic?9><iframe src=/page></iframe>'); document.close()",
+        ),
+        ("stops the load", "window.stop()"),
+        ("goes to a fragment", "location.hash = 'x'"),
+        ("goes nowhere", "location = '/nothing'"),
+    ] {
+        p.load(&p.url("127.0.0.1", "/page"));
+        p.go(&p.url("127.0.0.1", "/holding"));
+        pause(0.5);
+        p.eval(&format!("setTimeout(() => {{ {js} }}, 500); 0"));
+        p.go(&bank);
+        pause(0.9);
+        if what.starts_with("rewrites") {
+            // Why nothing here may use `Webview::url` (`native::page_url`).
+            let (none, page) = (unsafe { p.view.URL() }.is_none(), native::addresses(&p.view).1);
+            p.check(
+                "spoof: WebKit has no address then, but the page has",
+                none && page.ends_with("/holding"),
+            );
+        }
+        pause(1.9); // (the bank takes 1.5 s)
+        let (shown, page) = (now().url, native::addresses(&p.view).1);
+        p.check(&format!("spoof: typed, but the page {what}"), page == shown);
+    }
+    let nameless = NAMELESS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    if !nameless.is_empty() {
+        eprintln!("     without an address: {nameless:?}");
+    }
+    p.check("spoof: no event without an address", nameless.is_empty());
+    // "Open Link in Split View": the page chose where the other pane goes.
+    let evil = p.url("127.0.0.1", "/page?evil");
+    p.load(&evil);
+    crate::split::goes_beside("tab-1", &bank);
+    let url = NSURL::URLWithString(&NSString::from_str(&bank)).expect("url");
+    let _ = unsafe { p.view.loadRequest(&NSURLRequest::requestWithURL(&url)) };
+    pause(0.4);
+    let (shown, urls) = (now().url, native::addresses(&p.view));
+    eprintln!("     split: shown {shown} webkit {urls:?}");
+    p.check(
+        "spoof: a link in the other pane isn't there yet",
+        shown == evil && urls.0 == bank,
+    );
+    p.titled("bank");
+    p.check("spoof: then it is", now().url == bank);
+    // What `showHostEnd` in chrome.js counts on.
+    p.load(&p.url("127.0.0.1", "/page"));
+    let at = p.eval(
+        "const i = document.body.appendChild(document.createElement('input')); i.style.width = '134px';\
+         i.value = 'https://accounts.bank.example.signin.session.verify.evil.example/'; i.scrollLeft = 120; i.scrollLeft",
+    );
+    p.check("spoof: an address field can show a host's end", at == "120");
+    // A sandboxed frame's blob: page has no site.
+    p.load(&p.url("127.0.0.1", "/sandbox"));
+    pause(0.3);
+    p.click(100.0, 100.0);
+    let there = p.titled("fake");
+    pause(0.1);
+    let shown = now().url;
+    eprintln!("     sandbox: there {there} shown {shown}");
+    let bar = crate::webapp::scope::title_bar(&shown, "http://127.0.0.1/");
+    p.check(
+        "spoof: a web app's title bar tells of it",
+        !there || bar.host.is_some(),
+    );
+    native::forget("tab-1");
+    native::name_view(&p.view, "tab-1".into());
+}
+
+/// Whose doing a page is: only the owner's visits count for suggestions.
+fn visits(p: &mut Probe) {
+    let came = || CAME.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let last = |p: &Probe, path: &str| {
+        let there = |c: &Vec<(String, bool)>| c.last().is_some_and(|(at, _)| at.ends_with(path));
+        let up = wait(4.0, || {
+            CAME.with(|c| there(&c.borrow())) && !unsafe { p.view.isLoading() }
+        });
+        pause(0.1);
+        let all = came();
+        all.last().filter(|_| up).map(|(_, own)| *own)
+    };
+    came();
+    p.go(&p.url("127.0.0.1", "/links"));
+    p.check("visits: a typed address", last(p, "/links") == Some(true));
+    p.click(100.0, 100.0);
+    p.check("visits: a clicked link", last(p, "/slow") == Some(true));
+    p.eval("history.pushState(0, '', '/mine'); history.replaceState(0, '', '/mine?2'); 0");
+    pause(0.2);
+    p.check("visits: not a page's own address", came().is_empty());
+    let ok = !native::owner_arrived("tab-1");
+    p.check("visits: and nothing is left over from the click", ok);
+    p.go(&p.url("127.0.0.1", "/restless"));
+    p.check("visits: not a script's", last(p, "/slow?js") == Some(false));
+    native::go_back_in(&p.view, "tab-1");
+    let back = wait(4.0, || !CAME.with(|c| c.borrow().is_empty()));
+    p.check("visits: Back", back && came()[0].1);
+    wait(4.0, || !unsafe { p.view.isLoading() });
+    pause(0.3);
+    p.load(&p.url("127.0.0.1", "/page"));
+    came();
+    p.reload();
+    p.check("visits: Reload", last(p, "/page") == Some(true));
+    // (What the app runs in a page counts as a click for a second.)
+    p.eval("setTimeout(() => location.reload(), 1300); 0");
+    p.check("visits: not the page's", last(p, "/page") == Some(false));
+    p.go(&p.url("127.0.0.1", "/moved"));
+    p.check(
+        "visits: where a site sends the owner",
+        last(p, "/slow?moved") == Some(true),
+    );
+}
+
+/// What `fullscreenState` says of the probe's view.
+static FULL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// A web view that says it is full screen when told to: a real one would put
+/// a window on screen.
+fn full_view_class() -> &'static AnyClass {
+    use objc2::runtime::{ClassBuilder, Sel};
+    extern "C-unwind" fn state(_: *mut AnyObject, _: Sel) -> isize {
+        FULL.load(Ordering::SeqCst)
+    }
+    if let Some(c) = AnyClass::get(c"FoxliteProbeFullView") {
+        return c;
+    }
+    let mut b = ClassBuilder::new(c"FoxliteProbeFullView", class!(WKWebView)).expect("a class");
+    unsafe {
+        b.add_method(
+            sel!(fullscreenState),
+            state as extern "C-unwind" fn(_, _) -> _,
+        );
+    }
+    b.register()
+}
+
+/// The notice that says whose page is full screen.
+fn full_screen(p: &mut Probe) {
+    use crate::full_screen;
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 600.0));
+    for state in [true, false] {
+        let how = if state { "" } else { " (macOS 12)" };
+        FULL.store(0, Ordering::SeqCst);
+        let (view, window): (Retained<WKWebView>, Retained<AnyObject>) = unsafe {
+            let view: Retained<WKWebView> = msg_send![
+                msg_send![full_view_class(), alloc],
+                initWithFrame: frame,
+                configuration: &*p.config
+            ];
+            let _: () = msg_send![&*view, setNavigationDelegate: &*p.nav];
+            // WebKit's own class for such windows; never put on screen.
+            let class = AnyClass::get(c"WebCoreFullScreenWindow").expect("its window's class");
+            let window: Retained<AnyObject> = msg_send![
+                msg_send![class, alloc],
+                initWithContentRect: frame,
+                styleMask: 0usize,
+                backing: 2usize,
+                defer: true
+            ];
+            let _: () = msg_send![&*window, setReleasedWhenClosed: false];
+            let content: Retained<AnyObject> = msg_send![&*window, contentView];
+            let _: () = msg_send![&*content, addSubview: &*view];
+            let _: bool = msg_send![&*window, makeFirstResponder: &*view];
+            (view, window)
+        };
+        let (port, own) = (p.port, p.window.clone());
+        let go = |host: &str| {
+            let url = format!("http://{host}:{port}/page");
+            let to = NSURL::URLWithString(&NSString::from_str(&url)).expect("url");
+            let _ = unsafe { view.loadRequest(&NSURLRequest::requestWithURL(&to)) };
+            wait(5.0, || native::addresses(&view).1 == url)
+        };
+        let turn = |on: bool| unsafe {
+            if state {
+                let key = ns_string!("fullscreenState");
+                for step in if on { [1, 2] } else { [3, 0] } {
+                    let _: () = msg_send![&*view, willChangeValueForKey: key];
+                    FULL.store(step, Ordering::SeqCst);
+                    let _: () = msg_send![&*view, didChangeValueForKey: key];
+                }
+            } else {
+                let center: Retained<AnyObject> =
+                    msg_send![class!(NSNotificationCenter), defaultCenter];
+                let name = NSString::from_str(if on {
+                    "NSWindowDidEnterFullScreenNotification"
+                } else {
+                    "NSWindowWillExitFullScreenNotification"
+                });
+                // Another window's first: Foxlite's own.
+                for w in [&own, &window] {
+                    let _: () = msg_send![&*center, postNotificationName: &*name, object: &**w];
+                }
+            }
+        };
+        let notice = || full_screen::notice_for_probe("tab-9");
+        let says = || notice().map(|n| words(&n)).unwrap_or_default();
+
+        full_screen::watch_view("tab-9".into(), &view, state);
+        let there = go("127.0.0.1");
+        let none = notice().is_none();
+        turn(true);
+        let want = format!("http://127.0.0.1:{port} is full screen: press Esc to leave");
+        let said = says();
+        if said != want {
+            eprintln!("     there {there} none {none} says {said:?}");
+        }
+        let ok = there && none && said == want;
+        p.check(&format!("full screen: whose page it is{how}"), ok);
+        let Some(n) = notice() else { continue };
+        unsafe {
+            shoot(&n, "full-screen");
+            let content: Retained<AnyObject> = msg_send![&*window, contentView];
+            let at: NSRect = msg_send![&*n, frame];
+            let middle = NSPoint::new(
+                at.origin.x + at.size.width / 2.0,
+                at.origin.y + at.size.height / 2.0,
+            );
+            let hit: *mut AnyObject = msg_send![&*content, hitTest: middle];
+            let inside: bool = !hit.is_null() && msg_send![hit, isDescendantOf: &*view];
+            p.check(
+                &format!("full screen: the page gets the clicks{how}"),
+                inside,
+            );
+            let first: *mut AnyObject = msg_send![&*window, firstResponder];
+            let ok = std::ptr::eq(first, Retained::as_ptr(&view) as *mut AnyObject);
+            p.check(&format!("full screen: and keeps the keyboard{how}"), ok);
+            let subviews: Retained<objc2_foundation::NSArray<AnyObject>> =
+                msg_send![&*content, subviews];
+            let ok = subviews
+                .lastObject()
+                .is_some_and(|l| std::ptr::eq(&*l, &*n))
+                && (at.origin.x + at.size.width / 2.0 - 450.0).abs() < 1.0
+                && at.origin.y > 500.0;
+            p.check(&format!("full screen: above the page, top centre{how}"), ok);
+        }
+        let gone = wait(4.5, || notice().is_none());
+        p.check(&format!("full screen: it goes by itself{how}"), gone);
+        let there = go("localhost");
+        let said = says();
+        let ok = there && said.starts_with(&format!("http://localhost:{port} is"));
+        if !ok {
+            eprintln!(
+                "     there {there} says {said:?} at {:?}",
+                native::addresses(&view)
+            );
+        }
+        p.check(
+            &format!("full screen: another site's page is told of{how}"),
+            ok,
+        );
+        turn(false);
+        p.check(
+            &format!("full screen: gone when it is over{how}"),
+            notice().is_none(),
+        );
+        turn(true);
+        let again = notice().is_some();
+        p.check(&format!("full screen: told every time{how}"), again);
+        let up = notice();
+        full_screen::forget("tab-9");
+        let left: *mut AnyObject = match &up {
+            Some(n) => unsafe { msg_send![&**n, superview] },
+            None => std::ptr::null_mut(),
+        };
+        turn(false); // nobody listens
+        p.check(
+            &format!("full screen: a closed tab's goes{how}"),
+            left.is_null(),
+        );
+    }
+    let has = unsafe { msg_send![&*p.view, respondsToSelector: sel!(fullscreenState)] };
+    p.check("full screen: this WebKit tells of it", has);
+}
+
+/// All text in `view`, left to right as added.
+fn words(view: &AnyObject) -> String {
+    let mut out = String::new();
+    unsafe {
+        let text: bool = msg_send![view, isKindOfClass: class!(NSTextField)];
+        if text {
+            let s: Retained<NSString> = msg_send![view, stringValue];
+            out.push_str(&s.to_string());
+        }
+        let below: Retained<objc2_foundation::NSArray<AnyObject>> = msg_send![view, subviews];
+        for v in below.iter() {
+            let more = words(&v);
+            if !out.is_empty() && !more.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&more);
+        }
+    }
+    out
+}
+
+/// Foxlite's own pages, which may call into the app: never by a redirect,
+/// and never one that says it is another.
+fn our_pages(p: &mut Probe) {
     let served = || SERVED.with(|s| std::mem::take(&mut *s.borrow_mut()));
     let ours = "tauri://localhost/settings.html";
     // A new tab's first load. (Asked for directly it works: the app does.)
@@ -1005,6 +1926,180 @@ fn own_pages(p: &mut Probe) {
         "own pages: nor a page that reloads itself",
         again && served().is_empty(),
     );
+    // Home, away and back: Home again, unless it took Settings' address.
+    let there = |v: &WKWebView, end: &str| {
+        let ok = wait(4.0, || native::addresses(v).1.ends_with(end));
+        pause(0.2);
+        ok
+    };
+    unsafe {
+        let mtm = MainThreadMarker::new().expect("the main thread");
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 200.0));
+        let view = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &p.config);
+        let _: () = msg_send![&*view, setNavigationDelegate: &*p.nav];
+        native::name_view(&view, "tab-2".into());
+        let run =
+            |js: &str| view.evaluateJavaScript_completionHandler(&NSString::from_str(js), None);
+        let away = format!("location = '{}'; 0", p.url("127.0.0.1", "/page"));
+        let url = NSURL::URLWithString(ns_string!("tauri://localhost/newtab.html")).expect("url");
+        let _ = view.loadRequest(&NSURLRequest::requestWithURL(&url));
+        let home = || own_pages::shown("tab-2") == Some(crate::url_util::NEW_TAB_PAGE);
+        let ok = there(&view, "/newtab.html") && home();
+        run(&away);
+        let ok = ok && there(&view, "/page") && own_pages::shown("tab-2").is_none();
+        let _ = view.goBack();
+        let ok = ok && there(&view, "/newtab.html") && home();
+        p.check("own pages: Home is Home, and after Back too", ok);
+        run("history.replaceState(0, '', '/settings.html'); 0");
+        let ok = there(&view, "/settings.html") && home();
+        run(&away);
+        let ok = ok && there(&view, "/page");
+        let _ = view.goBack();
+        let ok = ok && there(&view, "/settings.html");
+        let shown = own_pages::shown("tab-2");
+        p.check(
+            "own pages: Home at Settings' address isn't Settings, after Back either",
+            ok && shown == Some(own_pages::OTHER),
+        );
+        native::forget("tab-2");
+    }
+}
+
+/// Is a Web Inspector connected to `view`?
+fn inspector_connected(view: &WKWebView) -> bool {
+    unsafe {
+        let inspector: Retained<AnyObject> = msg_send![view, _inspector];
+        msg_send![&*inspector, isConnected]
+    }
+}
+
+/// Try to connect one (which, unlike `show`, never opens a window).
+fn connect_inspector(view: &WKWebView) -> bool {
+    unsafe {
+        let inspector: Retained<AnyObject> = msg_send![view, _inspector];
+        let _: () = msg_send![&*inspector, connect];
+    }
+    pause(0.5);
+    inspector_connected(view)
+}
+
+/// What a release build does; a debug build lets developers in.
+fn inspector(p: &mut Probe) {
+    let debug = native::INSPECT_OURS.swap(false, Ordering::SeqCst);
+    let remote = |p: &Probe| -> bool {
+        let known = p.view.respondsToSelector(sel!(isInspectable));
+        !known || unsafe { msg_send![&*p.view, isInspectable] }
+    };
+    let ours = |p: &Probe| {
+        let view = p.view.clone();
+        wait(5.0, move || {
+            native::addresses(&view).1.starts_with("tauri:")
+                && unsafe { view.title() }.is_some_and(|t| t.to_string() == "ours")
+        })
+    };
+    let site = p.url("127.0.0.1", "/page");
+    p.load(&site);
+    let on = remote(p) && connect_inspector(&p.view);
+    p.check("inspector: opens on a site", on);
+
+    // The owner opens Settings in that tab.
+    let settings = "tauri://localhost/settings.html";
+    native::expect_app_load("tab-1", &settings.parse().unwrap());
+    p.go(settings);
+    let there = ours(p);
+    let before = OPEN_TO_INSPECTOR.with(|o| *o.borrow());
+    p.check(
+        "inspector: gone before one of ours loads",
+        there && !before && !inspector_connected(&p.view),
+    );
+    let refused = !connect_inspector(&p.view) && !native::is_inspectable(&p.view);
+    p.check(
+        "inspector: can't be opened there",
+        refused && (!remote(p) || !p.view.respondsToSelector(sel!(isInspectable))),
+    );
+
+    let gone = p.load(&site);
+    let again = gone && remote(p) && connect_inspector(&p.view);
+    p.check("inspector: a site after it is open to it again", again);
+
+    let _ = unsafe { p.view.goBack() };
+    let back = ours(p);
+    let before = OPEN_TO_INSPECTOR.with(|o| *o.borrow());
+    p.check(
+        "inspector: gone when going back to ours",
+        back && !before && !connect_inspector(&p.view),
+    );
+    native::INSPECT_OURS.store(debug, Ordering::SeqCst);
+    p.load(&site);
+}
+
+/// What agents get of the owner's tab, when they may read it.
+fn agents(p: &mut Probe) {
+    // One of Foxlite's own pages, until the next page is there.
+    let settings = "tauri://localhost/settings.html";
+    native::expect_app_load("tab-1", &settings.parse().unwrap());
+    p.load(settings);
+    p.go(&p.url("127.0.0.1", "/hang"));
+    pause(0.2);
+    let (url, page) = native::addresses(&p.view);
+    let between = url.ends_with("/hang") && page.starts_with("tauri:");
+    let read = p.agent("return document.title");
+    let none = serde_json::json!({ "width": 900, "height": 600, "all": true, "boxes": [] });
+    let none = policy::Covers::read(none).expect("covers");
+    let seen = p.picture(None, none.clone());
+    p.check(
+        "agents: Foxlite's page isn't read while the next one loads",
+        between && read.is_err(),
+    );
+    p.check(
+        "agents: nor is a picture taken of it",
+        between && seen.is_err(),
+    );
+    let there = p.titled("bank") && p.agent("return document.title") == Ok("bank".into());
+    p.check("agents: the next page is read once it is there", there);
+
+    // Pictures: without what is in the page's fields and frames.
+    p.load(&p.url("127.0.0.1", "/covers"));
+    pause(0.3);
+    let bare = p.picture(None, none).map(|png| blue(&png, (0, 0, 0, 0)).0);
+    p.check(
+        "agents: (the picture would show the fields)",
+        bare.is_ok_and(|n| n > 100 * 30 * 7),
+    );
+    let shot = |p: &mut Probe, what: &str, rect, empty: (usize, usize, usize, usize)| {
+        let got = p.covers().and_then(|c| p.picture(rect, c));
+        let got = got.map(|png| blue(&png, empty));
+        let ok = matches!(got, Ok((0, n)) if n > empty.2 * empty.3 * 9 / 10);
+        if !ok {
+            eprintln!("     {got:?}");
+        }
+        p.check(
+            &format!("agents: fields and frames are painted over{what}"),
+            ok,
+        );
+    };
+    shot(p, "", None, (350, 50, 100, 30));
+    // (300 points as 900 pixels.)
+    let part = Some((190.0, 40.0, 300.0, 60.0));
+    shot(p, ", in a part of the page", part, (480, 30, 300, 90));
+    p.eval("scrollTo(0, 40); 0");
+    shot(p, ", scrolled", None, (350, 10, 100, 30));
+    p.eval("scrollTo(0, 0); 0");
+    let zoom = |p: &Probe, by: f64| {
+        let _: () = unsafe { msg_send![&*p.view, setPageZoom: by] };
+        pause(0.3);
+    };
+    zoom(p, 1.25);
+    shot(p, ", zoomed", None, (437, 62, 126, 38));
+    zoom(p, 1.0);
+    let pinch = |p: &Probe, by: f64| {
+        let at = NSPoint::new(0.0, 0.0);
+        let _: () = unsafe { msg_send![&*p.view, setMagnification: by, centeredAtPoint: at] };
+        wait(5.0, || p.eval("visualViewport.scale") == by.to_string())
+    };
+    let ok = pinch(p, 1.5) && p.covers().is_err();
+    p.check("agents: no picture of a page the owner pinched larger", ok);
+    pinch(p, 1.0);
 }
 
 fn args(token: &serde_json::Value, origin: &str) -> page_world::Args {
@@ -1123,14 +2218,55 @@ fn login(p: &mut Probe) {
         p.said("field").is_none(),
     );
     p.front(true);
-    p.load(&p.url("127.0.0.1", "/unseen"));
+    p.click(100.0, 72.0);
+    let ok = p.said("field").is_some();
+    p.check("list: a click in a field the page focused before", ok);
+    // (Longer than page.js waits for its second look.)
+    let looks_over = || pause(0.7);
+    for how in ["see-through", "off-screen", "covered", "tiny"] {
+        p.load(&p.url("127.0.0.1", &format!("/unseen?{how}")));
+        hear_nothing();
+        p.eval("document.forms[0].user.focus({preventScroll: true}); 0");
+        looks_over();
+        p.check(
+            &format!("list: not for a field nobody can see ({how})"),
+            p.said("field").is_none(),
+        );
+    }
+    // (A click in a label is one in its field, too.)
+    p.load(&p.url("127.0.0.1", "/unseen?off-screen"));
     hear_nothing();
-    p.eval("document.forms[0].user.focus(); 0");
-    pause(0.2);
-    p.check(
-        "list: not for a field nobody can see",
-        p.said("field").is_none(),
+    p.click(100.0, 25.0);
+    p.click(100.0, 25.0);
+    looks_over();
+    let focused = p.eval("window.n + document.activeElement.id") == "2u";
+    let ok = focused && p.said("field").is_none();
+    p.check("list: nor for a click in that field's label", ok);
+    let appears = |p: &Probe, then: &str| {
+        p.load(&p.url("127.0.0.1", "/unseen"));
+        hear_nothing();
+        p.eval(&format!(
+            "{{ const f = document.forms[0], u = f.user; {then}; \
+             setTimeout(() => f.style.opacity = 1, 150) }} 0"
+        ));
+        let early = p.said("field").is_some();
+        looks_over();
+        (early, p.said("field").is_some())
+    };
+    let ok = appears(p, "u.focus()") == (false, true);
+    p.check("list: for a focused field that fades in", ok);
+    let ok = appears(p, "u.focus(); setTimeout(() => u.blur(), 200)") == (false, false);
+    p.check("list: not once the field is left", ok);
+    let ok = appears(
+        p,
+        "u.dispatchEvent(new FocusEvent('focusin', {bubbles: true}))",
     );
+    p.check(
+        "list: no second look for a made-up event",
+        ok == (false, false),
+    );
+
+    hostile(p, &origin);
 
     // Edit ▸ Fill Password, and switched off.
     p.load(&p.url("127.0.0.1", "/login"));
@@ -1148,6 +2284,120 @@ fn login(p: &mut Probe) {
         "settings off: nothing is injected",
         r == Reply::Said(Some("undefined".into())),
     );
+}
+
+/// What hostile pages and frames try with the login script.
+fn hostile(p: &mut Probe, origin: &str) {
+    const REQUEST: &str = "return globalThis.foxliteLogin ? foxliteLogin.request() : '';";
+    let refused = |r: &Reply| *r != yes();
+
+    // A choice made on one page (Touch ID takes its time) and another page
+    // of the site by the time it is given.
+    p.load(&p.url("127.0.0.1", "/login"));
+    p.click(100.0, 72.0);
+    let (chosen, frame) = (p.said("field").unwrap_or_default(), p.last_frame());
+    p.load(&p.url("127.0.0.1", "/guestbook"));
+    p.click(100.0, 72.0);
+    let r = p.call(frame, FILL, args(&chosen["token"], origin));
+    let there = p.eval("document.forms[0].pass.value");
+    p.check(
+        "hostile: a choice for one page fills no other",
+        refused(&r) && there.is_empty(),
+    );
+
+    for path in ["/sandboxed", "/sandbox-frame"] {
+        p.load(&p.url("127.0.0.1", path));
+        pause(0.3);
+        SAID.with(|s| s.borrow_mut().clear());
+        p.click(100.0, 72.0);
+        let quiet = SAID.with(|s| s.borrow().is_empty());
+        let r = p.call(None, REQUEST, Vec::new());
+        p.check(
+            &format!("hostile: nothing in {path}"),
+            quiet && r == Reply::Said(Some(String::new())),
+        );
+    }
+
+    // The site's own frame has become another site's.
+    p.load(&p.url("127.0.0.1", "/frames"));
+    pause(0.3);
+    p.click(200.0, 272.0);
+    let (field, frame) = (p.said("field").unwrap_or_default(), p.last_frame());
+    let trap = p.url("localhost", "/trap");
+    p.eval(&format!(
+        "document.getElementById('same').src = '{trap}'; 0"
+    ));
+    pause(0.8);
+    let r = p.call(frame, FILL, args(&field["token"], origin));
+    p.check(
+        "hostile: a frame that went to another site gets nothing",
+        field["kind"] == "login" && refused(&r),
+    );
+    p.load(&p.url("127.0.0.1", "/clobber"));
+    SAID.with(|s| s.borrow_mut().clear());
+    p.click(100.0, 72.0);
+    p.check(
+        "hostile: element names steer nothing",
+        p.said("field").is_none_or(|f| f["kind"] == "login"),
+    );
+
+    // Typing and sending made up by a page nobody has touched.
+    p.load(&p.url("127.0.0.1", "/made-up"));
+    pause(0.8);
+    p.check(
+        "hostile: a page can't send a login by itself",
+        p.said("sent").is_none(),
+    );
+
+    // The same host with a dot behind it.
+    p.load(&p.url("localhost.", "/login"));
+    SAID.with(|s| s.borrow_mut().clear());
+    p.click(100.0, 72.0);
+    let from = SAID.with(|s| s.borrow().last().map(|m| m.site.origin()));
+    let field = p.said("field").unwrap_or_default();
+    let r = p.call(
+        p.last_frame(),
+        FILL,
+        args(&field["token"], &p.url("localhost", "")),
+    );
+    p.check(
+        "hostile: a host with a dot behind it is the same site, and gets nothing",
+        from == Some(p.url("localhost", "")) && refused(&r),
+    );
+
+    // A page that comes while another window (Touch ID) is in front.
+    p.load(&p.url("127.0.0.1", "/login"));
+    p.click(100.0, 72.0);
+    p.front(false);
+    p.load(&p.url("127.0.0.1", "/guestbook"));
+    p.eval("document.forms[0].user.focus(); 0");
+    pause(0.2);
+    let behind = p.said("field").is_some();
+    p.front(true);
+    pause(0.3);
+    p.check(
+        "hostile: a page that came meanwhile offers nothing by itself",
+        !behind && p.said("field").is_none(),
+    );
+
+    // The field goes while the list is up.
+    p.load(&p.url("127.0.0.1", "/login"));
+    p.click(100.0, 72.0);
+    let (field, frame) = (p.said("field").unwrap_or_default(), p.last_frame());
+    p.eval("document.forms[0].remove(); 0");
+    let r = p.call(frame, FILL, args(&field["token"], origin));
+    p.check(
+        "hostile: a form that was taken away isn't said to be filled",
+        field["kind"] == "login" && refused(&r),
+    );
+
+    // Back to a page that is still in memory: its old choice.
+    p.load(&p.url("127.0.0.1", "/login"));
+    p.click(100.0, 72.0);
+    let (field, frame) = (p.said("field").unwrap_or_default(), p.last_frame());
+    p.load(&p.url("localhost", "/login"));
+    let r = p.call(frame, FILL, args(&field["token"], origin));
+    p.check("hostile: nor another site in the same tab", refused(&r));
 }
 
 fn reader(p: &mut Probe) {
@@ -1281,6 +2531,63 @@ unsafe fn shoot(view: &AnyObject, name: &str) {
     }
 }
 
+/// What the download manager is told (`native::DownloadHooks`).
+fn downloads(p: &mut Probe, dir: &std::path::Path) {
+    let told: Rc<RefCell<Vec<String>>> = Rc::default();
+    let tell = |what: &'static str| {
+        let told = told.clone();
+        move |id: u64| told.borrow_mut().push(format!("{what} {id}"))
+    };
+    let (started, failed) = (tell("started"), tell("failed"));
+    let to = dir.to_path_buf();
+    native::set_download_hooks(native::DownloadHooks {
+        destination: Box::new(move |id, _, _| native::DownloadDest::Save(to.join(id.to_string()))),
+        started: Box::new(move |id, _, _, _| started(id)),
+        finished: Box::new(tell("finished")),
+        failed: Box::new(move |id, _| failed(id)),
+        resumed: Box::new(tell("resumed")),
+    });
+    // Download `url` as `id`: what was told, what was saved.
+    let get = |p: &Probe, id: u64, url: &str| {
+        told.borrow_mut().clear();
+        let store = native::StoreKind {
+            private: true,
+            id: None,
+        };
+        unsafe { native::request_download(&p.view, url, Some(id), store) };
+        let over = |t: &String| t.starts_with("finished") || t.starts_with("failed");
+        wait(10.0, || told.borrow().iter().any(over));
+        pause(0.2); // (nothing more is told)
+        let file = std::fs::read_to_string(dir.join(id.to_string())).ok();
+        (told.borrow().join(", "), file)
+    };
+    let done = |id: u64, what: &str| {
+        let told = format!("resumed {id}, started {id}, finished {id}");
+        (told, Some(what.to_string()))
+    };
+    let refused = |id: u64| (format!("resumed {id}, started {id}, failed {id}"), None);
+
+    p.load(&p.url("127.0.0.1", "/page"));
+    let plain = p.url("127.0.0.1", "/basic");
+    let with_login = plain.replace("http://", "http://me:secret@");
+    let got = get(p, 1, &plain);
+    p.check("download: a 401 isn't the file", got == refused(1));
+    let got = get(p, 1, &with_login);
+    let ok = got == done(1, "<title>welcome</title>in");
+    p.check("download: a retry with the login gets it", ok);
+    let got = get(p, 2, &p.url("127.0.0.1", "/missing"));
+    p.check("download: nor is a 404", got == refused(2));
+    let got = get(p, 3, &p.url("127.0.0.1", "/ok.js"));
+    let ok = got == done(3, "window.got = (window.got || '') + '/ok.js ';");
+    p.check("download: a file", ok);
+    // Neither comes from a server.
+    let blob = p.eval("URL.createObjectURL(new Blob(['made up'], {type: 'application/zip'}))");
+    let got = get(p, 4, &blob);
+    p.check("download: a blob", got == done(4, "made up"));
+    let got = get(p, 5, "data:application/zip,made%20up");
+    p.check("download: a data address", got == done(5, "made up"));
+}
+
 fn panels(p: &mut Probe) {
     let picked: Rc<RefCell<Vec<usize>>> = Rc::default();
     let row = |title: &str, symbol| Row {
@@ -1382,6 +2689,34 @@ fn panels(p: &mut Probe) {
     }
     let gone = native_panel::views_for_probe("tab-1")[1].is_none();
     p.check("question: gone after an answer", gone);
+
+    // What a pop-up says itself (`native_panel::say`).
+    unsafe {
+        let shows = |v: &AnyObject| {
+            let superview: *mut AnyObject = msg_send![v, superview];
+            !superview.is_null()
+        };
+        let height = |v: &AnyObject| {
+            let f: NSRect = msg_send![v, frame];
+            f.size.height
+        };
+        let short = native_panel::say_over(&p.view, "There's no login on this page");
+        let ok = shows(&short) && (30.0..50.0).contains(&height(&short));
+        p.check("message: shown", ok);
+        let long = "Your saved passwords can't be opened: the key in your Keychain is missing";
+        let long = native_panel::say_over(&p.view, long);
+        shoot(&long, "message");
+        let ok = shows(&long) && !shows(&short) && height(&long) > height(&short) + 10.0;
+        p.check("message: the next takes its place, whole", ok);
+        let first: *mut AnyObject = msg_send![&*p.window, firstResponder];
+        let page: *const AnyObject = Retained::as_ptr(&p.view).cast();
+        p.check(
+            "message: the page keeps the keyboard",
+            std::ptr::eq(first, page),
+        );
+        let ok = wait(7.0, || !shows(&long));
+        p.check("message: goes by itself", ok);
+    }
 }
 
 /// Everything; exits with the number of failures.
@@ -1400,9 +2735,16 @@ pub fn run() -> ! {
     if loaded {
         blocking(&mut p, &dir);
         addresses(&mut p);
-        own_pages(&mut p);
+        spoofs(&mut p);
+        visits(&mut p);
+        full_screen(&mut p);
+        our_pages(&mut p);
+        inspector(&mut p);
+        agents(&mut p);
         prompts(&mut p);
+        https_first(&mut p);
         login(&mut p);
+        downloads(&mut p, &dir);
         reader(&mut p);
         panels(&mut p);
     }

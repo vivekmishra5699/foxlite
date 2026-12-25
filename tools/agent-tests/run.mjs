@@ -301,6 +301,41 @@ async function run(page, cmd, a = {}) {
   check("form: owner's tab — snapshot has no values", !os.includes("value=") && !os.includes("selected=") && !typed.length && os.includes('textbox "Name"'), os);
   const of = await run(page, "find", { query: "typed name", owner: true });
   check("form: owner's tab — find can't see a typed value", of.total === 0, JSON.stringify(of));
+  // (Selectors never come in for the owner's tab; if one did:)
+  for (const selector of ["meta[name=csrf-token]", "body > script", "input[type=hidden]"]) {
+    const one = (await run(page, "read", { mode: "html", selector, owner: true })).text;
+    check(`form: owner's tab — no HTML of ${selector}`, one === "", one);
+  }
+  await page.close();
+}
+
+// ---- a page with nothing but a script in it, yet ----------------------------------------------------
+{
+  const page = await open("script-only.html");
+  const mine = await run(page, "read", { mode: "text", settle_ms: 100 });
+  check("script only: own tab — text falls back to all there is", mine.text.includes("SECRET-TOKEN"), JSON.stringify(mine));
+  const text = await run(page, "read", { mode: "text", settle_ms: 100, owner: true });
+  check("script only: owner's tab — its text isn't given out", !JSON.stringify(text).includes("SECRET"), JSON.stringify(text));
+  const w = await run(page, "wait", { text: "inline-secret", timeout_ms: 200, owner: true });
+  check("script only: owner's tab — wait can't be used to guess it", w.code === "timeout", JSON.stringify(w));
+  await page.close();
+}
+
+// ---- what pictures of the owner's tab paint over, and logins in addresses ---------------------------
+{
+  const page = await open("fields.html");
+  await page.click("#half");
+  await page.keyboard.type("1e");
+  const f = await run(page, "fields", { owner: true });
+  const tops = f.boxes.map((b) => b[1]).sort((a, b) => a - b);
+  check("fields: filled fields, selects, frames, open shadow trees — no others", tops.join() === "0,30,60,90,120,150,180", JSON.stringify(f));
+  check("fields: whole boxes, and the page's size", f.boxes.every((b) => b[0] === 0 && b[2] === 100 && b[3] === 20) && f.width === 1200 && f.height === 800, JSON.stringify(f));
+  check("fields: says that closed shadow trees can't be seen from here", f.all === false, JSON.stringify(f));
+  const links = await run(page, "links", {});
+  const read = await run(page, "read", { whole: true });
+  const snap = await run(page, "snapshot", {});
+  check("links: the page's login isn't in them", links.links[0].url === "https://site.example/more", JSON.stringify(links));
+  check("links: nor in a read or a snapshot", [read, snap].every((r) => r.text.includes("site.example/more") && !r.text.includes("SECRET")), read.text + "\n" + snap.text);
   await page.close();
 }
 

@@ -200,7 +200,7 @@ pub enum BlockerStatus {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::ptr::null_mut;
     use std::rc::Rc;
@@ -266,12 +266,39 @@ mod imp {
     /// one's —, the address of the page on screen).
     pub(crate) fn addresses(view: &WKWebView) -> (String, String) {
         let url = text(unsafe { view.URL() });
-        let page = if view.respondsToSelector(sel!(_committedURL)) {
-            text(unsafe { msg_send![view, _committedURL] })
+        let page = if shows_interstitial(view) {
+            // It stands for a site's address: its history entry has that.
+            unsafe {
+                let list: Retained<AnyObject> = msg_send![view, backForwardList];
+                let item: Option<Retained<AnyObject>> = msg_send![&*list, currentItem];
+                item.map_or_else(|| url.clone(), |i| text(msg_send![&*i, URL]))
+            }
         } else {
-            url.clone()
+            committed(view).unwrap_or_else(|| url.clone())
         };
         (url, page)
+    }
+
+    fn committed(view: &WKWebView) -> Option<String> {
+        view.respondsToSelector(sel!(_committedURL))
+            .then(|| text(unsafe { msg_send![view, _committedURL] }))
+    }
+
+    /// Is HTTPS-first's page what `view` has on screen?
+    pub(crate) fn shows_interstitial(view: &WKWebView) -> bool {
+        committed(view).is_some_and(|c| c == crate::https_first::OWN_PAGE)
+    }
+
+    /// The address of the page `webview` shows, from any thread. Instead of
+    /// `Webview::url`, which panics while WebKit has none to give (a page
+    /// that rewrites itself while another one loads does that).
+    pub fn page_url(webview: &Webview) -> Option<url::Url> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        with_view(webview, move |v| {
+            let _ = tx.send(addresses(v).1);
+        });
+        // (An error: the web view is gone, and `tx` with it.)
+        url::Url::parse(&rx.recv().ok()?).ok()
     }
 
     fn read_nav(ivars: &Ivars) -> NavState {
@@ -338,6 +365,8 @@ mod imp {
 
     thread_local! {
         static STARTS: RefCell<HashMap<String, Start>> = RefCell::new(HashMap::new());
+        /// Tabs whose next page the owner asked for.
+        static OWNERS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     }
 
     /// Call right before a load that is the owner's doing: the address bar,
@@ -349,6 +378,19 @@ mod imp {
             Start {
                 to: to.to_string(),
                 by_page: false,
+                user: true,
+            },
+        );
+    }
+
+    /// Call right before a load the owner asked for with a page's link: the
+    /// page chose the address, so it shows only once its page is there.
+    pub fn owner_follows(label: &str, to: &str) {
+        announce(
+            label,
+            Start {
+                to: to.to_string(),
+                by_page: true,
                 user: true,
             },
         );
@@ -424,6 +466,16 @@ mod imp {
             by_page: true,
             user: user_initiated(action),
         });
+        // (A new tab's first page: somebody opened the tab.)
+        let list: Retained<AnyObject> = msg_send![view, backForwardList];
+        let current: *mut AnyObject = msg_send![&*list, currentItem];
+        OWNERS.with(|o| {
+            if start.user || current.is_null() {
+                o.borrow_mut().insert(label.clone())
+            } else {
+                o.borrow_mut().remove(&label)
+            }
+        });
         STARTS.with(|s| s.borrow_mut().insert(label.clone(), start));
         // (WebKit told of the address before this was known.)
         observed_again(&label);
@@ -469,6 +521,12 @@ mod imp {
     /// click — rather than a script's?
     pub(crate) fn owner_started(label: &str) -> bool {
         STARTS.with(|s| s.borrow().get(label).is_none_or(|start| start.user))
+    }
+
+    /// A page is there: did the owner ask for it — typed, picked, clicked, or
+    /// by Back, Forward, Reload? True once per load.
+    pub fn owner_arrived(label: &str) -> bool {
+        OWNERS.with(|o| o.borrow_mut().remove(label))
     }
 
     // ---- KVO navigation observer ------------------------------------------
@@ -613,7 +671,11 @@ mod imp {
         crate::native_panel::forget(label);
         crate::http_auth::left(label, true);
         STARTS.with(|s| s.borrow_mut().remove(label));
+        OWNERS.with(|o| o.borrow_mut().remove(label));
+        crate::full_screen::forget(label);
         POPUPS.with(|p| p.borrow_mut().retain(|(_, l)| l != label));
+        note_way(label, false);
+        crate::own_pages::forget(label);
     }
 
     /// A window is going: its status bubble (one per window content view)
@@ -726,6 +788,67 @@ mod imp {
                 }
             }
         }
+    }
+
+    // ---- who may be inspected ------------------------------------------------
+    //
+    // Never Foxlite's own pages: a script left in Settings through the Web
+    // Inspector could read passwords once the owner gives Touch ID there.
+    // `decide_policy` switches it off before one loads, `tabs` back on when
+    // a site's page is there (`allow_inspector`).
+
+    /// Developers may inspect them in debug builds. (The WebKit tests switch
+    /// that off to see what a release does.)
+    pub(crate) static INSPECT_OURS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(cfg!(debug_assertions));
+
+    fn inspect_ours() -> bool {
+        INSPECT_OURS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// "Inspect Element", ⌥⌘I and Safari's Develop menu for `view`, on or
+    /// off. Off closes an inspector that is open.
+    unsafe fn set_inspectable(view: &WKWebView, on: bool) {
+        if !on && view.respondsToSelector(sel!(_inspector)) {
+            let inspector: Option<Retained<AnyObject>> = msg_send![view, _inspector];
+            if let Some(i) = inspector {
+                let _: () = msg_send![&*i, close];
+            }
+        }
+        // (macOS 13.3+)
+        if view.respondsToSelector(sel!(setInspectable:)) {
+            let _: () = msg_send![view, setInspectable: on];
+        }
+        let yes: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: on];
+        let prefs = view.configuration().preferences();
+        let _: () = msg_send![
+            &*prefs,
+            setValue: &*yes,
+            forKey: ns_string!("developerExtrasEnabled")
+        ];
+    }
+
+    pub(crate) fn is_inspectable(view: &WKWebView) -> bool {
+        unsafe {
+            let prefs = view.configuration().preferences();
+            let on: Option<Retained<AnyObject>> =
+                msg_send![&*prefs, valueForKey: ns_string!("developerExtrasEnabled")];
+            on.is_some_and(|on| msg_send![&*on, boolValue])
+        }
+    }
+
+    /// A page is there: may it be inspected? `on`: the owner's setting.
+    pub(crate) fn page_inspectable(view: &WKWebView, on: bool) {
+        let ours = crate::url_util::is_internal(&addresses(view).1);
+        unsafe { set_inspectable(view, on && (!ours || inspect_ours())) };
+    }
+
+    pub fn allow_inspector(webview: &Webview, on: bool) {
+        with_view(webview, move |v| page_inspectable(v, on));
+    }
+
+    pub fn can_inspect(webview: &Webview) -> bool {
+        view_for(webview.label()).is_some_and(|v| is_inspectable(&v))
     }
 
     /// A tab's inspector container and the dock view inside it.
@@ -1349,7 +1472,7 @@ mod imp {
     }
 
     /// The data store `view` uses (a pop-up: its opener's).
-    fn store_kind(view: &WKWebView) -> StoreKind {
+    pub(crate) fn store_kind(view: &WKWebView) -> StoreKind {
         if is_private_view(view) {
             return StoreKind {
                 private: true,
@@ -1456,31 +1579,147 @@ mod imp {
     }
 
     /// Foxlite loading one of its own pages in tab `label` (Home, a
-    /// bookmark of one of them): the next navigation there to an app
-    /// scheme is Foxlite's, not a page's. (label, when) — used once, within
-    /// a few seconds.
-    static APP_LOADS: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
+    /// bookmark of one of them): the next navigation there to that very
+    /// address is Foxlite's, not a page's. (label, address, when) — used
+    /// once, within a few seconds.
+    static APP_LOADS: std::sync::Mutex<Vec<(String, url::Url, std::time::Instant)>> =
         std::sync::Mutex::new(Vec::new());
 
-    /// About to load one of Foxlite's own pages (`tauri:`) in the tab
-    /// webview `label` from Rust: let it through `decide_policy`'s app-scheme
-    /// check. Any thread.
-    pub fn expect_app_load(label: &str) {
+    /// About to load `url`, one of Foxlite's own pages (`tauri:`), in the
+    /// tab webview `label` from Rust: let it through `decide_policy`'s
+    /// app-scheme check. Any thread.
+    pub fn expect_app_load(label: &str, url: &url::Url) {
         let mut l = APP_LOADS.lock().unwrap_or_else(|e| e.into_inner());
-        l.retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(10));
-        l.push((label.to_string(), std::time::Instant::now()));
+        l.retain(|(_, _, at)| at.elapsed() < std::time::Duration::from_secs(10));
+        l.push((label.to_string(), url.clone(), std::time::Instant::now()));
     }
 
-    fn take_app_load(label: &str) -> bool {
+    /// Is `url` what Foxlite is loading in `label`? The page there may be
+    /// asking for others of our pages all the while: they don't use it up.
+    fn take_app_load(label: &str, url: &str) -> bool {
+        let Ok(url) = url::Url::parse(url) else {
+            return false;
+        };
         let mut l = APP_LOADS.lock().unwrap_or_else(|e| e.into_inner());
-        l.retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(10));
-        match l.iter().position(|(lb, _)| lb == label) {
+        l.retain(|(_, _, at)| at.elapsed() < std::time::Duration::from_secs(10));
+        match l.iter().position(|(lb, u, _)| lb == label && *u == url) {
             Some(i) => {
                 l.remove(i);
                 true
             }
             None => false,
         }
+    }
+
+    /// Is it on its way to one of Foxlite's own schemes?
+    unsafe fn to_app_scheme(action: &WKNavigationAction) -> bool {
+        let scheme = action.request().URL().and_then(|url| url.scheme());
+        scheme.is_some_and(|s| crate::url_util::is_app_scheme(&s.to_string()))
+    }
+
+    /// Tabs on their way back (or forward) to a page of ours.
+    static GOING_BACK: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn note_way(label: &str, back: bool) {
+        let mut l = GOING_BACK.lock().unwrap_or_else(|e| e.into_inner());
+        l.retain(|x| x != label);
+        if back {
+            l.push(label.to_string());
+        }
+    }
+
+    fn take_going_back(label: &str) -> bool {
+        let mut l = GOING_BACK.lock().unwrap_or_else(|e| e.into_inner());
+        let n = l.len();
+        l.retain(|x| x != label);
+        l.len() < n
+    }
+
+    /// Which page of Foxlite's the document is that WebKit just brought up in
+    /// a tab, at `url` (`None`: a web page). `before`: the one until now.
+    ///
+    /// The address alone doesn't say. Going back can bring a page out of
+    /// WebKit's cache as it was left, running, at whatever address it gave
+    /// itself (`history.replaceState`). So every entry of the tab's history
+    /// carries the page that made it, and an entry one goes back to has to
+    /// be at that page's address.
+    pub fn document_of(
+        webview: &Webview,
+        before: Option<&'static str>,
+        url: &str,
+    ) -> Option<&'static str> {
+        // (Runs right here: commits are reported on the main thread.)
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Some(crate::own_pages::OTHER)));
+        let o = out.clone();
+        let (label, url) = (webview.label().to_string(), url.to_string());
+        with_view(webview, move |view| {
+            let page = document_in(view, &label, before, &url);
+            *o.lock().unwrap_or_else(|e| e.into_inner()) = page;
+        });
+        let page = *out.lock().unwrap_or_else(|e| e.into_inner());
+        page
+    }
+
+    /// [`document_of`] (also `webkit_probe`'s).
+    pub(crate) fn document_in(
+        view: &WKWebView,
+        label: &str,
+        before: Option<&'static str>,
+        url: &str,
+    ) -> Option<&'static str> {
+        use crate::own_pages::OTHER;
+        let back = take_going_back(label);
+        let now = crate::own_pages::page_at(url);
+        if before.is_none() && now.is_none() {
+            return None; // from site to site
+        }
+        // SAFETY: WebKit's history list and its entries, on the main thread.
+        // An entry is one object for as long as it is in the list.
+        unsafe {
+            let list: Retained<AnyObject> = msg_send![view, backForwardList];
+            let current: Option<Retained<AnyObject>> = msg_send![&*list, currentItem];
+            if let Some(before) = before {
+                // Entries without a name are the last page's: it may have
+                // added some (a #fragment, `history.pushState`).
+                let back: Retained<objc2_foundation::NSArray<AnyObject>> =
+                    msg_send![&*list, backList];
+                let forward: Retained<objc2_foundation::NSArray<AnyObject>> =
+                    msg_send![&*list, forwardList];
+                for entry in back.iter().chain(forward.iter()) {
+                    if maker(&entry).is_none() {
+                        set_maker(&entry, before);
+                    }
+                }
+            }
+            let now = now?;
+            match current.as_deref().map(|c| (c, maker(c))) {
+                Some((_, Some(made_by))) if made_by == now => Some(now),
+                Some((_, Some(_))) => Some(OTHER),
+                _ if back => Some(OTHER),
+                Some((entry, None)) => {
+                    set_maker(entry, now);
+                    Some(now)
+                }
+                None => Some(now),
+            }
+        }
+    }
+
+    static MAKER: u8 = 0;
+
+    /// The page of ours that made a history entry.
+    unsafe fn maker(entry: &AnyObject) -> Option<String> {
+        let name = objc2::ffi::objc_getAssociatedObject(entry, (&raw const MAKER).cast());
+        (name as *const NSString).as_ref().map(|n| n.to_string())
+    }
+
+    unsafe fn set_maker(entry: &AnyObject, page: &str) {
+        objc2::ffi::objc_setAssociatedObject(
+            entry as *const AnyObject as *mut AnyObject,
+            (&raw const MAKER).cast(),
+            Retained::as_ptr(&NSString::from_str(page)) as *mut AnyObject,
+            objc2::ffi::OBJC_ASSOCIATION_RETAIN_NONATOMIC,
+        );
     }
 
     /// A navigation (any frame, any web view) to one of Foxlite's own
@@ -1490,11 +1729,7 @@ mod imp {
     /// `<iframe>` — can't put one of Foxlite's pages, and their access to
     /// the app, in its tab. Cheap for everything else: one scheme compare.
     unsafe fn app_scheme_blocked(view: &WKWebView, action: &WKNavigationAction) -> bool {
-        let Some(url) = action.request().URL() else {
-            return false;
-        };
-        let scheme = url.scheme().map(|s| s.to_string()).unwrap_or_default();
-        if !crate::url_util::is_app_scheme(&scheme) {
+        if !to_app_scheme(action) {
             return false;
         }
         let source: *mut AnyObject = msg_send![action, sourceFrame];
@@ -1521,21 +1756,48 @@ mod imp {
             });
             current.is_null() && same_view
         };
-        let marked = view_label(view).is_some_and(|l| take_app_load(&l));
+        // Our pages are a tab's whole page, never a frame of one; and a pop-up
+        // shows web pages only. (It has the configuration, and so the `ipc:`
+        // handler, of the tab that opened it: a page of ours in it would
+        // speak for that tab. And the page that opened it can write into it
+        // before its first load, which then looks like Foxlite's.)
+        let target: *mut AnyObject = msg_send![action, targetFrame];
+        let main_frame = target.as_ref().is_some_and(|f| {
+            let main: bool = msg_send![f, isMainFrame];
+            main
+        });
+        let label = view_label(view);
+        let popup = label
+            .as_deref()
+            .is_some_and(|l| !crate::state::is_tab_label(l) && !crate::state::may_invoke(l));
+        let marked = main_frame && !popup && {
+            let to = action
+                .request()
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            label
+                .as_deref()
+                .zip(to)
+                .is_some_and(|(l, to)| take_app_load(l, &to))
+        };
         let nav = crate::url_util::AppNav {
             from_app_page,
             history,
             first_load,
             marked,
             redirect: is_redirect(action),
+            in_frame: !main_frame,
+            popup,
         };
         let allowed = crate::url_util::app_navigation_allowed(&nav);
+        if let (true, Some(l)) = (allowed, &label) {
+            note_way(l, kind == 2);
+        }
         if !allowed {
             crate::dbg_log!(
                 "blocked a page's navigation to {} ({nav:?})",
-                url.absoluteString()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default()
+                text(action.request().URL())
             );
         }
         !allowed
@@ -1562,6 +1824,11 @@ mod imp {
             if app_scheme_blocked(v, a) {
                 h.call((CANCEL,));
                 return;
+            }
+            // Before it loads: an open Web Inspector can run a script in a
+            // page ahead of the page's own.
+            if !inspect_ours() && to_app_scheme(a) {
+                set_inspectable(v, false);
             }
             // ⌘/middle-click and web-app links are the owner's gestures —
             // never an agent tab's (its clicks are scripted and may carry a
@@ -1972,7 +2239,10 @@ mod imp {
         let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str(&title)];
         let info = "You can change this later from the padlock in the address bar.";
         let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(info)];
-        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: ns_string!("Allow")];
+        // (A page can time its request for a Return or click meant for it.)
+        let allow: Retained<AnyObject> =
+            msg_send![&*alert, addButtonWithTitle: ns_string!("Allow")];
+        crate::http_auth::not_at_once_in(allow, &alert, &window);
         let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: ns_string!("Don’t Allow")];
         let _: () = msg_send![&*alert, setShowsSuppressionButton: true];
         let check: Option<Retained<AnyObject>> = msg_send![&*alert, suppressionButton];
@@ -2160,11 +2430,11 @@ mod imp {
             fn decide_destination(
                 &self,
                 download: &AnyObject,
-                _response: &AnyObject,
+                response: &AnyObject,
                 suggested: &NSString,
                 handler: &Block<dyn Fn(*mut objc2_foundation::NSURL)>,
             ) {
-                unsafe { decide_destination(download, suggested, handler) }
+                unsafe { decide_destination(download, response, suggested, handler) }
             }
 
             #[unsafe(method(downloadDidFinish:))]
@@ -2241,8 +2511,20 @@ mod imp {
         Some(id)
     }
 
+    /// Did the server say no (404, or 401 without the login)? Then what it
+    /// sends is an error page, not the file. (`blob:` and `data:` answer 200
+    /// or have no status at all.)
+    unsafe fn refused(response: &AnyObject) -> bool {
+        let http: bool = msg_send![response, isKindOfClass: class!(NSHTTPURLResponse)];
+        http && {
+            let status: isize = msg_send![response, statusCode];
+            status >= 400
+        }
+    }
+
     unsafe fn decide_destination(
         download: &AnyObject,
+        response: &AnyObject,
         suggested: &NSString,
         handler: &Block<dyn Fn(*mut objc2_foundation::NSURL)>,
     ) {
@@ -2269,6 +2551,16 @@ mod imp {
             .map(|w| store_kind(&w))
             .or_else(|| DL_STORE.with(|s| s.borrow().get(&id).copied()))
             .unwrap_or_default();
+        if refused(response) {
+            // Listed as failed, for a retry; no file, no question about one.
+            let (DownloadDest::Save(path) | DownloadDest::Ask(path)) =
+                (hooks.destination)(id, &url, &suggested.to_string());
+            (hooks.started)(id, url, path.to_string_lossy().into_owned(), store);
+            forget_download(download);
+            (hooks.failed)(id, false);
+            handler.call((null_mut(),));
+            return;
+        }
         let deliver = move |path: Option<std::path::PathBuf>| {
             let Some(path) = path else {
                 handler.call((null_mut(),)); // cancels the download
@@ -2396,22 +2688,35 @@ mod imp {
     /// Download `url` (context menu "Download Linked File / Image").
     pub fn start_download_in(label: &str, url: &str) {
         let Some(view) = view_for(label) else { return };
-        let store = store_kind(&view);
-        unsafe {
-            let ns = NSString::from_str(url);
-            let nsurl: Option<Retained<objc2_foundation::NSURL>> =
-                msg_send![class!(NSURL), URLWithString: &*ns];
-            let Some(nsurl) = nsurl else { return };
-            let request: Retained<AnyObject> =
-                msg_send![class!(NSURLRequest), requestWithURL: &*nsurl];
-            let done = RcBlock::new(move |download: *mut AnyObject| {
-                adopt_download(download, None, store);
-            });
-            let _: () = msg_send![
-                &*view,
-                startDownloadUsingRequest: &*request,
-                completionHandler: &*done
-            ];
+        unsafe { request_download(&view, url, None, store_kind(&view)) };
+    }
+
+    /// Let `view` download `url`: again as download `id`, or as a new one.
+    pub(crate) unsafe fn request_download(
+        view: &WKWebView,
+        url: &str,
+        id: Option<u64>,
+        store: StoreKind,
+    ) {
+        let ns = NSString::from_str(url);
+        let nsurl: Option<Retained<objc2_foundation::NSURL>> =
+            msg_send![class!(NSURL), URLWithString: &*ns];
+        let Some(nsurl) = nsurl else { return };
+        let request: Retained<AnyObject> = msg_send![class!(NSURLRequest), requestWithURL: &*nsurl];
+        let done = RcBlock::new(move |download: *mut AnyObject| took_over(download, id, store));
+        let _: () = msg_send![
+            view,
+            startDownloadUsingRequest: &*request,
+            completionHandler: &*done
+        ];
+    }
+
+    /// A download asked for by [`request_download`] or resumed is there.
+    unsafe fn took_over(download: *mut AnyObject, id: Option<u64>, store: StoreKind) {
+        if let (Some(_), Some(id)) = (adopt_download(download, id, store), id) {
+            if let Some(h) = dl_hooks() {
+                (h.resumed)(id);
+            }
         }
     }
 
@@ -2425,30 +2730,16 @@ mod imp {
         };
         let resume = DL_RESUME.with(|r| r.borrow_mut().remove(&id));
         unsafe {
-            let done = RcBlock::new(move |download: *mut AnyObject| {
-                if adopt_download(download, Some(id), store).is_some() {
-                    if let Some(h) = dl_hooks() {
-                        (h.resumed)(id);
-                    }
-                }
-            });
-            if let Some(data) = resume {
-                let _: () = msg_send![
-                    &*view,
-                    resumeDownloadFromResumeData: &*data,
-                    completionHandler: &*done
-                ];
+            let Some(data) = resume else {
+                request_download(&view, url, Some(id), store);
                 return true;
-            }
-            let ns = NSString::from_str(url);
-            let nsurl: Option<Retained<objc2_foundation::NSURL>> =
-                msg_send![class!(NSURL), URLWithString: &*ns];
-            let Some(nsurl) = nsurl else { return true };
-            let request: Retained<AnyObject> =
-                msg_send![class!(NSURLRequest), requestWithURL: &*nsurl];
+            };
+            let done = RcBlock::new(move |download: *mut AnyObject| {
+                took_over(download, Some(id), store);
+            });
             let _: () = msg_send![
                 &*view,
-                startDownloadUsingRequest: &*request,
+                resumeDownloadFromResumeData: &*data,
                 completionHandler: &*done
             ];
         }
@@ -2860,12 +3151,13 @@ mod imp {
         if let Some(label) = label_of(view) {
             HOVER.with(|h| h.borrow_mut().insert(label, (link.clone(), image)));
         }
-        show_bubble(view, &link);
+        show_bubble(view, &crate::url_util::shown_link(&link));
     }
 
     /// Show `text` in the window's status bubble over `page`'s bottom-left
     /// corner (hide it when empty).
     unsafe fn show_bubble(page: &WKWebView, text: &str) {
+        let text = &*crate::url_util::without_login(text);
         let Some(superview) = page.superview() else {
             return;
         };
@@ -3529,7 +3821,7 @@ mod imp {
         let label = webview.label().to_string();
         with_view(webview, move |v| unsafe {
             HOVER.with(|h| h.borrow_mut().insert(label, (link.clone(), String::new())));
-            show_bubble(v, &link);
+            show_bubble(v, &crate::url_util::shown_link(&link));
         });
     }
 
@@ -4297,10 +4589,23 @@ mod imp {
         false
     }
     pub fn set_translate_hook(_available: Box<dyn Fn(&str) -> bool>, _run: Box<dyn Fn(&str)>) {}
-    pub fn forget(_label: &str) {}
+    pub fn forget(label: &str) {
+        crate::own_pages::forget(label);
+    }
+    pub fn document_of(
+        _webview: &Webview,
+        _before: Option<&'static str>,
+        url: &str,
+    ) -> Option<&'static str> {
+        crate::own_pages::page_at(url)
+    }
     pub fn install_inspector_dock(_webview: &Webview) {}
     pub fn inspector_dock_follow(_webview: &Webview) {}
     pub fn inspector_dock_reparent(_webview: &Webview) {}
+    pub fn allow_inspector(_webview: &Webview, _on: bool) {}
+    pub fn can_inspect(_webview: &Webview) -> bool {
+        true
+    }
     pub fn set_muted(_webview: &Webview, _muted: bool) {}
     pub fn show_certificate(_webview: &Webview) -> bool {
         false
@@ -4321,7 +4626,7 @@ mod imp {
         false
     }
     pub fn register_popup(_webview: &Webview, _label: &str) {}
-    pub fn expect_app_load(_label: &str) {}
+    pub fn expect_app_load(_label: &str, _url: &url::Url) {}
     pub fn cancel_download(_id: u64) {}
     pub fn choose_folder() -> Option<String> {
         None
@@ -4394,6 +4699,14 @@ mod imp {
         std::process::id() as i32
     }
     pub fn owner_goes(_label: &str, _to: &str) {}
+    pub fn owner_follows(_label: &str, _to: &str) {}
+    /// (Nothing tells there whose doing a load was.)
+    pub fn owner_arrived(_label: &str) -> bool {
+        true
+    }
+    pub fn page_url(webview: &Webview) -> Option<url::Url> {
+        webview.url().ok()
+    }
     pub fn owner_reloads(_webview: &Webview) {}
     pub fn go_back(_webview: &Webview) -> bool {
         false

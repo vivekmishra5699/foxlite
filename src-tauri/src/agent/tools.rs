@@ -36,7 +36,7 @@ fn tab() -> Value {
     json!({
         "description": "Tab id (from open or tabs). Omit for your current tab: the one you \
     opened or used last. \"active\" = the tab the owner is looking at — reading only, and only \
-    when the owner allows it in Settings.",
+    when the owner allows it in Settings; no selectors there (use find, or snapshot and its refs).",
         "anyOf": [{"type": "integer", "minimum": 0}, {"type": "string", "enum": ["active"]}]
     })
 }
@@ -393,7 +393,8 @@ returns it as Markdown instead. Then read the results you need.",
 is in the background; no screen recording). Default: the viewport. full_page = the whole page; \
 selector or ref = one element (clipped to the viewport if taller). width scales the image down to \
 that many pixels wide (default: the CSS width, at most 1600); a full page is cut at 8000 pixels \
-tall — pass a smaller width to get more of a long page.",
+tall — pass a smaller width to get more of a long page. In the owner's tab, filled form fields and \
+frames are painted over in grey; with any on the page, there is no full_page picture of it.",
         props: || {
             let mut v = with_locator(&[
                 ("tab", tab()),

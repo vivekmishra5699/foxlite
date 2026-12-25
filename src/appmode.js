@@ -43,7 +43,12 @@ function shownOrigin(url) {
 /// Mirrors `webapp::scope::title_bar`.
 export function titleBar(url, startUrl) {
   const page = shownOrigin(url);
-  if (!page) return { host: "", notSecure: false };
+  if (!page) {
+    // Without an origin (`blob:null/…`, a blank page that was written into)
+    // it is nobody's: never taken for the app's own.
+    const scheme = /^(about|data|blob):/i.exec(url || "")?.[0].toLowerCase() || "";
+    return { host: scheme === "about:" ? "about:blank" : scheme, notSecure: false };
+  }
   const start = shownOrigin(startUrl)?.host || "";
   const key = (h) => h.replace(/^www\./, "");
   return {

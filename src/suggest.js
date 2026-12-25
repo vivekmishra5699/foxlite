@@ -305,6 +305,9 @@ export function attachSuggest(
   // stays selected for overtyping); typing filters.
   input.addEventListener("focus", () => {
     original = input.value;
+    // What is there already isn't the user's typing: an `http://` address
+    // with only its end edited is still the page's.
+    if (original !== keyed) pasted = original !== "";
     if (showOnFocus) query("");
   });
   // Clicking into an already-focused box (re)opens the list.

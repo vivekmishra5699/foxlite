@@ -38,6 +38,9 @@ pub fn call_async(
 ) {
     done(Err("not available on this platform yet".into()));
 }
+pub fn check_tab(_webview: &Webview, _guard: UrlGuard) -> Result<(), String> {
+    Err("not available on this platform yet".into())
+}
 pub fn set_unthrottled(_webview: &Webview, _on: bool) {}
 pub fn set_device_scale(_webview: &Webview, _scale: Option<f64>) {}
 pub fn set_color_scheme(_webview: &Webview, _dark: Option<bool>) {}
@@ -45,6 +48,7 @@ pub fn snapshot(
     _w: &Webview,
     _rect: Option<(f64, f64, f64, f64)>,
     _width: f64,
+    _covers: Option<super::policy::Covers>,
     _guard: UrlGuard,
     done: ShotDone,
 ) {

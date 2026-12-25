@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <base href="https://me:url-SECRET@site.example/" />
+    <title>Fields</title>
+    <style>
+      body { margin: 0; }
+      body > * { position: absolute; left: 0; width: 100px; height: 20px; border: 0; padding: 0; margin: 0; }
+    </style>
+  </head>
+  <body>
+    <a href="/more" style="top: 300px">More</a>
+    <input id="typed" style="top: 0" />
+    <input type="password" id="pw" style="top: 30px" />
+    <textarea style="top: 60px">draft</textarea>
+    <select style="top: 90px"><option>One</option></select>
+    <iframe srcdoc="framed" style="top: 120px"></iframe>
+    <div id="open" style="top: 150px"></div>
+    <input type="number" id="half" style="top: 180px" />
+    <input style="top: 400px" />
+    <input value="Send" type="submit" style="top: 430px" />
+    <input value="token" type="hidden" />
+    <input value="unseen" style="top: 460px; visibility: hidden" />
+    <input value="gone" style="display: none" />
+    <script>
+      document.getElementById("typed").value = "me";
+      document.getElementById("pw").value = "hunter2";
+      document.getElementById("open").attachShadow({ mode: "open" }).innerHTML =
+        '<input value="in a tree" style="position: absolute; left: 0; top: 0; width: 100px; height: 20px; border: 0; padding: 0; margin: 0" />';
+    </script>
+  </body>
+</html>

@@ -9,8 +9,9 @@
 //! world with their arguments passed as values — without a user gesture
 //! except for `click` in the agent's own tab — after the tab's live address
 //! is checked again on the main thread (and once more before the answer is
-//! used), results bounded in size and cleaned of terminal controls, page
-//! text in errors kept apart (`WireError::page`), and one line in the
+//! used), no selectors in the owner's tab and its pictures without what is
+//! in its fields, results bounded in size and cleaned of terminal controls,
+//! page text in errors kept apart (`WireError::page`), and one line in the
 //! activity log (tool, tab, URL — never content).
 
 use std::cell::Cell;
@@ -242,11 +243,27 @@ impl Ctx<'_> {
                 let _ = self.wait_nav(id, &snap, Duration::from_secs(15));
             }
         }
-        Ok(Target {
+        let t = Target {
             id,
             label: state::label_for(id),
             own,
-        })
+        };
+        self.still_readable(&t)?;
+        Ok(t)
+    }
+
+    /// The owner's tab may still be read. (`Tab::url` alone doesn't tell: it
+    /// may be the next page's already.)
+    fn still_readable(&self, t: &Target) -> R<()> {
+        if t.own {
+            return Ok(());
+        }
+        let (label, guard) = (t.label.clone(), self.guard(t));
+        main_sync(self.app, move |app| match app.get_webview(&label) {
+            Some(v) => mac::check_tab(&v, guard),
+            None => Err("the tab's page is gone".into()),
+        })?
+        .map_err(|e| self.script_error(t, e))
     }
 
     /// Open a new tab of the caller's (blank, or on `url`).
@@ -702,15 +719,12 @@ impl Ctx<'_> {
     /// Run Foxlite's page helper `cmd` in tab `t` (loading the helpers into
     /// the isolated world first if this document hasn't got them). Only an
     /// agent's `click` in its own tab runs with a user gesture; reading
-    /// never does. In the owner's tab the helpers are told so (`owner`):
-    /// no form-field values at all.
-    fn helper(&self, t: &Target, cmd: &str, mut args: Value, timeout: Duration) -> R<Value> {
+    /// never does. In the owner's tab: `policy::helper_args`.
+    fn helper(&self, t: &Target, cmd: &str, args: Value, timeout: Duration) -> R<Value> {
+        let args = policy::helper_args(args, t.own).map_err(|e| err(ErrorCode::Denied, e))?;
         self.no_dialog(t)?;
         let _working = Working::begin(self.app, t);
         let gesture = t.own && cmd == "act" && args["action"] == "click";
-        if !t.own {
-            args["owner"] = Value::Bool(true);
-        }
         let call_args = vec![
             ("cmd".to_string(), cmd.to_string()),
             ("args".to_string(), args.to_string()),
@@ -756,6 +770,12 @@ impl Ctx<'_> {
             return Err(e);
         }
         Ok(v)
+    }
+
+    /// What pictures of the owner's tab must not show now.
+    fn covers(&self, t: &Target) -> R<policy::Covers> {
+        let found = self.helper(t, "fields", json!({}), Duration::from_secs(5))?;
+        policy::Covers::read(found).map_err(|e| err(ErrorCode::Denied, e))
     }
 }
 
@@ -1430,6 +1450,7 @@ fn wait(ctx: &Ctx, a: WaitArgs) -> R<ToolResult> {
         policy::check_text("url_contains", u, 2000).map_err(invalid)?;
         loop {
             ctx.check_cancel()?;
+            ctx.still_readable(&t)?;
             if ctx.page_state(t.id).0.contains(u.as_str()) {
                 break;
             }
@@ -1762,6 +1783,15 @@ fn screenshot(ctx: &Ctx, a: ShotArgs) -> R<ToolResult> {
         .map(f64::from)
         .unwrap_or(default_w)
         .clamp(64.0, 3000.0);
+    let covers = if t.own { None } else { Some(ctx.covers(&t)?) };
+    // (Drawn whole, a page is laid out anew: the boxes would be elsewhere.)
+    if a.full_page && covers.as_ref().is_some_and(|c| !c.is_empty()) {
+        return Err(err(
+            ErrorCode::Denied,
+            "the owner's page has filled form fields or frames in it, which pictures of their \
+             tab don't show — take it without full_page (they are painted over there)",
+        ));
+    }
     let (tx, rx) = mpsc::channel();
     let label = t.label.clone();
     let what;
@@ -1819,12 +1849,13 @@ fn screenshot(ctx: &Ctx, a: ShotArgs) -> R<ToolResult> {
                 .clamp(16.0, 3000.0),
             None => width,
         };
-        let guard = ctx.guard(&t);
+        let (guard, covers) = (ctx.guard(&t), covers.clone());
         main_async(ctx.app, move |app| match app.get_webview(&label) {
             Some(v) => mac::snapshot(
                 &v,
                 rect,
                 out_w,
+                covers,
                 guard,
                 Box::new(move |r| {
                     let _ = tx.send(r);
@@ -1843,6 +1874,12 @@ fn screenshot(ctx: &Ctx, a: ShotArgs) -> R<ToolResult> {
         Some(Err(e)) => return Err(err(ErrorCode::PageError, format!("screenshot failed: {e}"))),
         None => return Err(err(ErrorCode::Timeout, "screenshot timed out")),
     };
+    if covers.is_some_and(|before| ctx.covers(&t).ok() != Some(before)) {
+        return Err(err(
+            ErrorCode::PageError,
+            "the owner's page changed while the picture was taken — try again",
+        ));
+    }
     if png.len() > policy::MAX_IMAGE_BYTES {
         return Err(err(
             ErrorCode::Limit,

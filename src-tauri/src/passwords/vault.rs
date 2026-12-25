@@ -5,7 +5,7 @@
 //! that only exists in the macOS Keychain (`mac.rs`):
 //!
 //! ```text
-//! "FXPW" 0x01 | 8-byte key id | 24-byte nonce | XChaCha20-Poly1305(JSON) + tag
+//! "FXPW" 0x02 | 8-byte key id | 24-byte nonce | XChaCha20-Poly1305(JSON) + tag
 //! ```
 //!
 //! A new random nonce every time it is written; the header is authenticated
@@ -16,6 +16,14 @@
 //! under a new id (`begin`), never one that is already there: any program
 //! can put an item into the Keychain, wait for Foxlite to seal the owner's
 //! passwords with it, and read them.
+//!
+//! What this doesn't stop: a program running as the owner can write a whole
+//! `passwords.enc` as well as the Keychain item for it, or put an older copy
+//! of the real file back (with the passwords and the Touch ID switch of that
+//! day). Before Foxlite gets to use somebody else's Keychain item macOS asks
+//! the owner; telling such an item apart from our own takes a Developer ID.
+//! Changing the key now and then would only narrow it, and make every backup
+//! of the file worthless.
 //!
 //! Two Foxlites can run at once (`open -n`, a copy on a disk image). Every
 //! change therefore takes its turn (a lock on `passwords.lock`), first reads
@@ -42,7 +50,7 @@ pub const FILE: &str = if cfg!(debug_assertions) {
 } else {
     "passwords.enc"
 };
-const MAGIC: &[u8; 5] = b"FXPW\x01";
+const MAGIC: &[u8; 5] = b"FXPW\x02";
 const ID: usize = 8;
 const NONCE: usize = 24;
 /// What is in front of the sealed part.
@@ -493,6 +501,11 @@ impl Vault {
         let mut id: KeyId = [0; ID];
         generate::random(&mut id).map_err(OpenError::Io)?;
         let key = make(&id)?;
+        // The Keychain adds an item to one place and looks for it in others:
+        // only a key that can be found again is one to seal passwords with.
+        if read(&id)? != key {
+            return Err(OpenError::Refused(0));
+        }
         let mut vault = Vault {
             key: Some((id, key)),
             ..Vault::empty(path)
@@ -730,6 +743,9 @@ impl Vault {
         // kept apart.
         self.change(|d| {
             let (mut added, mut updated) = (0, 0);
+            // Logins this import has changed or added: the file can name one
+            // twice, and `old` is for the password from before the import.
+            let mut touched = std::collections::HashSet::new();
             type Whose = (String, Option<String>, String);
             let mut index: std::collections::HashMap<Whose, usize> = d
                 .logins
@@ -755,6 +771,7 @@ impl Vault {
                 }
                 match index.get(&whose) {
                     Some(&i) if d.logins[i].pass == row.pass => {}
+                    Some(&i) if !touched.insert(i) => d.logins[i].pass = row.pass,
                     Some(&i) => {
                         d.logins[i].set_pass(row.pass, now);
                         updated += 1;
@@ -931,7 +948,11 @@ mod tests {
         use std::cell::Cell;
         let made = Cell::new([0; ID]);
         let start = |path: &Path| {
-            let planted = |_: &KeyId| panic!("looked for a key to use");
+            // (Only asked for the one just made.)
+            let planted = |id: &KeyId| {
+                assert_eq!(*id, made.get(), "looked for a key to use");
+                Ok(key(7))
+            };
             let make = |id: &KeyId| {
                 assert_ne!(*id, [0; ID]);
                 assert_ne!(*id, made.replace(*id), "an id of its own");
@@ -1254,6 +1275,47 @@ mod tests {
         assert!(v.add_new(&page, "", Secret::new("4"), 4).is_err());
         assert_eq!(v.logins().len(), 2);
         assert_eq!(v.logins()[0].pass.show(), "1");
+    }
+
+    /// A file of another layout is told by its version, not by a key id that
+    /// nobody has.
+    #[test]
+    fn a_file_of_another_version_is_not_read() {
+        let mut other = seal(&[1; ID], &key(7), br#"{"logins":[]}"#).unwrap();
+        assert_eq!(key_id(&other), Some([1; ID]));
+        other[MAGIC.len() - 1] -= 1;
+        assert_eq!(key_id(&other), None);
+        let path = dir("other-version").join(FILE);
+        fs::write(&path, &other).unwrap();
+        let opened = Vault::open(path.clone(), |_| panic!("looked for a key"));
+        assert_eq!(opened.unwrap_err(), OpenError::Unreadable);
+        assert_eq!(fs::read(&path).unwrap(), other, "left as it is");
+    }
+
+    /// macOS said the key was stored, but it can't be found again.
+    #[test]
+    fn nothing_is_sealed_with_a_key_that_cannot_be_read_back() {
+        let path = dir("lost-key").join(FILE);
+        let begun = Vault::begin(path.clone(), |_| Err(KeyError::Missing), |_| Ok(key(7)));
+        assert!(begun.is_err() && !path.exists());
+        let begun = Vault::begin(path.clone(), |_| Ok(key(8)), |_| Ok(key(7)));
+        assert!(begun.is_err() && !path.exists());
+    }
+
+    /// One export with the same login twice.
+    #[test]
+    fn an_import_keeps_the_password_that_was_there() {
+        let (_, mut v) = vault("import-twice");
+        let page = site("https://a.example");
+        let id = v.save(&page, None, "me", Secret::new("mine"), 1).unwrap();
+        let rows = super::super::csv::read(
+            "url,username,password\nhttps://a.example,me,older\nhttps://a.example,me,oldest\n",
+        )
+        .unwrap()
+        .rows;
+        v.import(rows, 2).unwrap();
+        v.restore(id, 3).unwrap();
+        assert_eq!(v.get(id).unwrap().pass.show(), "mine");
     }
 
     #[test]

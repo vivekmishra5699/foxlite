@@ -16,6 +16,9 @@ use crate::{blocklist, profiles, state, tabs, url_util};
 #[tauri::command]
 pub fn navigate(app: AppHandle, webview: tauri::Webview, input: String, typed: Option<bool>) {
     crate::windows::focus_from(&app, &webview);
+    if tabs::reload_made_up(&app, &input) {
+        return;
+    }
     let tab = typed
         .unwrap_or(false)
         .then(|| state::lock(&app).active_tab().map(|t| t.label()))
@@ -416,7 +419,8 @@ pub fn show_menu(
 /// Reveal a downloaded file in the OS file manager.
 #[tauri::command]
 pub fn reveal_path(path: String) {
-    if path.is_empty() {
+    // (Anything else, `open` could take for an option.)
+    if !std::path::Path::new(&path).is_absolute() {
         return;
     }
     #[cfg(target_os = "macos")]

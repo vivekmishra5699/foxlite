@@ -104,13 +104,16 @@ rest of the system, and the app itself is a ~5 MB binary.
   Edge, Brave, Safari, Firefox, 1Password or Bitwarden, and export. Filling,
   showing, copying and exporting ask for **Touch ID** or your Mac's password
   (for filling you can switch that off). A suggested password is saved before
-  it is filled in, so it can't get lost. Private tabs can fill but never save;
-  agents and installed web apps have no access; all profiles share one list.
+  it is filled in, so it can't get lost. The key stays in this Mac's Keychain
+  and the file is of no use without it: before you move to another Mac,
+  export. Private tabs can fill but never save; agents and installed web apps
+  have no access; all profiles share one list.
 - **Login prompts** — routers, staging sites and intranets that ask for a name
   and password through HTTP (Basic, Digest, NTLM) get a sheet that says which
   server asks and whether the password travels unencrypted. Cancel is heard:
   a page can't ask again and again. A login is saved, if you ticked that,
-  once the server has taken it.
+  once the server has taken it. You stay signed in until you quit or clear
+  cookies and site data.
 - **Reader** (⌥⌘R, or the button in the address field where a page has an
   article) — the text without everything around it, in serif or sans, the size
   you like, light, sepia or dark; the page stays as it was underneath
@@ -140,10 +143,11 @@ rest of the system, and the app itself is a ~5 MB binary.
 - **Privacy** — **HTTPS-first** (on by default): pages opened as `http://`
   from links, bookmarks, history and pop-ups are tried over HTTPS first,
   and a site without working HTTPS asks before continuing unencrypted
-  ("continue over http" is remembered until you quit — in a private tab,
-  for that tab only). Your own network is left alone, and so is an address
-  you type yourself with `http://`, in that tab. WebKit's **tracking
-  prevention** (third-party cookies blocked), its state shown in Settings;
+  ("continue over http" is remembered until you quit, in that profile — in a
+  private tab, for that tab only). Your own network is left alone, and so is
+  an address you type yourself with `http://`, in that tab. WebKit's
+  **tracking prevention** (third-party cookies blocked), its state shown in
+  Settings;
   WebKit's **fingerprinting protection** (on by default, macOS 14+).
   **Clear when Foxlite quits**: history, cookies and site data, cache, the
   download list — each optional, all off by default.
@@ -173,8 +177,8 @@ rest of the system, and the app itself is a ~5 MB binary.
   private tabs are open); ☰ and Settings ▸ About offer the download. Can be
   turned off.
 - **Developer** — Web Inspector (⌥⌘I) — docked inside the page area (bottom,
-  left or right) or in its own window — View Source (⌥⌘U), reload ignoring
-  cache, custom User-Agent, clear site data.
+  left or right) or in its own window, never on Foxlite's own pages — View
+  Source (⌥⌘U), reload ignoring cache, custom User-Agent, clear site data.
 - **Agents & automation** — AI agents (Claude Code, Codex, any MCP client)
   and shell scripts can drive Foxlite in tabs of their own: read pages as
   Markdown, search, screenshot, click and type, read console messages and
@@ -311,11 +315,15 @@ cookies or logins unless you turn on *Use my signed-in session* (turning it
 off again closes the agent tabs that had it; the agent is told). They see
 only the tabs they opened; with *Let agents read the tab I'm looking at* on,
 they may also read (never change) the page in front of you — without any
-form-field values, and never with a regular expression (plain-text `find`
-only); turning it off stops it at once, mid-call included. They never see
-private tabs, Foxlite's own pages, `file:` URLs, web-app windows, your
-history, bookmarks, downloads, settings, passwords or site permissions, and
-nothing they do downloads a file or opens another app.
+form-field values, and never with a CSS selector or a regular expression
+(plain-text `find`, or `snapshot` and its refs); turning it off stops it at
+once, mid-call included. In pictures of it, filled fields and frames are
+painted over; there is no picture when that can't be done: a full-page one of
+a page that has any, any of a page you pinched larger, or on a macOS too old
+to look into closed shadow trees. They never see private tabs, Foxlite's own
+pages, `file:` URLs, web-app windows, your history, bookmarks, downloads,
+settings, passwords or site permissions, and nothing they do downloads a file
+or opens another app.
 
 Agent tabs load web pages only: `http`/`https` and `about:blank` in the main
 frame (frames may also hold `about:srcdoc`, `data:` and web-origin `blob:`
@@ -325,15 +333,17 @@ server redirect or history asked — and a refused main-frame navigation is
 reported to the agent as an error. Their webviews (`agent-{id}`) have no IPC
 at all. Page helpers and `evaluate` run without a user gesture (no user
 activation), except `click`; and agent tabs never get a file chooser (the
-agent is told), fullscreen or the clipboard API. Password, new-password,
-one-time-code and payment-card field values never reach an agent from any
-tab. Their pages go through the same blocking, tracking prevention and
-HTTPS-first as yours; `localhost` and your network are open to them only in
-their own session — with your session, every request (frames, scripts,
-images, fetch, WebSockets) to loopback or private addresses, `localhost` and
-local names is blocked. A public name that resolves to a private address
-(DNS rebinding) is not caught: the check is on names and addresses as
-written, not on DNS answers.
+agent is told), fullscreen or the clipboard API. No tool shows what is in a
+password, new-password, one-time-code or payment-card field. But `evaluate`
+runs any script in the agent's own tabs, and a script can read every field
+there: don't type a password into an agent's tab that the agent shouldn't
+know. (Foxlite never fills in a saved login there.) Their pages go through the
+same blocking, tracking prevention and HTTPS-first as yours; `localhost` and
+your network are open to them only in their own session — with your session,
+every request (frames, scripts, images, fetch, WebSockets) to loopback or
+private addresses, `localhost` and local names is blocked. A public name that
+resolves to a private address (DNS rebinding) is not caught: the check is on
+names and addresses as written, not on DNS answers.
 
 Everything taken from a page reaches the agent fenced as untrusted page
 content (a fresh random fence per answer), page text in error messages
@@ -392,12 +402,14 @@ the tabs on screen (one tab, or a split pair with the divider between them);
 `layout.rs` puts the webviews there, and `native_split.rs` draws the divider
 and the focused pane's ring as small AppKit views. Home, settings, history and
 view-source are bundled local pages loaded into a tab webview; the
-`internal-pages` capability (`local: true`) gives them Tauri's core API, and
+`internal-pages` capability (`local: true`) lets them hear events, and
 Tauri hands the app's own commands only to pages on a local origin — external
 pages in the same webview get neither. On top of that the app's commands are
 refused to any webview that isn't the chrome or an owner's tab
-(`state::may_invoke`), and a web page can't navigate a webview to one of
-Foxlite's pages.
+(`state::may_invoke`), a tab gets only those the page in it needs
+(`own_pages.rs`: a page that calls a new one needs it on its list, or a unit
+test fails), and a web page can't navigate a webview to one of Foxlite's
+pages.
 
 Some chrome must paint *over* the page, which a chrome-sized webview can't:
 the address-bar dropdown, the downloads panel, the ⌃⇥ switcher, and tucked-away
@@ -495,7 +507,7 @@ src-tauri/src/
                               JS dialogs + ⌘-click policy on wry's delegates, clipboard
   native_split.rs             split view's divider and focus ring (AppKit views)
   native_panel.rs             native list under a page's field and question over the page
-                              (AppKit; saved logins, "Save password?")
+                              (AppKit; saved logins, "Save password?", a pop-up's notices)
   page_world.rs               Foxlite's isolated script world in the owner's pages: scripts,
                               messages, calls — each checked against WebKit's frame origin
   passwords/                  saved passwords: mod.rs (offer, fill, save), vault.rs (the
@@ -530,7 +542,7 @@ src-tauri/src/
                               fetch.rs (downloads), convert.rs (lists → rules, the twin
                               of tools/blocklist/build.mjs), text.rs (big buffers whose
                               memory goes back to the system)
-  menu.rs · commands.rs · url_util.rs · watchdog.rs
+  menu.rs · commands.rs · own_pages.rs · url_util.rs · watchdog.rs
   selftest.rs · selftest/ · selftest_privacy.rs   scripted self-tests (debug builds)
   webkit_probe.rs             windowless tests of the WebKit hooks (tests/webkit.rs)
 src-tauri/Info.plist          http/https + HTML document types (default-browser choice)
@@ -563,10 +575,10 @@ tools/agent-tests/            page-helper tests in headless WebKit (saved fixtur
   is injected into pages for either. HTTPS-first rides on the
   navigation-policy hook that is already there: no script, no polling.
 - **One small script in pages, for passwords** — `passwords/page.js` listens
-  for a focused login field and a sent form, in an isolated world; no timers,
-  no observers, and not there at all with both passwords settings off. The
-  reader costs one short check when a page has loaded; its own code loads only
-  when you open it.
+  for a focused login field and a sent form, in an isolated world; no
+  observers, no timers but a few short ones after either, and not there at
+  all with both passwords settings off. The reader costs one short check when
+  a page has loaded; its own code loads only when you open it.
 - **Zen costs nothing while hidden** — the chrome webview shrinks to the
   frame's 8 px edge, which only hears the pointer when it gets there: no idle
   timers, no polling.
@@ -653,12 +665,12 @@ mock control socket (`src-tauri/tests/agent_cli.rs`, with
 of who is listening); a release build ignores it.
 
 `cargo test --test webkit` drives the real WebKit hooks — per-site blocking,
-login prompts, what the address bar is told, who may open Foxlite's own pages,
-the isolated world, filling and saving logins and what a page can try against
-that, the reader and the native panels — in web views that are never
-put on screen, against a server on localhost, with a temporary store and a
-made-up key (never the Keychain). `FOXLITE_PROBE_SHOTS=<folder>` also draws the
-panels to pictures.
+login prompts, what the address bar is told, who may open Foxlite's own pages
+and that no Web Inspector gets into them, downloads, the isolated world,
+filling and saving logins and what a page can try against that, the reader and
+the native panels — in web views that are never put on screen, against a
+server on localhost, with a temporary store and a made-up key (never the
+Keychain). `FOXLITE_PROBE_SHOTS=<folder>` also draws the panels to pictures.
 
 The basics test uses a private pasteboard, never your clipboard. The tests
 that change settings put back what they changed when they finish (the
@@ -698,6 +710,14 @@ Guardrails (from the 2026-08 audit and since — please keep them):
   pop-up's page (`windows::retire_webview` / `retire_page`) — wry leaks
   them running otherwise.
 - Internal pages are detected by **app origin**, not path suffix.
+- Full screen has no address bar, so a native notice says whose page it is
+  (`full_screen.rs`). Every web view the owner sees is watched for it
+  (`tabs::build_tab`, `tabs::open_popup`).
+- A visit counts for suggestions only when the owner went there
+  (`native::owner_arrived` → `Store::owner_visit`); where a page takes itself
+  is history and no more (`HistoryEntry::by_page`).
+- Never `Webview::url()`: wry panics while WebKit has no address to give, and
+  a page can bring that about. `native::page_url` is the page on screen.
 - Foxlite's own schemes (`tauri:`, `ipc:`, `wallpaper:`) load in a web view
   only when Foxlite does it — a new view's first load, a load it marked
   (`native::expect_app_load`), a link from one of its pages, back/forward —
@@ -787,24 +807,27 @@ Guardrails (from the 2026-08 audit and since — please keep them):
   Tauri, AppKit or WebKit (`cli/`).
 - An agent sees and acts only on its own tabs (`policy::decide`), and only
   while they show a web page; the owner's front tab only to read, only when
-  allowed, never its form-field values; never private tabs, internal pages,
-  `file:` URLs or web-app windows. The live address is checked on the main
-  thread before every helper / script / picture and again before its answer
-  is used. Agent tabs: background only, badged and grouped, labelled
-  `agent-{id}` (no IPC), web pages only in every frame
-  (`policy::agent_navigation`), a temporary data store unless the owner
-  opted in (then no local network, by navigation check and content rules),
-  no history / session / favicon cache, no downloads, permissions, pop-up
-  windows, file chooser, fullscreen or clipboard, dialogs held for the agent
-  (`native.rs` hooks → `agent::mac`).
+  allowed, never its form-field values — so no selectors there
+  (`policy::helper_args`), and pictures with filled fields and frames painted
+  over (`policy::Covers`); never private tabs, internal pages, `file:` URLs
+  or web-app windows. The live address is checked on the main thread before
+  every helper / script / picture and again before its answer is used: the
+  page's own and the one it is loading (`mac::check`). Agent tabs:
+  background only, badged and grouped, labelled `agent-{id}` (no IPC), web
+  pages only in every frame (`policy::agent_navigation`), a temporary data
+  store unless the owner opted in (then no local network, by navigation check
+  and content rules), no history / session / favicon cache, no downloads,
+  permissions, pop-up windows, file chooser, fullscreen or clipboard, dialogs
+  held for the agent (`native.rs` hooks → `agent::mac`).
 - Page helpers run in Foxlite's isolated content world, loaded on demand,
   without a user gesture except `click`; caller data reaches page scripts
   only as argument values, never spliced into source. Capture scripts exist
   only in agent tabs (rate-limited in the page and in the app). Page text
   reaches agents fenced as untrusted (`wire::fence_page_text`, a fresh nonce
   per answer) — in errors too (`WireError::page`) — and cleaned of terminal
-  controls and bidi overrides (`wire::clean_text`). Password, card and
-  one-time-code values never leave a page.
+  controls and bidi overrides (`wire::clean_text`). No helper gives out
+  password, card or one-time-code values (`evaluate`, in the agent's own tab,
+  can read them).
 - No tool reads or changes settings, history, bookmarks, downloads, stored
   permissions or the owner's cookies; `evaluate` runs only in the agent's
   own tabs.
@@ -816,21 +839,37 @@ Guardrails (from the 2026-08 audit and since — please keep them):
   question and the list are AppKit views — never HTML in a page or in the
   chrome — and a page can time them to come up under a click: a click counts
   only after a pause without one (`native_panel::Guard`). The list is for real
-  focus in a field one can see, in the window in front.
+  focus in a field one can see (not see-through, tiny, covered or off screen:
+  `usable` and `inSight` in `page.js`), in the window in front.
 - No password is logged, put in an event or sent to a page of ours, except
   the one the owner asked Settings to show (`passwords_show`); private tabs
   never save or remember; agents' tabs, web apps and the chrome have no
   `page_world` at all.
 - The owner gives Touch ID before a password is filled in. Only the sealed
   file can say otherwise (`Contents::unasked`), never settings.json, which any
-  program or person at this Mac can edit. What gives away everything at once
-  (export, switching the question off) asks even if they just gave it. The
-  first step of a two-step login gets the name only.
+  program or person at this Mac can edit. In Settings it counts for a minute,
+  for the login it was given for. What gives away everything at once (export,
+  switching the question off) asks even if they just gave it. The first step
+  of a two-step login gets the name only.
+- What settings.json says is only as good as whoever wrote it: the update
+  links in it are checked like GitHub's reply (`update::saved`), and only this
+  project's releases pass.
 - A new vault file gets a new key under a new, random Keychain name
-  (`Vault::begin`); a key that was already there is never used for it.
-- Release builds keep the hardened runtime and get no entitlements
-  (`tauri.conf.json`): that is what keeps other programs from loading code
-  into Foxlite or reading its memory, passwords included.
+  (`Vault::begin`); a key that was already there is never used for it. (A
+  program that plants a whole vault file *and* its Keychain item isn't stopped
+  by that, only by macOS asking the owner: see the top of `vault.rs`.)
+- Release builds keep the hardened runtime (`tauri.conf.json`): that is what
+  keeps other programs from loading code into Foxlite or reading its memory,
+  passwords included. They get the three entitlements in `Entitlements.plist`
+  — camera, microphone, location: without them macOS refuses those without
+  asking — and never one that opens the runtime again
+  (`com.apple.security.cs.*`, `get-task-allow`). No comments in that file:
+  not everything that reads it copes with them. Web apps are signed the same
+  way (`webapp/bundle.rs`).
+- Foxlite's own pages can't be inspected in release builds, not even with an
+  inspector that was open on the page before: `native::decide_policy` closes
+  it and switches it off before one loads, `native::allow_inspector` switches
+  it on again once a site's page is there.
 - The Keychain is touched only when there is something to read or save, and
   never on the main thread (macOS may ask the owner first). The vault file is
   written whole and swapped in; a file that can't be read is kept, never
@@ -844,13 +883,22 @@ Guardrails (from the 2026-08 audit and since — please keep them):
   owner asked for shows at once — so call `native::owner_goes` (or
   `owner_reloads`) right before every load that is the owner's doing. No page
   is left out: one a site made up (`blob:`, `data:`, `about:`) shows as that
-  (`tabs::show_made_up`), never under the address that was there before. A
-  pop-up has no address bar, so its title starts with the host WebKit
-  committed (`url_util::popup_title`).
+  (`tabs::show_made_up`), never under the address that was there before. It
+  can't be loaded later, so it is no visit, and the session, Reopen Closed
+  Tab, Duplicate and bookmarks take the real page before it, which the tab
+  remembers in memory (`Tab::lasting`). A pop-up has no address bar, so its
+  title starts with the host WebKit committed (`url_util::popup_title`).
 - A login inside an address (`https://name:password@site`) is never shown or
-  written to disk: `url_util::without_login`.
+  written to disk: whatever keeps an address (tab, visit, bookmark, download,
+  icon) takes it through `url_util::without_login`, and `Store::drop_logins`
+  cleans files from before. Only memory has the whole one, for a new tab's
+  first load (`Tab::first_load`) and a download's retry (`downloads.rs`).
+- A server's error page is never saved as the file asked for: a download
+  answered with a status of 400 or more has failed (`native.rs`, `refused`).
 - A server's redirect never leads to one of Foxlite's own pages, whoever
-  started the load (`url_util::app_navigation_allowed`).
+  started the load, and they never load in a frame or a pop-up
+  (`url_util::app_navigation_allowed`). The password commands answer the tab
+  whose committed document is the settings page, not whoever has its address.
 - Scripts of ours in the owner's pages run in `page_world`'s isolated world
   only, and take what they read from a page as untrusted data.
 - `reader/Readability*.js` are Mozilla's files, unchanged; what they return is

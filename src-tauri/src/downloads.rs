@@ -35,6 +35,38 @@ static POLLING: AtomicBool = AtomicBool::new(false);
 /// Downloads the user cancelled (so "failed" reads as "cancelled").
 static CANCELLED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
+/// Id → the address with the login that was in it
+/// (`https://name:password@…`), which a retry needs. Kept nowhere else — not
+/// in the list, on disk or in the log — and dropped with the entry, or when
+/// the file is there.
+static LOGINS: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+
+fn logins() -> std::sync::MutexGuard<'static, Option<HashMap<u64, String>>> {
+    LOGINS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The address download `id` is listed with; a login in `url` is only noted
+/// for a retry.
+fn listed(id: u64, url: String) -> String {
+    let plain = crate::url_util::without_login(&url).into_owned();
+    if plain != url {
+        logins().get_or_insert_with(HashMap::new).insert(id, url);
+    }
+    plain
+}
+
+/// The address a retry of download `id`, listed with `url`, loads.
+fn whole_address(id: u64, url: &str) -> String {
+    let whole = logins().as_ref().and_then(|l| l.get(&id).cloned());
+    whole.unwrap_or_else(|| url.to_string())
+}
+
+fn forget_login(id: u64) {
+    if let Some(l) = logins().as_mut() {
+        l.remove(&id);
+    }
+}
+
 /// Toast notice for the chrome (start / done / failed), as before.
 #[derive(serde::Serialize, Clone)]
 struct Toast {
@@ -167,7 +199,8 @@ fn name_of(path: &str) -> String {
 
 fn started(app: &AppHandle, id: u64, url: String, path: String, origin: StoreKind) {
     let name = name_of(&path);
-    {
+    let url = listed(id, url);
+    let dropped: Vec<u64> = {
         let mut s = store::lock(app);
         // Whose store is it? Nobody's any more (its profile is being
         // deleted): like a private one, kept off disk.
@@ -180,10 +213,11 @@ fn started(app: &AppHandle, id: u64, url: String, path: String, origin: StoreKin
             d.name = name.clone();
             d.resumable = false;
             d.private |= private;
+            Vec::new()
         } else {
             s.downloads.push(DownloadRecord {
                 id,
-                url: crate::url_util::without_login(&url).into_owned(),
+                url,
                 name: name.clone(),
                 path: path.clone(),
                 state: "active".into(),
@@ -195,9 +229,10 @@ fn started(app: &AppHandle, id: u64, url: String, path: String, origin: StoreKin
                 profile: owner.unwrap_or(profiles::DEFAULT),
             });
             let excess = s.downloads.len().saturating_sub(KEEP);
-            s.downloads.drain(..excess);
+            s.downloads.drain(..excess).map(|d| d.id).collect()
         }
-    }
+    };
+    forget_retry(&dropped);
     store::touch(app, Dirty::Downloads);
     toast(app, id, "started", name, path);
     emit(app);
@@ -205,6 +240,7 @@ fn started(app: &AppHandle, id: u64, url: String, path: String, origin: StoreKin
 }
 
 fn finished(app: &AppHandle, id: u64) {
+    forget_login(id);
     let done = update(app, id, |d| {
         d.state = "done".into();
         if d.total > 0 {
@@ -361,7 +397,7 @@ pub fn retry(app: &AppHandle, id: u64) {
             return;
         };
         let name = s.profiles.get(d.profile).map(|p| p.name.clone());
-        (d.url.clone(), d.private, d.profile, name)
+        (whole_address(id, &d.url), d.private, d.profile, name)
     };
     let Some(store) = profiles::resolve(app, profile) else {
         tabs::notice(app, "The profile this was downloaded in is gone");
@@ -380,7 +416,7 @@ pub fn retry(app: &AppHandle, id: u64) {
 /// Drop one entry from the list (the file stays).
 pub fn remove(app: &AppHandle, id: u64) {
     let gone = drop_where(app, |d| d.id == id && d.state != "active");
-    forget_resume(&gone);
+    forget_retry(&gone);
     store::touch(app, Dirty::Downloads);
     emit(app);
 }
@@ -388,7 +424,7 @@ pub fn remove(app: &AppHandle, id: u64) {
 /// "Clear": drop every finished / failed entry (running ones stay).
 pub fn clear(app: &AppHandle) {
     let gone = drop_where(app, |d| d.state != "active");
-    forget_resume(&gone);
+    forget_retry(&gone);
     store::touch(app, Dirty::Downloads);
     emit(app);
 }
@@ -406,11 +442,12 @@ fn drop_where(app: &AppHandle, gone: impl Fn(&DownloadRecord) -> bool) -> Vec<u6
     ids
 }
 
-/// Entries that left the list can't be retried: drop what was kept to
-/// resume them (WebKit's resume data, held in memory).
-fn forget_resume(ids: &[u64]) {
+/// Entries that left the list can't be retried: drop what was kept in
+/// memory for that (WebKit's resume data, the login in the address).
+fn forget_retry(ids: &[u64]) {
     for id in ids {
         native::forget_resume_data(*id);
+        forget_login(*id);
     }
 }
 
@@ -467,6 +504,24 @@ mod tests {
         std::fs::write(dir.join("noext"), "x").unwrap();
         assert_eq!(unique_path(&dir, "noext"), dir.join("noext (1)"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_login_in_an_address_is_kept_for_a_retry_only() {
+        let (with, without) = (
+            "https://me:pw@nas.example/f.iso",
+            "https://nas.example/f.iso",
+        );
+        let id = 9_000_001;
+        assert_eq!(listed(id, with.into()), without);
+        assert_eq!(whole_address(id, without), with);
+        // A retry that starts without one doesn't lose it.
+        assert_eq!(listed(id, without.into()), without);
+        assert_eq!(whole_address(id, without), with);
+        // The entry left the list; one from an earlier launch.
+        forget_login(id);
+        assert_eq!(whole_address(id, without), without);
+        assert_eq!(whole_address(9_000_002, without), without);
     }
 
     #[test]

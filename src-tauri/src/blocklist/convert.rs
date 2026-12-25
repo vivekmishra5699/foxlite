@@ -33,8 +33,9 @@ const MAX_RULES: usize = 600_000;
 /// Collects rules list by list (`add`), then puts them together (`finish`).
 pub struct Converter {
     categories: [Category; CATEGORIES.len()],
-    /// Global: every chunk ends with all of them, because WebKit's
-    /// `ignore-previous-rules` only sees rules of its own compiled list.
+    /// Global: every chunk that `takes_exceptions` ends with all of them,
+    /// because WebKit's `ignore-previous-rules` only sees rules of its own
+    /// compiled list.
     exceptions: Rules,
     /// Rules per chunk (`CHUNK`; smaller in tests).
     chunk: usize,
@@ -240,7 +241,8 @@ impl Converter {
     }
 
     /// Put the chunks together: per category its block rules, then its
-    /// hiding rules, then — in every chunk — all exceptions.
+    /// hiding rules, then — in every chunk that `takes_exceptions` — all of
+    /// those.
     pub fn finish(self, generated: &str, sources: Vec<Source>) -> Result<Converted, String> {
         let Converter {
             categories,
@@ -283,12 +285,17 @@ impl Converter {
                     rules: rules.len(),
                 },
             );
-            let per = chunk - exceptions.len();
+            let after = if takes_exceptions(i) {
+                exceptions.len()
+            } else {
+                0
+            };
+            let per = chunk - after;
             for start in (0..rules.len()).step_by(per) {
                 let end = rules.len().min(start + per);
                 meta.chunks.push(ChunkMeta {
                     category: CATEGORIES[i].to_string(),
-                    rules: end - start + exceptions.len(),
+                    rules: end - start + after,
                 });
                 chunks.push((i, start..end));
             }
@@ -305,13 +312,20 @@ impl Converter {
     }
 }
 
+/// Do the lists' exceptions count in this category? Not among the malware
+/// and phishing hosts: an ad list saying `@@||phish.example^` has no say in
+/// which hosts are dangerous.
+fn takes_exceptions(category: usize) -> bool {
+    CATEGORIES[category] != super::CATEGORY_SECURITY
+}
+
 impl Converted {
     /// Chunk `i` as a JSON array.
     pub fn write_chunk(&self, i: usize, out: &mut dyn Write) -> io::Result<()> {
         let (category, range) = &self.chunks[i];
         out.write_all(b"[")?;
         out.write_all(self.rules[*category].slice(range.clone()).as_bytes())?;
-        if self.exceptions.len() > 0 {
+        if takes_exceptions(*category) && self.exceptions.len() > 0 {
             out.write_all(b",")?;
             out.write_all(self.exceptions.slice(0..self.exceptions.len()).as_bytes())?;
         }
@@ -1103,6 +1117,36 @@ mod tests {
         let exceptions: String = (0..6).map(|i| format!("@@||ok{i}.example^\n")).collect();
         c.add("ads", false, exceptions.as_bytes()).unwrap();
         assert!(c.finish("2026-08-20", Vec::new()).is_err());
+    }
+
+    #[test]
+    fn no_exception_excuses_a_dangerous_host() {
+        let hosts = "phish.example\nmalware.example\nbad.example\nd.example\ne.example\n\
+                     @@||bad.example^\n";
+        let excuse = "||ad.example^\n@@||phish.example^\n@@||malware.example^$document\n\
+                      @@||malware.example^$script\n@@||bad.example^$domain=a.example\n";
+        let mut c = Converter::new();
+        // (Room for three rules and the exceptions, or for six hosts.)
+        c.chunk = 6;
+        for category in ["ads", "privacy", "annoyances"] {
+            c.add(category, false, excuse.as_bytes()).unwrap();
+        }
+        c.add("security", true, hosts.as_bytes()).unwrap();
+        let converted = c.finish("2026-08-20", Vec::new()).unwrap();
+        assert_eq!(converted.meta.exceptions, 3);
+        for (i, chunk) in converted.meta.chunks.iter().enumerate() {
+            let mut json = Vec::new();
+            converted.write_chunk(i, &mut json).unwrap();
+            let rules: Vec<serde_json::Value> = serde_json::from_slice(&json).unwrap();
+            assert_eq!(rules.len(), chunk.rules);
+            let blocks = |r: &&serde_json::Value| r["action"]["type"] == "block";
+            let blocked = rules.iter().filter(blocks).count();
+            match &*chunk.category {
+                "security" => assert_eq!((blocked, rules.len()), (5, 5)),
+                _ => assert_eq!((blocked, rules.len()), (1, 4)),
+            }
+        }
+        assert_eq!(converted.meta.chunks.len(), 4);
     }
 
     #[test]

@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::profiles::{self, Profiles};
+use crate::url_util::without_login;
 
 /// Keep at most this many history entries, of all profiles together (oldest
 /// are dropped past the cap).
@@ -299,6 +300,11 @@ pub struct HistoryEntry {
     /// for the built-in one, so older files and lines read the same.
     #[serde(skip_serializing_if = "is_default_profile")]
     pub profile: u64,
+    /// A page went there by itself (a script): history, but no sign that
+    /// the owner likes to go there — it doesn't count for suggestions. Left
+    /// out of the file otherwise; older files don't have it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub by_page: bool,
 }
 
 fn is_default_profile(id: &u64) -> bool {
@@ -499,24 +505,33 @@ pub fn host_of(url: &str) -> Option<String> {
 }
 
 impl Store {
-    /// Record a page visit in `profile`. Skips an immediate duplicate of its
-    /// last entry so reloads/redirects don't pile up, and visits of a profile
-    /// that is being deleted.
+    /// Record a visit of the owner's in `profile`. Skips an immediate
+    /// duplicate of its last entry so reloads/redirects don't pile up, visits
+    /// of a profile that is being deleted, and pages a site made up (nothing
+    /// leads back).
     pub fn record_visit(&mut self, profile: u64, url: &str, title: &str) {
-        let url = &*crate::url_util::without_login(url);
+        self.record_address(profile, url, title);
+        self.owner_visit(profile, url);
+    }
+
+    /// The same for an address a tab went to, whoever's doing it was: it
+    /// counts for suggestions only once `owner_visit` says so.
+    pub fn record_address(&mut self, profile: u64, url: &str, title: &str) {
+        let url = &*without_login(url);
         let last = self.history.iter().rfind(|e| e.profile == profile);
         if self.history_off
+            || crate::url_util::made_up(url)
             || last.map(|e| e.url.as_str()) == Some(url)
             || !self.profiles.exists(profile)
         {
             return;
         }
-        Self::count(&mut self.url_counts, profile, url);
         self.history.push(HistoryEntry {
             url: url.to_string(),
             title: title.to_string(),
             ts: now_secs(),
             profile,
+            by_page: true,
         });
         if self.history.len() > HISTORY_TRIM_AT {
             let excess = self.history.len() - HISTORY_CAP;
@@ -528,12 +543,37 @@ impl Store {
         }
     }
 
-    fn count(counts: &mut UrlCounts, profile: u64, url: &str) {
-        let urls = counts.entry(profile).or_default();
-        *urls.entry(url.to_string()).or_insert(0) += 1;
+    /// `profile`'s last visit to `url` was the owner's doing: it counts.
+    /// Returns whether that is news.
+    pub fn owner_visit(&mut self, profile: u64, url: &str) -> bool {
+        let url = &*without_login(url);
+        let is_it = |e: &HistoryEntry| e.profile == profile && e.url == url;
+        let Some(i) = self.history.iter().rposition(is_it) else {
+            return false;
+        };
+        if !self.history[i].by_page {
+            return false;
+        }
+        self.history[i].by_page = false;
+        Self::count(&mut self.url_counts, &self.history[i]);
+        if i < self.history_saved {
+            self.flag_rewrite();
+        }
+        true
+    }
+
+    fn count(counts: &mut UrlCounts, e: &HistoryEntry) {
+        if e.by_page {
+            return;
+        }
+        let urls = counts.entry(e.profile).or_default();
+        *urls.entry(e.url.clone()).or_insert(0) += 1;
     }
 
     fn uncount(counts: &mut UrlCounts, e: &HistoryEntry) {
+        if e.by_page {
+            return;
+        }
         let Some(urls) = counts.get_mut(&e.profile) else {
             return;
         };
@@ -676,7 +716,7 @@ impl Store {
             entries
                 .into_iter()
                 .map(|mut e| {
-                    drop_login(&mut e);
+                    drop_login(&mut e.url);
                     e
                 })
                 .filter(|e| !e.url.is_empty() && !have.contains(&(e.url.clone(), e.ts)))
@@ -766,37 +806,37 @@ impl Store {
         }
         // score: (is_bookmark, visit_count, -len)
         type Key = (bool, usize, isize);
-        fn consider<'a>(
-            best: &mut Option<(Key, &'a str)>,
-            p: &str,
-            cand: &'a str,
-            bm: bool,
-            count: usize,
-        ) {
-            if !starts_ci(cand, p) {
-                return;
-            }
-            let key = (bm, count, -(cand.len() as isize));
-            if best.is_none_or(|(k, _)| key > k) {
-                *best = Some((key, cand));
+        let mut found: Vec<(Key, &str, &str)> = Vec::new();
+        let marks = self.bookmarks.iter().map(|b| (&*b.url, true, 0));
+        let visits = self.url_counts.get(&profile).into_iter().flatten();
+        for (url, bm, count) in marks.chain(visits.map(|(u, c)| (&**u, false, *c))) {
+            let (host, full) = candidates(url);
+            for cand in [Some(host), full].into_iter().flatten() {
+                if starts_ci(cand, &p) {
+                    found.push(((bm, count, -(cand.len() as isize)), cand, host));
+                }
             }
         }
-        let mut best: Option<(Key, &str)> = None;
-        for b in &self.bookmarks {
-            let (h, full) = candidates(&b.url);
-            consider(&mut best, &p, h, true, 0);
-            if let Some(f) = full {
-                consider(&mut best, &p, f, true, 0);
-            }
-        }
-        for (url, count) in self.url_counts.get(&profile).into_iter().flatten() {
-            let (h, full) = candidates(url);
-            consider(&mut best, &p, h, false, *count);
-            if let Some(f) = full {
-                consider(&mut best, &p, f, false, *count);
-            }
-        }
-        best.map(|(_, s)| s.to_string())
+        // A name goes on after one that is whole already (`bank.com` →
+        // `bank.com.evil.example`) only by somebody posing as it, and a page
+        // can visit itself as often as it likes: such a one is never offered.
+        let goes_on = |host: &str, name: &str| {
+            starts_ci(host, name) && host.as_bytes().get(name.len()) == Some(&b'.')
+        };
+        // (Each host once: a site can have thousands of pages here.)
+        let hosts: HashSet<&str> = found.iter().map(|(.., host)| *host).collect();
+        let posing: HashSet<&str> = hosts
+            .iter()
+            .copied()
+            .filter(|host| {
+                p.contains('.') && goes_on(host, &p) || hosts.iter().any(|o| goes_on(host, o))
+            })
+            .collect();
+        found
+            .iter()
+            .filter(|(.., host)| !posing.contains(host))
+            .max_by_key(|(key, ..)| *key)
+            .map(|(_, cand, _)| cand.to_string())
     }
 
     /// Dropdown suggestions for what the user typed (or, for an empty query,
@@ -865,7 +905,8 @@ impl Store {
         for e in own() {
             if !seen.contains(e.url.as_str()) && matches(&e.url, &e.title) {
                 seen.insert(e.url.as_str());
-                let visits = counts.and_then(|c| c.get(&e.url)).copied().unwrap_or(1);
+                // (None: only pages went there, never the owner.)
+                let visits = counts.and_then(|c| c.get(&e.url)).copied().unwrap_or(0);
                 cands.push((
                     (false, prefix_rank(&e.url), visits, e.ts),
                     "history",
@@ -907,7 +948,9 @@ impl Store {
         }
     }
 
+    /// (Bookmarks have no logins in their addresses.)
     pub fn is_bookmarked(&self, url: &str) -> bool {
+        let url = without_login(url);
         self.bookmarks.iter().any(|b| b.url == url)
     }
 
@@ -920,6 +963,7 @@ impl Store {
 
     /// Remove every bookmark of `url` (the ★ toggle).
     pub fn remove_bookmark(&mut self, url: &str) {
+        let url = without_login(url);
         self.bookmarks.retain(|b| b.url != url);
     }
 
@@ -991,7 +1035,7 @@ impl Store {
     fn reindex(&mut self) {
         self.url_counts.clear();
         for e in &self.history {
-            Self::count(&mut self.url_counts, e.profile, &e.url);
+            Self::count(&mut self.url_counts, e);
         }
         self.history_saved = self.history.len();
         self.history_rewrite_since = None;
@@ -1159,14 +1203,62 @@ fn write_atomic(path: &PathBuf, bytes: &[u8]) {
     }
 }
 
-/// Leave the login in `e`'s address out. Was there one?
-fn drop_login(e: &mut HistoryEntry) -> bool {
-    match crate::url_util::without_login(&e.url) {
-        std::borrow::Cow::Owned(url) => {
-            e.url = url;
+/// Leave the login in the address `url` out. Was there one?
+fn drop_login(url: &mut String) -> bool {
+    match without_login(url) {
+        std::borrow::Cow::Owned(plain) => {
+            *url = plain;
             true
         }
         std::borrow::Cow::Borrowed(_) => false,
+    }
+}
+
+impl Store {
+    /// Earlier versions kept logins that were part of an address: take them
+    /// out. Returns the parts that had any, which must be written again.
+    fn drop_logins(&mut self) -> Vec<Dirty> {
+        fn any<'a>(urls: impl Iterator<Item = &'a mut String>) -> bool {
+            urls.map(drop_login).filter(|had| *had).count() > 0
+        }
+        let tabs = self.session.iter_mut().flat_map(|w| w.tabs.iter_mut());
+        let had = [
+            (
+                Dirty::History,
+                any(self.history.iter_mut().map(|e| &mut e.url)),
+            ),
+            (
+                Dirty::Settings,
+                any(self.bookmarks.iter_mut().map(|b| &mut b.url)),
+            ),
+            (Dirty::Session, any(tabs.map(|t| &mut t.url))),
+            (
+                Dirty::Downloads,
+                any(self.downloads.iter_mut().map(|d| &mut d.url)),
+            ),
+            (Dirty::Favicons, any(self.favicons.values_mut())),
+        ];
+        had.into_iter()
+            .filter(|(_, had)| *had)
+            .map(|(d, _)| d)
+            .collect()
+    }
+
+    /// Write what [`Self::drop_logins`] cleaned back to its file in `dir`,
+    /// before the saver is up. (History and settings are the caller's.)
+    fn write_cleaned(&self, dir: &std::path::Path, part: Dirty) {
+        match part {
+            Dirty::Session => {
+                let file = SessionFile {
+                    windows: self.session.clone(),
+                    ..Default::default()
+                };
+                write_json(&dir.join("session.json"), &file);
+            }
+            Dirty::Downloads => write_json(&dir.join("downloads.json"), &self.downloads),
+            Dirty::Favicons => write_json(&dir.join("favicons.json"), &self.favicons),
+            Dirty::History | Dirty::Settings => {}
+        }
     }
 }
 
@@ -1225,6 +1317,7 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
             ..Default::default()
         }
         .into_windows();
+        store.drop_logins();
         store.reindex();
         // Write the new layout now, then keep the old file as a backup.
         write_json(
@@ -1256,12 +1349,14 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
         store.history = read_history(&paths.history());
         store.favicons = read_json(&paths.favicons());
         store.downloads = read_json(&paths.downloads());
-        // Earlier versions kept logins that were part of an address.
-        let logins = store.history.iter_mut().map(drop_login);
-        let logins = logins.filter(|had| *had).count();
+        let cleaned = store.drop_logins();
         store.reindex();
-        if logins > 0 {
-            store.flag_rewrite();
+        for part in cleaned {
+            match part {
+                Dirty::History => store.flag_rewrite(),
+                Dirty::Settings => migrated = true,
+                part => store.write_cleaned(&paths.dir, part),
+            }
         }
         // (Not when the settings were corrupt and moved aside: the profile
         // list may yet be recovered from there.)
@@ -1323,6 +1418,9 @@ fn load_app_mode(dir: &std::path::Path, browser: &std::path::Path) -> Store {
         history_off: true,
         ..Default::default()
     };
+    for part in store.drop_logins() {
+        store.write_cleaned(dir, part);
+    }
     store.reindex();
     store
 }
@@ -1797,6 +1895,65 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_not_completed_to_one_posing_as_it() {
+        let mut s = store_with(&["https://bank.com/", "https://sub.bank.com/"]);
+        // A page changing its address back and forth: as many visits as it
+        // likes.
+        for i in 0..200 {
+            s.record_visit(0, &format!("https://bank.com.evil.example/?{}", i % 2), "");
+        }
+        assert_eq!(s.suggest(0, "ba").as_deref(), Some("bank.com"));
+        assert_eq!(s.suggest(0, "bank.co").as_deref(), Some("bank.com"));
+        assert_eq!(s.suggest(0, "bank.com"), None);
+        // Not visited before: typed out, it stays what was typed.
+        s.record_visit(0, "https://shop.com.evil.example/", "");
+        assert_eq!(s.suggest(0, "shop.com"), None);
+        assert_eq!(s.suggest(0, "sub.b").as_deref(), Some("sub.bank.com"));
+    }
+
+    #[test]
+    fn only_the_owners_visits_count() {
+        let mut s = store_with(&["https://bank.com/", "https://sub.bank.com/"]);
+        let evil = "https://bankers.example/";
+        // Opened by the owner once, then a script at work.
+        s.record_address(0, evil, "");
+        assert!(s.owner_visit(0, evil));
+        assert!(!s.owner_visit(0, evil), "once a visit");
+        for i in 0..200 {
+            s.record_address(0, &format!("{evil}{}", i % 2), "bank.com");
+        }
+        assert_eq!(s.history.len(), 203, "it is all history");
+        assert_eq!(s.url_counts[&0].get(evil), Some(&1));
+        assert_eq!(s.url_counts[&0].get(&format!("{evil}1")), None);
+        s.record_visit(0, "https://bank.com/", "");
+        assert_eq!(s.suggest(0, "ba").as_deref(), Some("bank.com"));
+        assert_eq!(s.suggest(0, "bankers.example/1"), None);
+        // Still found, after what the owner went to.
+        let found = s.suggestions(0, "bank", 10);
+        assert_eq!(found[0].url, "https://bank.com/");
+        assert_eq!(found.len(), 5);
+        // Taken out of the count only if it was in it, and kept on disk.
+        let last = s.history.iter().rposition(|e| e.by_page).unwrap();
+        let (url, ts) = (s.history[last].url.clone(), s.history[last].ts);
+        assert!(s.remove_visit(0, &url, ts));
+        let lines = history_lines(&s.history);
+        let lines = String::from_utf8(lines).unwrap();
+        assert!(lines.contains(r#""by_page":true"#));
+        assert!(!lines.lines().next().unwrap().contains("by_page"));
+        let before = s.url_counts.clone();
+        s.history = lines
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        s.reindex();
+        assert_eq!(s.url_counts, before);
+        // A line from before the mark counts as it did.
+        let old: HistoryEntry =
+            serde_json::from_str(r#"{"url":"https://a.com/","title":"","ts":1}"#).unwrap();
+        assert!(!old.by_page);
+    }
+
+    #[test]
     fn record_visit_dedups_and_counts() {
         let mut s = store_with(&[
             "https://a.com/",
@@ -1894,6 +2051,7 @@ mod tests {
                 title: String::new(),
                 ts: 100 + i as u64 * 100,
                 profile: 0,
+                by_page: false,
             });
         }
         s.reindex();
@@ -2045,15 +2203,81 @@ mod tests {
             title: String::new(),
             ts,
             profile: 0,
+            by_page: false,
         };
         s.import_history(0, vec![entry("http://me:secret@b.example/", 5)]);
         let mut urls: Vec<&str> = s.history.iter().map(|e| e.url.as_str()).collect();
         urls.sort();
         assert_eq!(urls, ["http://b.example/", "https://a.example/x"]);
         // One from before is cleaned when it is read.
-        let mut old = entry("https://me:secret@c.example/", 6);
+        let mut old = entry("https://me:secret@c.example/", 6).url;
         assert!(drop_login(&mut old) && !drop_login(&mut old));
-        assert_eq!(old.url, "https://c.example/");
+        assert_eq!(old, "https://c.example/");
+        // Nothing leads back to a page a site made up.
+        let visits = s.history.len();
+        s.record_visit(0, "blob:https://a.example/1", "");
+        s.record_visit(0, "data:text/html,x", "");
+        assert_eq!(s.history.len(), visits);
+    }
+
+    #[test]
+    fn files_with_logins_in_their_addresses_are_cleaned() {
+        let with = "https://me:secret@a.example/x";
+        let mut s = Store {
+            history: vec![HistoryEntry {
+                url: with.into(),
+                title: String::new(),
+                ts: 1,
+                profile: 0,
+                by_page: false,
+            }],
+            bookmarks: vec![Bookmark {
+                url: with.into(),
+                ..Default::default()
+            }],
+            downloads: serde_json::from_value(serde_json::json!([{ "id": 1, "url": with }]))
+                .unwrap(),
+            session: serde_json::from_value(serde_json::json!([{ "tabs": [{ "url": with }] }]))
+                .unwrap(),
+            ..Default::default()
+        };
+        s.favicons.insert("a.example".into(), format!("{with}.png"));
+        let all = [
+            Dirty::History,
+            Dirty::Settings,
+            Dirty::Session,
+            Dirty::Downloads,
+            Dirty::Favicons,
+        ];
+        assert_eq!(s.drop_logins(), all);
+        let parts = [
+            serde_json::to_string(&s.history),
+            serde_json::to_string(&s.bookmarks),
+            serde_json::to_string(&s.session),
+            serde_json::to_string(&s.downloads),
+            serde_json::to_string(&s.favicons),
+        ];
+        for json in parts.map(Result::unwrap) {
+            assert!(json.contains("https://a.example/x"), "{json}");
+            assert!(!json.contains("secret"), "{json}");
+        }
+        assert!(s.drop_logins().is_empty(), "written once");
+    }
+
+    #[test]
+    fn a_bookmark_never_holds_a_login() {
+        let (with, without) = ("https://me:secret@a.example/x", "https://a.example/x");
+        let mut s = Store::default();
+        s.add_bookmark("A", with);
+        assert_eq!(s.bookmarks[0].url, without);
+        assert!(s.is_bookmarked(with) && s.is_bookmarked(without));
+        s.add_bookmark("A", without);
+        assert_eq!(s.bookmarks.len(), 1, "the same page");
+        let id = s.bookmarks[0].id;
+        assert!(s.edit_bookmark(id, "A", with));
+        assert_eq!(s.bookmarks[0].url, without);
+        s.remove_bookmark(with);
+        assert!(s.bookmarks.is_empty());
     }
 
     #[test]
@@ -2190,7 +2414,13 @@ mod tests {
             r#"{"windows":[{"tabs":[],"active":0,"frame":{"x":1,"y":2,"w":900,"h":700}}]}"#,
         )
         .unwrap();
+        let list = own.join("downloads.json");
+        fs::write(&list, r#"[{"id":7,"url":"https://me:secret@a.example/f"}]"#).unwrap();
         let mut s = load_app_mode(&own, &browser);
+        assert_eq!(s.downloads[0].url, "https://a.example/f");
+        // An address with a login in it is out of the file at once, too.
+        let written: Vec<DownloadRecord> = read_json(&list);
+        assert_eq!(written, s.downloads);
         assert_eq!(s.settings.theme, "light");
         assert!(!s.settings.block_ads);
         assert!(s.bookmarks.is_empty(), "no bookmarks in an app");

@@ -20,6 +20,8 @@
 //! --sign -`), so the bundle's signature is valid and names the app's own
 //! identifier — Apple Silicon only runs signed code, and an ad-hoc signature
 //! of a bundle assembled on this Mac (no quarantine flag) is all it needs.
+//! With the hardened runtime, like Foxlite itself: signing again drops it
+//! unless asked for, and without it any program can load code into the app.
 //!
 //! Everything here is file work and pure helpers; nothing registers the
 //! bundle with LaunchServices or launches it (`install.rs` does that).
@@ -461,13 +463,23 @@ pub fn place_executable(source_exe: &Path, dest: &Path) -> Result<(), String> {
     fs::rename(&tmp, dest).map_err(|e| err("placing the executable", e))
 }
 
+/// What Foxlite itself is signed with (`tauri.conf.json`): camera,
+/// microphone and location, which the hardened runtime otherwise refuses.
+const ENTITLEMENTS: &[u8] = include_bytes!("../../Entitlements.plist");
+
 /// Sign the bundle ad-hoc, with its own identifier, and check the result.
 pub fn sign(bundle: &Path, id: &str) -> Result<(), String> {
+    // (codesign wants them in a file.)
+    let entitlements = std::env::temp_dir().join(format!("{id}-{}.plist", std::process::id()));
+    write_new(&entitlements, ENTITLEMENTS, 0o600)?;
     let out = Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-", "--identifier", id])
+        .args(["--options", "runtime", "--entitlements"])
+        .arg(&entitlements)
         .arg(bundle)
-        .output()
-        .map_err(|e| err("codesign", e))?;
+        .output();
+    let _ = fs::remove_file(&entitlements);
+    let out = out.map_err(|e| err("codesign", e))?;
     if !out.status.success() {
         return Err(format!(
             "codesign: {}",
@@ -973,6 +985,21 @@ mod tests {
             "{info}"
         );
         assert!(info.contains("Signature=adhoc"), "{info}");
+        assert!(info.contains("flags=0x10002(adhoc,runtime)"), "{info}");
+        let sig = Command::new("/usr/bin/codesign")
+            .args(["-d", "--entitlements", "-", "--xml"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let has = String::from_utf8_lossy(&sig.stdout);
+        for name in [
+            "com.apple.security.device.camera",
+            "com.apple.security.device.audio-input",
+            "com.apple.security.personal-information.location",
+        ] {
+            assert!(has.contains(name), "{has}");
+        }
+        assert_eq!(has.matches("<key>").count(), 3, "and nothing else: {has}");
         // No leftovers, and a second build of the same name is refused.
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         assert!(build(&root, "Example.app", &spec).is_err());

@@ -8,7 +8,7 @@ use tauri::{AppHandle, LogicalPosition, Manager};
 use url::Url;
 
 use crate::store::{self, Bookmark, BookmarkFolder, Dirty, Store};
-use crate::{menu, native, tabs};
+use crate::{menu, native, tabs, url_util};
 
 /// The bookmarks bar is folder 0.
 pub const BAR: u64 = 0;
@@ -27,7 +27,7 @@ impl Store {
         self.bookmarks.push(Bookmark {
             id,
             title: title.to_string(),
-            url: url.to_string(),
+            url: url_util::without_login(url).into_owned(),
             folder,
         });
         id
@@ -47,7 +47,7 @@ impl Store {
         match self.bookmarks.iter_mut().find(|b| b.id == id) {
             Some(b) => {
                 b.title = title.to_string();
-                b.url = url.to_string();
+                b.url = url_util::without_login(url).into_owned();
                 true
             }
             None => false,

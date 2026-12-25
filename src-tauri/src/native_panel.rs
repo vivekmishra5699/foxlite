@@ -2,7 +2,8 @@
 //! a login field, and the "Save this password?" question in the page's
 //! top-right corner. AppKit views in the window, above the page's view: the
 //! page can't draw one, cover one or see that one is there, and none ever
-//! takes the keyboard from the page.
+//! takes the keyboard from the page. A pop-up, which has no toolbar for
+//! notices, gets them as a third one (`say`).
 //!
 //! One list at most (there is one focused field); one question per tab,
 //! which hides and comes back with its tab. Nothing is allocated while no
@@ -108,6 +109,8 @@ mod imp {
     const ROW: f64 = 28.0;
     const PAD: f64 = 6.0;
     const ASK_W: f64 = 330.0;
+    /// How long a message stays.
+    const SAY_SECS: f64 = 5.0;
 
     /// Is a click on a panel meant for it?
     #[derive(Clone)]
@@ -167,6 +170,8 @@ mod imp {
     thread_local! {
         static LIST: RefCell<Option<List>> = const { RefCell::new(None) };
         static ASKS: RefCell<HashMap<String, Panel>> = RefCell::new(HashMap::new());
+        /// The message showing; its window keeps it.
+        static SAID: RefCell<objc2::rc::Weak<AnyObject>> = RefCell::default();
     }
 
     pub struct TargetIvars {
@@ -203,7 +208,7 @@ mod imp {
 
     /// A rounded, bordered, opaque box with a shadow, in the window's own
     /// colours.
-    unsafe fn card(w: f64, h: f64) -> Retained<AnyObject> {
+    pub(crate) unsafe fn card(w: f64, h: f64) -> Retained<AnyObject> {
         let b: Retained<AnyObject> =
             msg_send![msg_send![class!(NSBox), alloc], initWithFrame: rect(0.0, 0.0, w, h)];
         let _: () = msg_send![&*b, setBoxType: 4usize]; // NSBoxCustom
@@ -227,14 +232,21 @@ mod imp {
     }
 
     /// Add `child` to `card` at (x, y from the card's top).
-    unsafe fn put(card: &AnyObject, child: &AnyObject, x: f64, top: f64, w: f64, h: f64) {
+    pub(crate) unsafe fn put(
+        card: &AnyObject,
+        child: &AnyObject,
+        x: f64,
+        top: f64,
+        w: f64,
+        h: f64,
+    ) {
         let bounds: NSRect = msg_send![card, frame];
         let _: () = msg_send![child, setFrame: rect(x, bounds.size.height - top - h, w, h)];
         let content: Retained<AnyObject> = msg_send![card, contentView];
         let _: () = msg_send![&*content, addSubview: child];
     }
 
-    unsafe fn text(s: &str, size: f64, bold: bool, dim: bool) -> Retained<AnyObject> {
+    pub(crate) unsafe fn text(s: &str, size: f64, bold: bool, dim: bool) -> Retained<AnyObject> {
         let t: Retained<AnyObject> =
             msg_send![class!(NSTextField), labelWithString: &*NSString::from_str(s)];
         let font: Retained<AnyObject> = if bold {
@@ -585,6 +597,43 @@ mod imp {
         }
     }
 
+    /// Say `what` in the corner of the pop-up `webview` for a moment. The
+    /// next message takes its place.
+    pub fn say(webview: &Webview, what: &str) {
+        let what = what.to_string();
+        with_view(webview, move |page| {
+            unsafe { say_over(page, &what) };
+        });
+    }
+
+    pub(crate) unsafe fn say_over(page: &WKWebView, what: &str) -> Retained<AnyObject> {
+        if let Some(earlier) = SAID.with(|s| s.borrow().load()) {
+            let _: () = msg_send![&*earlier, removeFromSuperview];
+        }
+        let label: Retained<AnyObject> =
+            msg_send![class!(NSTextField), wrappingLabelWithString: &*NSString::from_str(what)];
+        let font: Retained<AnyObject> = msg_send![class!(NSFont), systemFontOfSize: 12.5f64];
+        let _: () = msg_send![&*label, setFont: &*font];
+        // The page keeps the keyboard.
+        let _: () = msg_send![&*label, setSelectable: false];
+        let (page_w, _) = page_size(page);
+        let w = ASK_W.min(page_w - 24.0).max(120.0);
+        let fits: NSSize = msg_send![&*label, sizeThatFits: NSSize::new(w - 28.0, 1e4)];
+        let h = fits.height.ceil();
+        let card = card(w, h + 20.0);
+        put(&card, &label, 14.0, 10.0, w - 28.0, h);
+        let _: () = msg_send![&*card, setAccessibilityLabel: &*NSString::from_str(what)];
+        attach(page, &card, (page_w - w - 12.0).max(4.0), 10.0);
+        let _: () = msg_send![
+            &*card,
+            performSelector: sel!(removeFromSuperview),
+            withObject: std::ptr::null::<AnyObject>(),
+            afterDelay: SAY_SECS
+        ];
+        SAID.with(|s| *s.borrow_mut() = objc2::rc::Weak::from_retained(&card));
+        card
+    }
+
     /// `webkit_probe` only: the panels' views (list, question of `label`).
     #[cfg(debug_assertions)]
     pub(crate) fn views_for_probe(label: &str) -> [Option<Retained<AnyObject>>; 2] {
@@ -678,6 +727,7 @@ mod imp {
     pub fn hide_list() {}
     pub fn ask(_webview: &Webview, _q: Question, _done: Answered) {}
     pub fn drop_ask(_label: &str) {}
+    pub fn say(_webview: &Webview, _what: &str) {}
     pub fn sync() {}
     pub fn forget(_label: &str) {}
     pub fn pop_menu(_webview: &Webview, _field: [f64; 4], _rows: Vec<Row>, _pick: Pick) {}

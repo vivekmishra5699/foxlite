@@ -63,6 +63,9 @@ struct UiState {
     splits: Vec<state::Split>,
     /// Tab groups (their chips; `Tab::group` says who is in which).
     groups: Vec<state::Group>,
+    /// The address the ★ is about ("" = none): the page's, or what it is
+    /// bookmarked as (`again`).
+    star: String,
     /// The window's profile, for its badge — only when there are several.
     profile: Option<crate::profiles::ProfileView>,
 }
@@ -130,6 +133,7 @@ pub fn emit_now(app: &AppHandle) {
                         active: w.active,
                         splits: w.splits.clone(),
                         groups: w.groups.clone(),
+                        star: w.active_tab().and_then(again).unwrap_or_default().0,
                         profile: profiles.iter().find(|p| p.id == w.profile).cloned(),
                     },
                 )
@@ -163,16 +167,17 @@ fn session_of(state: &state::BrowserState) -> Vec<SessionWindow> {
                     continue;
                 }
                 // (Nor is a page that can't be loaded again.)
-                let Some(url) = url_util::lasting(&t.url) else {
+                let Some((url, title)) = t.lasting() else {
                     continue;
                 };
-                if i == w.active {
+                // (Or the nearest one before it, when that one is left out.)
+                if i <= w.active {
                     active = tabs.len();
                 }
                 saved.insert(t.id, tabs.len());
                 tabs.push(SessionTab {
                     url,
-                    title: t.title.clone(),
+                    title,
                     page: t.page.clone(),
                     pinned: t.pinned,
                     group: t.group,
@@ -266,9 +271,11 @@ pub fn focused_chrome_label(app: &AppHandle) -> String {
 // ---- tab records ------------------------------------------------------------
 
 fn new_tab_record(default_zoom: f64, id: usize, url: String, page: String, incognito: bool) -> Tab {
+    let shown = url_util::without_login(&url).into_owned();
     Tab {
         id,
-        url,
+        first_load: (shown != url).then_some(url),
+        url: shown,
         title: String::new(),
         loading: false,
         incognito,
@@ -289,6 +296,7 @@ fn new_tab_record(default_zoom: f64, id: usize, url: String, page: String, incog
         group: None,
         agent: None,
         viewport: None,
+        behind: None,
     }
 }
 
@@ -453,7 +461,8 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         return false;
     };
     let (pos, size, target, incognito, transparent, agent, profile, store_id) = {
-        let state = state::lock(app);
+        let mut state = state::lock(app);
+        let with_login = state.tab_mut(id).and_then(|t| t.first_load.take());
         let (Some(tab), Some(win)) = (state.tab(id), state.win(&win_label)) else {
             return false;
         };
@@ -467,7 +476,8 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         let target = if agent {
             WebviewUrl::External("about:blank".parse().expect("about:blank parses"))
         } else {
-            target_for(&tab.url, &tab.page, tab.incognito)
+            let url = with_login.as_ref().unwrap_or(&tab.url);
+            target_for(url, &tab.page, tab.incognito)
         };
         (
             pos,
@@ -581,6 +591,8 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         // Zero-polling URL / back-forward tracking (macOS).
         let kvo_app = app.clone();
         native::observe_nav(&view, Box::new(move |nav| on_nav_state(&kvo_app, id, nav)));
+        // Full screen has no address bar: a notice says whose page it is.
+        crate::full_screen::watch(&view);
         // The owner's tab: Foxlite's isolated world (saved passwords).
         if agent.is_none() {
             crate::passwords::attach(app, &view);
@@ -1126,8 +1138,9 @@ const MADE_UP_CAP: usize = 2048;
 
 /// `tab` shows a page a site made up (`url_util::made_up`). Any page can put
 /// one in its tab, an ad's frame or a pop-up in another one's: it gets its
-/// own address, or it would stand under the site's that was there before.
-/// Not a visit: nothing leads back to it. Returns whether that changed.
+/// own address, or it would stand under the site's that was there before —
+/// which is remembered (`Tab::behind`). Not a visit: nothing leads back to
+/// it. Returns whether that changed.
 fn show_made_up(tab: &mut Tab, url: &str) -> bool {
     // (Agents' tabs start blank and are kept off anything but the web; a
     // new tab may say it is blank before its first page is there.)
@@ -1137,6 +1150,9 @@ fn show_made_up(tab: &mut Tab, url: &str) -> bool {
     let url: String = url.chars().take(MADE_UP_CAP).collect();
     if tab.discarded || tab.url == url {
         return false;
+    }
+    if tab.behind.is_none() && !tab.url.is_empty() && !url_util::made_up(&tab.url) {
+        tab.behind = Some((tab.url.clone(), tab.title.clone()));
     }
     tab.url = url;
     tab.page.clear();
@@ -1202,10 +1218,25 @@ fn apply_url(app: &AppHandle, id: usize, url: &str) -> bool {
         }
     };
     if let Some((profile, u)) = visit {
-        store::lock(app).record_visit(profile, &u, "");
+        store::lock(app).record_address(profile, &u, "");
         store::touch(app, Dirty::History);
     }
     changed
+}
+
+/// Tab `id` has a new page, and the owner took it there: `apply_url`'s visit
+/// counts for suggestions. (What a page does to its own address doesn't.)
+fn count_visit(app: &AppHandle, id: usize) {
+    let visit = {
+        let state = state::lock(app);
+        let tab = state.tab(id).filter(|t| t.owners() && !t.url.is_empty());
+        tab.map(|t| t.url.clone()).zip(state.profile_of_tab(id))
+    };
+    if let Some((url, profile)) = visit {
+        if store::lock(app).owner_visit(profile, &url) {
+            store::touch(app, Dirty::History);
+        }
+    }
 }
 
 fn on_title(app: &AppHandle, id: usize, title: String) {
@@ -1328,9 +1359,19 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
     if !finished {
         // Committed: an HTTPS-first upgrade of this tab is over.
         crate::https_first::committed(&label_for(id), &url);
+        crate::full_screen::moved(&label_for(id));
+        let devtools = store::lock(app).settings.devtools;
+        if let Some(view) = app.get_webview(&label_for(id)) {
+            // Which page of ours it is, before it can ask the app for anything.
+            crate::own_pages::committed(&view, &url);
+            native::allow_inspector(&view, devtools);
+        }
     }
     // Main-frame URL: "started" is WebKit's commit, the page is there.
     apply_url(app, id, &url);
+    if !finished && native::owner_arrived(&label_for(id)) {
+        count_visit(app, id);
+    }
     // Was a login sent from this tab accepted? (Free while none was.)
     crate::passwords::on_load(app, &label_for(id), finished);
     // An agent waiting for this tab to load.
@@ -1348,6 +1389,9 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
         tab.loading = !finished;
         if !finished {
             tab.reader = ""; // until `reader::check` below says otherwise
+            if !url_util::made_up(&url) {
+                tab.behind = None; // a real page is there
+            }
         }
         if finished && !tab.url.is_empty() {
             fetch_favicon = Some(tab.label());
@@ -1386,6 +1430,8 @@ fn set_favicon(app: &AppHandle, id: usize, href: String) {
     if !(is_http || is_data) {
         return;
     }
+    // (A page's own address, with a login in it, is part of its links.)
+    let href = url_util::without_login(&href).into_owned();
     let mut remember: Option<String> = None;
     let changed = {
         let mut state = state::lock(app);
@@ -1550,7 +1596,7 @@ pub fn duplicate_tab(app: &AppHandle, id: usize) {
             let t = &w.tabs[i];
             Some((
                 w.label.clone(),
-                t.url.clone(),
+                again(t).unwrap_or_default().0,
                 t.page.clone(),
                 t.incognito,
                 i + 1,
@@ -1631,9 +1677,11 @@ pub fn close_tabs_right(app: &AppHandle, of: usize) {
 
 // ---- pop-up windows ---------------------------------------------------------
 
-/// Label prefix of pop-up windows. Capabilities only name "chrome" and
-/// "tab-*", so pages in a pop-up get no IPC access.
-const POPUP_PREFIX: &str = "popup-";
+/// Label prefix of pop-up windows. WebKit gives a pop-up its opener's
+/// configuration, so what a page in it asks of `ipc:` is answered as the
+/// opener's tab: only web pages may ever load in one, never one of ours
+/// (`url_util::AppNav::popup`).
+pub const POPUP_PREFIX: &str = "popup-";
 
 /// Smallest page area of a pop-up: its title bar has to have room.
 const POPUP_MIN: (f64, f64) = (380.0, 160.0);
@@ -1682,6 +1730,7 @@ fn open_popup(
         if matches!(payload.event(), PageLoadEvent::Started) {
             let url = payload.url().as_str();
             crate::https_first::committed(&commit_label, url);
+            crate::full_screen::moved(&commit_label);
             *commits.lock().unwrap_or_else(|e| e.into_inner()) = url.to_string();
             let _ = window.set_title(&url_util::popup_title(url, ""));
         }
@@ -1722,6 +1771,7 @@ fn open_popup(
             // it by its label from now on — before WebKit loads the request
             // into it. It keeps its opener's typed `http://` choices.
             native::register_popup(window.as_ref(), &label);
+            crate::full_screen::watch(window.as_ref());
             crate::https_first::inherit(&label_for(opener), &label);
             // Closed, its page is closed in WebKit too (wry leaks it).
             crate::windows::watch_popup(app, &window);
@@ -2556,13 +2606,26 @@ pub fn reopen_closed(app: &AppHandle) {
     }
 }
 
+/// ↵ on the unchanged address of a page a site made up: it can't be opened
+/// (it would be searched for), only loaded again. Was `input` that?
+pub fn reload_made_up(app: &AppHandle, input: &str) -> bool {
+    let unchanged = state::lock(app)
+        .active_tab()
+        .is_some_and(|t| url_util::made_up(&t.url) && t.url.trim() == input.trim());
+    if unchanged {
+        reload(app);
+        focus_page(app);
+    }
+    unchanged
+}
+
 /// Navigate the active tab to `url` — Foxlite's own doing (the address
 /// bar, Home, a bookmark), so one of its own pages may load there
 /// (`native::expect_app_load`; a page asking for one is refused).
 pub fn navigate_active(app: &AppHandle, url: Url) {
     with_active(app, |v| {
         if crate::url_util::is_app_scheme(url.scheme()) {
-            native::expect_app_load(v.label());
+            native::expect_app_load(v.label(), &url);
         }
         native::owner_goes(v.label(), url.as_str());
         let _ = v.navigate(url);
@@ -2588,7 +2651,7 @@ pub fn go_home(app: &AppHandle) {
     }
     let Some(base) = app
         .get_webview(&focused_chrome_label(app))
-        .and_then(|c| c.url().ok())
+        .and_then(|c| native::page_url(&c))
     else {
         return;
     };
@@ -2660,7 +2723,9 @@ pub fn reload_ignoring_cache(app: &AppHandle) {
 /// Open/close the Web Inspector for the active tab (⌥⌘I).
 pub fn toggle_devtools(app: &AppHandle) {
     with_active(app, |v| {
-        if v.is_devtools_open() {
+        if !native::can_inspect(v) {
+            notice(app, "The Web Inspector is off for this page");
+        } else if v.is_devtools_open() {
             v.close_devtools();
         } else {
             v.open_devtools();
@@ -2711,13 +2776,14 @@ pub fn set_user_agent_all(app: &AppHandle, ua: &str) {
     }
 }
 
-/// Wipe cookies, caches and storage of the focused window's profile (never
-/// private tabs', nor another profile's). Its chrome UI uses the same data
-/// store as its tabs, so clearing through that clears it for all of them —
-/// even when every tab is private or asleep.
+/// Wipe cookies, caches, storage and the logins given to login prompts of the
+/// focused window's profile (never private tabs', nor another profile's). Its
+/// chrome UI uses the same data store as its tabs, so clearing through that
+/// clears it for all of them — even when every tab is private or asleep.
 pub fn clear_site_data(app: &AppHandle) {
     if let Some(chrome) = app.get_webview(&focused_chrome_label(app)) {
         let _ = chrome.clear_all_browsing_data();
+        crate::native_privacy::clear_logins_of(&chrome);
     }
 }
 
@@ -2952,13 +3018,23 @@ pub fn matching_tabs(
         .collect()
 }
 
+/// Address and title that open `t`'s page again (a copy of it, a bookmark):
+/// as [`Tab::lasting`], but a `data:` page is its own address — if all of it
+/// was kept.
+fn again(t: &Tab) -> Option<(String, String)> {
+    if t.url.starts_with("data:") && t.url.chars().count() < MADE_UP_CAP {
+        return Some((t.url.clone(), t.title.clone()));
+    }
+    t.lasting()
+}
+
 /// URL and title of the active tab (for bookmarking the current page).
 pub fn active_url_title(app: &AppHandle) -> Option<(String, String)> {
     let state = state::lock(app);
     state
         .active_tab()
         .filter(|t| !t.url.is_empty())
-        .map(|t| (t.url.clone(), t.title.clone()))
+        .and_then(again)
 }
 
 // ---- memory report ----------------------------------------------------------
@@ -3120,6 +3196,7 @@ mod tests {
         assert!(show_made_up(&mut t, &data));
         assert_eq!(t.url.chars().count(), MADE_UP_CAP);
         assert!(!show_made_up(&mut t, &data));
+        assert_eq!(again(&t).unwrap().0, "https://bank.example/", "cut off");
         // A new tab and an agent's start blank; a sleeping one shows nothing.
         let mut new = Tab::for_test(2);
         new.url.clear();
@@ -3149,6 +3226,71 @@ mod tests {
         let urls: Vec<&str> = s.tabs.iter().map(|t| t.url.as_str()).collect();
         assert_eq!(urls, ["https://a.example/x", "https://b.example/"]);
         assert_eq!(s.active, 1);
+        // The one in front is left out: the nearest is in front.
+        let win = state.win_mut(&w).unwrap();
+        win.tabs[2].incognito = true;
+        assert_eq!(session_of(&state)[0].active, 0);
+        let win = state.win_mut(&w).unwrap();
+        win.tabs.push(Tab::for_test(4));
+        win.tabs.swap(2, 3);
+        win.active = 3;
+        assert_eq!(session_of(&state)[0].active, 1);
+    }
+
+    #[test]
+    fn a_new_tab_never_shows_the_login_in_its_address() {
+        let new = |url: &str| new_tab_record(1.0, 1, url.into(), String::new(), false);
+        let t = new("https://me:secret@nas.example/x");
+        assert_eq!(t.url, "https://nas.example/x");
+        // …but loads with it.
+        let whole = Some("https://me:secret@nas.example/x");
+        assert_eq!(t.first_load.as_deref(), whole);
+        assert!(!serde_json::to_string(&t).unwrap().contains("secret"));
+        assert_eq!(new("https://nas.example/x").first_load, None);
+        assert_eq!(new("").first_load, None);
+    }
+
+    #[test]
+    fn the_real_page_behind_a_made_up_one_is_what_is_kept() {
+        let keeps = |t: &Tab| (t.lasting(), again(t));
+        let inbox = "https://mail.example/inbox/7";
+        let mut t = Tab::for_test(1);
+        (t.url, t.title) = (inbox.into(), "Inbox".into());
+        let real = Some((t.url.clone(), t.title.clone()));
+        assert_eq!(keeps(&t), (real.clone(), real.clone()));
+        // A PDF the page made, then another: still the page.
+        for blob in ["blob:https://mail.example/1", "blob:null/2", "about:blank"] {
+            assert!(show_made_up(&mut t, blob));
+            t.title = "Invoice.pdf".into();
+            assert_eq!(keeps(&t), (real.clone(), real.clone()), "{blob}");
+        }
+        // One that is its own address opens again by it.
+        show_made_up(&mut t, "data:text/html,x");
+        t.title = "x".into();
+        let own = ("data:text/html,x".to_string(), "x".to_string());
+        assert_eq!(keeps(&t), (real.clone(), Some(own)));
+        // Going somewhere real that doesn't answer, and back.
+        t.url = "https://down.example/".into();
+        assert_eq!(t.lasting().unwrap().0, "https://down.example/");
+        show_made_up(&mut t, "blob:https://mail.example/1");
+        assert_eq!(t.lasting(), real);
+        // Kept in memory only: the UI isn't told.
+        let ui = serde_json::to_string(&t).unwrap();
+        assert!(!ui.contains("inbox") && !ui.contains("behind") && !ui.contains("first_load"));
+        // Reopen Closed Tab — but never for a private one.
+        let mut state = state::BrowserState::new();
+        state.remember_closed(&t, 0);
+        assert_eq!(state.take_closed(0).unwrap().url, inbox);
+        t.incognito = true;
+        state.remember_closed(&t, 0);
+        assert!(state.take_closed(0).is_none());
+        // Nothing real before it: its site's front page, not by its title.
+        let mut new = Tab::for_test(2);
+        (new.url, new.title) = ("blob:https://a.example/1".into(), "Fake".into());
+        let front = Some(("https://a.example/".to_string(), String::new()));
+        assert_eq!(keeps(&new), (front.clone(), front));
+        new.url = "blob:null/1".into();
+        assert_eq!(keeps(&new), (None, None));
     }
 
     #[test]

@@ -81,10 +81,11 @@ export function initPasswordsSettings({ get, save, toast }) {
   let asksFirst = true;
   const confirms = $("pw-confirm");
   confirms.addEventListener("change", async () => {
+    const on = confirms.checked; // (a reload of the list resets the box)
     confirms.disabled = true;
     try {
-      await invoke("passwords_ask_first", { on: confirms.checked });
-      asksFirst = confirms.checked;
+      await invoke("passwords_ask_first", { on });
+      asksFirst = on;
     } catch (e) {
       failed(e);
     }

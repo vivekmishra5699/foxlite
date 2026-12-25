@@ -303,6 +303,26 @@ pub(crate) fn identify(token: &procinfo::AuditToken) -> Result<procinfo::Identit
     procinfo::identify(token, &own)
 }
 
+/// What the prompt says a program will be able to do, as Settings stand.
+fn abilities(owner_session: bool, read_active: bool) -> String {
+    let session = if owner_session {
+        "using your signed-in session (as you chose in Settings)"
+    } else {
+        "in a separate, temporary session (not your logins)"
+    };
+    let active = if read_active {
+        "It can also read and take pictures of the tab you are looking at (as you chose in \
+         Settings), but not see what is in its form fields. "
+    } else {
+        ""
+    };
+    format!(
+        "It will be able to open tabs of its own — in the background, {session} — \
+         read and take pictures of the pages in them, click and type there, and run scripts in them. \
+         {active}It can't see your other tabs, history, bookmarks, passwords or settings."
+    )
+}
+
 /// Ask the owner about `who` (blocking this connection's thread; one
 /// prompt at a time, and none for a while after the owner refused one).
 /// Records the answer.
@@ -329,7 +349,13 @@ fn ask(app: &AppHandle, who: &procinfo::Identity, role: Role) -> Verdict {
         return Verdict::Deny;
     }
     hub().approvals.note_prompt(Instant::now());
-    let owner_session = store::lock(app).settings.agents_owner_session;
+    let (owner_session, read_active) = {
+        let s = store::lock(app);
+        (
+            s.settings.agents_owner_session,
+            s.settings.agents_read_active,
+        )
+    };
     let how = match role {
         Role::Mcp => "as an MCP server",
         Role::Ctl => "from the command line",
@@ -344,11 +370,6 @@ fn ask(app: &AppHandle, who: &procinfo::Identity, role: Role) -> Verdict {
             )
         })
         .unwrap_or_default();
-    let session = if owner_session {
-        "using your signed-in session (as you chose in Settings)"
-    } else {
-        "in a separate, temporary session (not your logins)"
-    };
     let remember = if who.remember {
         "Allow: until Foxlite quits. Always Allow: remembered for this program (by its signature, \
          or for unsigned code this exact build)."
@@ -357,11 +378,10 @@ fn ask(app: &AppHandle, who: &procinfo::Identity, role: Role) -> Verdict {
          this way apart)."
     };
     let info = format!(
-        "{}{through}\n\nIt will be able to open tabs of its own — in the background, {session} — \
-         read and take pictures of the pages in them, click and type there, and run scripts in them. \
-         It can't see your other tabs, history, bookmarks, passwords or settings.\n\n\
+        "{}{through}\n\n{}\n\n\
          {remember} You can stop agents any time in Settings ▸ Agents & automation.",
-        who.detail
+        who.detail,
+        abilities(owner_session, read_active)
     );
     let (tx, rx) = mpsc::channel();
     let h = app.clone();
@@ -710,6 +730,14 @@ fn serve(app: &AppHandle, stream: UnixStream, token: procinfo::AuditToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prompt_says_what_settings_allow() {
+        let (a, b) = (abilities(false, false), abilities(true, true));
+        assert!(!a.contains("looking at") && a.contains("not your logins"));
+        assert!(b.contains("pictures of the tab you are looking at"));
+        assert!(b.contains("signed-in session"));
+    }
 
     fn scratch() -> PathBuf {
         // Short: socket paths are limited to 103 bytes.

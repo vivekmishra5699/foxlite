@@ -28,6 +28,7 @@ mod bookmarks;
 mod cli;
 mod commands;
 mod downloads;
+mod full_screen;
 mod groups;
 mod http_auth;
 mod https_first;
@@ -39,6 +40,7 @@ mod native;
 mod native_panel;
 mod native_privacy;
 mod native_split;
+mod own_pages;
 mod page_world;
 mod panes;
 mod passwords;
@@ -78,7 +80,8 @@ use state::BrowserState;
 const DISCARD_TICK: Duration = Duration::from_secs(30);
 
 /// The app's commands, for the chrome and the owner's tabs only
-/// (`state::may_invoke`). Tauri lets any webview on a local origin call
+/// (`state::may_invoke`), and a tab only what the page of ours in it needs
+/// (`own_pages::may_call`). Tauri lets any webview on a local origin call
 /// them (capabilities gate only plugin commands here), so a webview that
 /// isn't ours to trust — an agent's tab, a pop-up — is refused here even if
 /// it ever showed one of Foxlite's pages.
@@ -86,11 +89,12 @@ fn guarded<R: tauri::Runtime>(
     handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     move |invoke| {
-        if !state::may_invoke(invoke.message.webview_ref().label()) {
+        let label = invoke.message.webview_ref().label();
+        let command = invoke.message.command();
+        if !state::may_invoke(label) || !own_pages::may_call(label, command) {
             dbg_log!(
-                "refused {} from webview {}",
-                invoke.message.command(),
-                invoke.message.webview_ref().label()
+                "refused {command} from webview {label} ({})",
+                own_pages::shown(label).unwrap_or("not one of our pages")
             );
             invoke.resolver.reject("not allowed from this page");
             return true;
@@ -340,7 +344,8 @@ pub fn run() {
 /// straight from disk, so the image never travels through JSON/IPC. Only that
 /// one path is served, only raster types, and the response is sandboxed —
 /// custom schemes count as a *local* origin for IPC, so nothing scriptable may
-/// ever be served here.
+/// ever be served here. And only to the pages of ours that show it: a site
+/// that asks is told there is none.
 fn wallpaper_protocol(
     ctx: tauri::UriSchemeContext<'_, tauri::Wry>,
     request: tauri::http::Request<Vec<u8>>,
@@ -348,9 +353,14 @@ fn wallpaper_protocol(
     let not_found = || {
         tauri::http::Response::builder()
             .status(404)
+            .header("Cache-Control", "no-store")
             .body(Vec::new())
             .unwrap_or_default()
     };
+    if !own_pages::shows_wallpaper(ctx.webview_label()) {
+        dbg_log!("no wallpaper for webview {}", ctx.webview_label());
+        return not_found();
+    }
     // macOS/Linux: wallpaper://localhost/current — Windows: http://wallpaper.localhost/current
     if request.uri().path().trim_start_matches('/') != "current" {
         return not_found();

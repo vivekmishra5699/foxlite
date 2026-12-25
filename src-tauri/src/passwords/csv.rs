@@ -30,8 +30,11 @@ const PROMPT: &str = "Login prompt: ";
 pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Split CSV text into records (RFC 4180: quoted fields may hold commas,
-/// quotes and line breaks).
-fn records(text: &str) -> Vec<Zeroizing<Vec<String>>> {
+/// quotes and line breaks). `None`: a quoted field doesn't end where a field
+/// ends — the file is cut off, or a quote mark in it isn't doubled. Reading on
+/// would put the rest of the file, other sites' passwords included, into one
+/// login's password.
+fn records(text: &str) -> Option<Vec<Zeroizing<Vec<String>>>> {
     let mut out = Vec::new();
     let (mut row, mut field) = (Zeroizing::new(Vec::new()), String::new());
     let mut quoted = false;
@@ -42,7 +45,12 @@ fn records(text: &str) -> Vec<Zeroizing<Vec<String>>> {
                 field.push('"');
                 chars.next();
             }
-            '"' if quoted => quoted = false,
+            '"' if quoted => {
+                if !matches!(chars.peek(), None | Some(',' | '\n' | '\r')) {
+                    return None;
+                }
+                quoted = false;
+            }
             '"' if field.is_empty() => quoted = true,
             ',' if !quoted => row.push(std::mem::take(&mut field)),
             '\r' if !quoted && chars.peek() == Some(&'\n') => {}
@@ -53,17 +61,23 @@ fn records(text: &str) -> Vec<Zeroizing<Vec<String>>> {
             c => field.push(c),
         }
     }
+    if quoted {
+        return None;
+    }
     if !field.is_empty() || !row.is_empty() {
         row.push(field);
         out.push(row);
     }
     out.retain(|r| r.iter().any(|f| !f.trim().is_empty()));
-    out
+    Some(out)
 }
 
 /// Read a password export. An error is a sentence for the user.
 pub fn read(text: &str) -> Result<Import, String> {
-    let records = records(text.trim_start_matches('\u{feff}'));
+    let records = records(text.trim_start_matches('\u{feff}')).ok_or(
+        "The file is damaged or cut off (a quoted field doesn't end). Nothing \
+         was imported: export it again.",
+    )?;
     let Some((header, rows)) = records.split_first() else {
         return Err("The file is empty.".into());
     };
@@ -194,6 +208,30 @@ mod tests {
                 .unwrap();
         assert!(i.rows.is_empty());
         assert_eq!(i.skipped, 2);
+    }
+
+    /// It would put other sites' passwords into one login.
+    #[test]
+    fn a_cut_off_or_misquoted_file_is_an_error() {
+        // An exporter that didn't quote a password starting with a quote
+        // mark: everything after it is swallowed.
+        let text = "url,username,password\nhttps://a.example,me,\"abc\nhttps://b.example,me,pw2\nhttps://c.example,me,pw3\n";
+        let r = read(text).map(|i| (flat(&i), i.skipped));
+        assert!(r.is_err(), "{r:?}");
+        // Cut off in the last row; and swallowed up to the next quoted field.
+        for bad in [
+            "url,username,password\nhttps://a.example,me,\"a,b\"\nhttps://b.example,me,\"pw",
+            "url,username,password\nhttps://a.example,me,\"abc\nhttps://b.example,me,\"p,w\"\n",
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            read("url,password\r\nhttps://a.example,\"\"\"\"\r\n")
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
     }
 
     #[test]

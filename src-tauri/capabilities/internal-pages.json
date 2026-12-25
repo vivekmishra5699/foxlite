@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "internal-pages",
-  "description": "Grant core IPC to our bundled internal pages (home, settings, history) when loaded inside a tab webview. Scoped to LOCAL content only (no `remote` block), so external https pages loaded in the same `tab-*` webview cannot call into the app. Agents' tabs are labelled `agent-*` and match no capability; app commands are refused to them too (`state::may_invoke`).",
+  "description": "Let our bundled internal pages (home, settings, history) hear events when loaded inside a tab webview; what they may ask the app is in `own_pages.rs`. Scoped to LOCAL content only (no `remote` block), so external https pages loaded in the same `tab-*` webview cannot call into the app. Agents' tabs are labelled `agent-*` and match no capability; app commands are refused to them too (`state::may_invoke`).",
   "local": true,
   "webviews": ["tab-*"],
-  "permissions": ["core:default"]
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

@@ -26,7 +26,8 @@
 // each following line = one JSON array of rules (≤ CHUNK rules; WebKit caps a
 // compiled list at 150 000). Every chunk carries ALL exception rules at its
 // end: `ignore-previous-rules` only sees rules in the same compiled list, and
-// exceptions are what keep sites working.
+// exceptions are what keep sites working. Only the security chunks have none:
+// an ad list has no say in which hosts are dangerous.
 //
 // What is converted:
 //   ||host^ / |http:… / plain patterns, * and ^ wildcards, $third-party,
@@ -330,7 +331,7 @@ function selectorOk(sel) {
 const stats = { lines: 0, network: 0, exceptions: 0, hide: 0, skipped: 0 };
 // Per category: block rules and selector -> { generic, ifDomains, unlessDomains }.
 const perCat = Object.fromEntries(CATEGORIES.map((c) => [c, { blockRules: [], hides: new Map() }]));
-const exceptionRules = []; // global (appended to every chunk)
+const exceptionRules = []; // global (appended to every chunk but security's)
 let cur = perCat.ads;
 
 function addNetwork(line) {
@@ -461,7 +462,7 @@ function hideRulesOf(hides) {
   return out;
 }
 
-// Dedupe exceptions once (they are appended to every chunk).
+// Dedupe exceptions once (they are appended to every chunk but security's).
 const exSeen = new Set();
 const exceptions = exceptionRules.filter((r) => {
   const k = JSON.stringify(r);
@@ -494,9 +495,10 @@ for (const cat of CATEGORIES) {
   totalHide += hideRules.length;
   totalRules += rules.length;
   if (rules.length === 0) continue;
-  const per = CHUNK - exceptions.length;
+  const after = cat === "security" ? [] : exceptions;
+  const per = CHUNK - after.length;
   for (let i = 0; i < rules.length; i += per) {
-    const slice = rules.slice(i, i + per).concat(exceptions);
+    const slice = rules.slice(i, i + per).concat(after);
     chunkMeta.push({ category: cat, rules: slice.length });
     chunkLines.push(JSON.stringify(slice));
   }

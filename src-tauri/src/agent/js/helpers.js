@@ -8,9 +8,9 @@
 // Foxlite's own words, `detail` what the page contributed (an element's
 // name, a select's options), which Foxlite fences as page text.
 //
-// Form fields: the values of password, one-time-code and payment-card
-// fields are never emitted, by any tool; in the owner's own tab
-// (`args.owner`) no form-field value is emitted at all.
+// Form fields: no helper emits the values of password, one-time-code and
+// payment-card fields; in the owner's own tab (`args.owner`) no form-field
+// value is emitted at all, and no selector comes in (exec.rs refuses them).
 //
 // Also runs unchanged in a plain page (the tests load it into Playwright's
 // WebKit against saved fixtures: tools/agent-tests/).
@@ -57,6 +57,8 @@
     try {
       const u = new URL(href, document.baseURI);
       if (!/^(https?|mailto|tel|ftp):$/.test(u.protocol)) return "";
+      // (A page opened as https://name:password@site/ gives both to its links.)
+      if (u.username || u.password) u.username = u.password = "";
       return u.href;
     } catch (_) {
       return "";
@@ -697,6 +699,7 @@
     const copy = root.cloneNode(true);
     const all = (sel) => (copy.matches && copy.matches(sel) ? [copy] : []).concat([...copy.querySelectorAll(sel)]);
     if (owner) {
+      if (copy.matches("script, template, noscript, input, textarea, meta")) return "";
       for (const el of all('script, template, noscript, input[type="hidden" i]')) el.remove();
       for (const el of all("meta")) if (/csrf|token|nonce|session|secret|key/i.test(`${el.getAttribute("name") || ""} ${el.getAttribute("property") || ""}`)) el.remove();
       for (const el of all("input")) if (!buttonLike(el)) el.removeAttribute("value");
@@ -721,7 +724,7 @@
     const owner = !!a.owner;
     let text;
     if (a.mode === "html") text = scrubbedHTML(root || document.documentElement, owner);
-    else if (a.mode === "text") text = (root.innerText || root.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+    else if (a.mode === "text") text = (root.innerText || (!owner && root.textContent) || "").replace(/\n{3,}/g, "\n\n").trim();
     else {
       text = toMarkdown(root, { whole: a.whole || !!scoped, owner });
       // Too little left of a page that has more: the whole page instead.
@@ -1441,6 +1444,34 @@
     return { x, y, width: Math.max(0, w), height: Math.max(0, h), full_height: r.height, target: describeEl(el) };
   }
 
+  /** What a picture of the owner's tab must not show: the boxes of filled
+   *  fields and of frames (whose fields nothing here can see), in shadow
+   *  trees too. `all`: they could all be found and measured — closed shadow
+   *  trees are open to this world, and the page isn't pinched larger. */
+  function fields() {
+    const boxes = [];
+    const covered = (el) => {
+      const tag = el.localName;
+      if (/^(iframe|frame|object|embed)$/.test(tag)) return true;
+      if (tag === "select") return el.selectedIndex >= 0;
+      if (tag === "input" && /^(button|submit|reset|image|hidden|checkbox|radio)$/.test(el.type)) return false;
+      return (tag === "input" || tag === "textarea") && (!!el.value || el.validity.badInput);
+    };
+    const walk = (root) => {
+      for (const el of root.querySelectorAll("*")) {
+        if (covered(el) && (styleOf(el) || {}).visibility !== "hidden") {
+          const r = el.getBoundingClientRect();
+          if (r.width && r.height) boxes.push([r.x, r.y, r.width, r.height]);
+        }
+        if (el.shadowRoot) walk(el.shadowRoot);
+      }
+    };
+    walk(document);
+    const closed = document.createElement("div");
+    closed.attachShadow({ mode: "closed" });
+    return { width: innerWidth, height: innerHeight, all: !!closed.shadowRoot && visualViewport.scale === 1, boxes };
+  }
+
   async function wait(a) {
     const until = Date.now() + (a.timeout_ms || 10000);
     const start = Date.now();
@@ -1451,7 +1482,7 @@
       for (;;) {
         let ok = true;
         if (a.text) {
-          const has = lower((document.body && (document.body.innerText || document.body.textContent)) || "").includes(lower(a.text));
+          const has = lower((document.body && (document.body.innerText || (!a.owner && document.body.textContent))) || "").includes(lower(a.text));
           ok = ok && (a.gone ? !has : has);
         }
         if (a.selector) {
@@ -1494,7 +1525,7 @@
     };
   }
 
-  const COMMANDS = { read, links, find, serp, snapshot, act, rect, wait, info };
+  const COMMANDS = { read, links, find, serp, snapshot, act, rect, fields, wait, info };
 
   globalThis.__foxliteAgent = {
     // Exposed for the tests.

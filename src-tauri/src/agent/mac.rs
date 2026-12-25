@@ -37,6 +37,7 @@ use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKNavigationActio
 use serde_json::{Map, Value};
 use tauri::Webview;
 
+use super::policy::Covers;
 use crate::native::with_view;
 
 /// Name of Foxlite's isolated content world.
@@ -139,9 +140,22 @@ fn handler() -> Option<Retained<CaptureHandler>> {
     })
 }
 
+/// (Closed shadow trees are open to it, where WebKit can do that: `fields`
+/// in helpers.js looks into them, and says so where it can't.)
 unsafe fn world() -> Retained<AnyObject> {
     let name = NSString::from_str(WORLD);
-    msg_send![class!(WKContentWorld), worldWithName: &*name]
+    let worlds = class!(WKContentWorld);
+    let by_config = sel!(_worldWithConfiguration:);
+    let open = sel!(setAllowAccessToClosedShadowRoots:);
+    if let Some(cls) = AnyClass::get(c"_WKContentWorldConfiguration") {
+        if msg_send![worlds, respondsToSelector: by_config] && cls.responds_to(open) {
+            let config: Retained<AnyObject> = msg_send![cls, new];
+            let _: () = msg_send![&*config, setName: &*name];
+            let _: () = msg_send![&*config, setAllowAccessToClosedShadowRoots: true];
+            return msg_send![worlds, _worldWithConfiguration: &*config];
+        }
+    }
+    msg_send![worlds, worldWithName: &*name]
 }
 
 unsafe fn page_world() -> Retained<AnyObject> {
@@ -638,16 +652,28 @@ unsafe fn to_json(obj: *mut AnyObject, depth: usize, budget: &mut Budget) -> Val
     Value::String(budget.text(d.to_string()))
 }
 
-/// Checks the address a web view shows, on the main thread: before a
-/// script runs, and again before its answer is used (`policy::live_url_ok`
-/// and whatever else the caller needs to be still true). `Err` stops it.
+/// Checks an address of a web view, on the main thread: before a script
+/// runs, and again before its answer is used (`policy::live_url_ok` and
+/// whatever else the caller needs to be still true). `Err` stops it.
 pub type UrlGuard = std::sync::Arc<dyn Fn(Option<&str>) -> Result<(), String> + Send + Sync>;
 
-/// The address `view` shows now.
-unsafe fn live_url(view: &WKWebView) -> Option<String> {
-    view.URL()
-        .and_then(|u| u.absoluteString())
-        .map(|s| s.to_string())
+/// Ask `guard` about both addresses of `view`: while a page loads, WebKit
+/// gives that one's, but scripts and pictures still get the page on screen.
+pub(crate) fn check(view: &WKWebView, guard: &UrlGuard) -> Result<(), String> {
+    let (url, page) = crate::native::addresses(view);
+    guard(Some(&url))?;
+    guard(Some(&page))
+}
+
+/// [`check`] for a tab.
+pub fn check_tab(webview: &Webview, guard: UrlGuard) -> Result<(), String> {
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Err("the tab's page is gone".into())));
+    let put = out.clone();
+    with_view(webview, move |view| {
+        *put.lock().unwrap_or_else(|e| e.into_inner()) = check(view, &guard);
+    });
+    let checked = out.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    checked
 }
 
 /// Run `body` as the body of an async function in tab `webview`'s isolated
@@ -673,24 +699,40 @@ pub fn call_async(
     let p2 = pending.clone();
     let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let r2 = ran.clone();
-    with_view(webview, move |view| unsafe {
+    with_view(webview, move |view| {
         r2.store(true, std::sync::atomic::Ordering::SeqCst);
+        call_in(view, &body, &args, isolated, gesture, guard, p2);
+    });
+    gone_if_not(&ran, &pending);
+}
+
+/// [`call_async`] in `view`.
+pub(crate) fn call_in(
+    view: &WKWebView,
+    body: &str,
+    args: &[(String, String)],
+    isolated: bool,
+    gesture: bool,
+    guard: UrlGuard,
+    p2: std::sync::Arc<Pending<Value>>,
+) {
+    unsafe {
         let finish = |out: Result<Value, String>| {
             if let Some(d) = p2.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 d(out);
             }
         };
-        if let Err(e) = guard(live_url(view).as_deref()) {
+        if let Err(e) = check(view, &guard) {
             finish(Err(e));
             return;
         }
         let dict: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
-        for (k, v) in &args {
+        for (k, v) in args {
             let k = NSString::from_str(k);
             let v = NSString::from_str(v);
             let _: () = msg_send![&*dict, setObject: &*v, forKey: &*k];
         }
-        let body = NSString::from_str(&body);
+        let body = NSString::from_str(body);
         let world = if isolated { world() } else { page_world() };
         let p = p2.clone();
         let weak = objc2::rc::Weak::new(view);
@@ -699,7 +741,7 @@ pub fn call_async(
             let still = weak
                 .load()
                 .map_or(Err("the tab's page is gone".to_string()), |v| {
-                    guard(live_url(&v).as_deref())
+                    check(&v, &guard)
                 });
             let out = match (still, error.as_ref()) {
                 (Err(e), _) => Err(e),
@@ -734,12 +776,11 @@ pub fn call_async(
                 completionHandler: &*block
             ];
         }
-    });
-    gone_if_not(&ran, &pending);
+    }
 }
 
 /// A completion waiting for WebKit (taken once).
-type Pending<T> = std::sync::Mutex<Option<Box<dyn FnOnce(Result<T, String>) + Send>>>;
+pub(crate) type Pending<T> = std::sync::Mutex<Option<Box<dyn FnOnce(Result<T, String>) + Send>>>;
 
 /// `with_view` runs its closure at once on the main thread — unless the
 /// web view is gone: then nothing ran and the caller hears so now.
@@ -906,6 +947,43 @@ unsafe fn fit_width(cg: *mut c_void, max_w: f64) -> (*mut c_void, bool) {
     }
 }
 
+/// A copy of `cg` (the caller's to release), which shows `area` of a view of
+/// size `view`, with `covers` painted over.
+unsafe fn cover(
+    cg: *mut c_void,
+    covers: &Covers,
+    view: NSSize,
+    area: NSRect,
+) -> Result<*mut c_void, String> {
+    let (w, h) = (CGImageGetWidth(cg) as f64, CGImageGetHeight(cg) as f64);
+    let (at, size) = (area.origin, area.size);
+    let boxes = covers.pixels(
+        (view.width, view.height),
+        (at.x, at.y, size.width, size.height),
+        (w, h),
+    )?;
+    let cs = CGColorSpaceCreateDeviceRGB();
+    let ctx = CGBitmapContextCreate(null_mut(), w as usize, h as usize, 8, 0, cs, 1);
+    CGColorSpaceRelease(cs);
+    if ctx.is_null() {
+        return Err("not enough memory for the picture".into());
+    }
+    let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h));
+    CGContextDrawImage(ctx, whole, cg);
+    CGContextSetRGBFillColor(ctx, 0.5, 0.5, 0.5, 1.0);
+    for (x, y, bw, bh) in boxes {
+        // (Core Graphics counts from the bottom.)
+        let r = NSRect::new(NSPoint::new(x, h - y - bh), NSSize::new(bw, bh));
+        CGContextFillRect(ctx, r);
+    }
+    let out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if out.is_null() {
+        return Err("could not draw the picture".into());
+    }
+    Ok(out)
+}
+
 /// PNG of a CGImage, with its pixel size.
 unsafe fn png_of_cgimage(cg: *mut c_void) -> Option<(Vec<u8>, u32, u32)> {
     let alloc: Allocated<AnyObject> = msg_send![class!(NSBitmapImageRep), alloc];
@@ -937,11 +1015,12 @@ unsafe fn png_of_rep(rep: &AnyObject) -> Option<(Vec<u8>, u32, u32)> {
 pub type ShotDone = Box<dyn FnOnce(Result<(Vec<u8>, u32, u32), String>) + Send>;
 
 /// Snapshot of the visible page, or of `rect` (CSS px in the view), scaled
-/// to `width` px wide.
+/// to `width` px wide, with `covers` painted over.
 pub fn snapshot(
     webview: &Webview,
     rect: Option<(f64, f64, f64, f64)>,
     width: f64,
+    covers: Option<Covers>,
     guard: UrlGuard,
     done: ShotDone,
 ) {
@@ -949,18 +1028,35 @@ pub fn snapshot(
     let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let r2 = ran.clone();
     let p_out = pending.clone();
-    with_view(webview, move |view| unsafe {
+    with_view(webview, move |view| {
         r2.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Err(e) = guard(live_url(view).as_deref()) {
+        snapshot_of(view, rect, width, covers, guard, pending);
+    });
+    gone_if_not(&ran, &p_out);
+}
+
+/// [`snapshot`] of `view`.
+pub(crate) fn snapshot_of(
+    view: &WKWebView,
+    rect: Option<(f64, f64, f64, f64)>,
+    width: f64,
+    covers: Option<Covers>,
+    guard: UrlGuard,
+    pending: std::sync::Arc<Pending<(Vec<u8>, u32, u32)>>,
+) {
+    unsafe {
+        if let Err(e) = check(view, &guard) {
             if let Some(d) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 d(Err(e));
             }
             return;
         }
         let conf: Retained<AnyObject> = msg_send![class!(WKSnapshotConfiguration), new];
+        let bounds: NSRect = msg_send![view, bounds];
+        let mut area = NSRect::new(NSPoint::new(0.0, 0.0), bounds.size);
         if let Some((x, y, w, h)) = rect {
-            let r = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
-            let _: () = msg_send![&*conf, setRect: r];
+            area = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+            let _: () = msg_send![&*conf, setRect: area];
         }
         let num: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithDouble: width];
         let _: () = msg_send![&*conf, setSnapshotWidth: &*num];
@@ -975,7 +1071,7 @@ pub fn snapshot(
             let still = weak
                 .load()
                 .map_or(Err("the tab's page is gone".to_string()), |v| {
-                    guard(live_url(&v).as_deref())
+                    check(&v, &guard)
                 });
             let out = match (image.as_ref(), error.as_ref()) {
                 _ if still.is_err() => Err(still.err().unwrap_or_default()),
@@ -986,9 +1082,7 @@ pub fn snapshot(
                         context: null_mut::<AnyObject>(),
                         hints: null_mut::<AnyObject>()
                     ];
-                    if cg.is_null() {
-                        Err("WebKit returned an empty picture".to_string())
-                    } else {
+                    let png = |cg| {
                         let (img, owned) = fit_width(cg, width);
                         let out = png_of_cgimage(img)
                             .ok_or_else(|| "could not encode the picture".to_string());
@@ -996,6 +1090,15 @@ pub fn snapshot(
                             CGImageRelease(img);
                         }
                         out
+                    };
+                    match &covers {
+                        _ if cg.is_null() => Err("WebKit returned an empty picture".to_string()),
+                        Some(c) => cover(cg, c, bounds.size, area).and_then(|painted| {
+                            let out = png(painted);
+                            CGImageRelease(painted);
+                            out
+                        }),
+                        None => png(cg),
                     }
                 }
                 (None, Some(e)) => Err(e.localizedDescription().to_string()),
@@ -1007,8 +1110,7 @@ pub fn snapshot(
         });
         let _: () =
             msg_send![view, takeSnapshotWithConfiguration: &*conf, completionHandler: &*block];
-    });
-    gone_if_not(&ran, &p_out);
+    }
 }
 
 /// The whole page: WebKit draws it into a one-page PDF (no resizing, no
@@ -1021,7 +1123,7 @@ pub fn full_page(webview: &Webview, width: f64, max_height: f64, guard: UrlGuard
     let p_out = pending.clone();
     with_view(webview, move |view| unsafe {
         r2.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Err(e) = guard(live_url(view).as_deref()) {
+        if let Err(e) = check(view, &guard) {
             if let Some(d) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 d(Err(e));
             }
@@ -1034,7 +1136,7 @@ pub fn full_page(webview: &Webview, width: f64, max_height: f64, guard: UrlGuard
             let still = weak
                 .load()
                 .map_or(Err("the tab's page is gone".to_string()), |v| {
-                    guard(live_url(&v).as_deref())
+                    check(&v, &guard)
                 });
             let out = match (pdf.as_ref(), error.as_ref()) {
                 _ if still.is_err() => Err(still.err().unwrap_or_default()),
@@ -1293,6 +1395,42 @@ mod tests {
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
             assert_eq!((w, h), (100, 50));
             CGImageRelease(small);
+            CGImageRelease(img);
+        }
+    }
+
+    #[test]
+    fn covers_are_painted_over() {
+        unsafe {
+            let cs = CGColorSpaceCreateDeviceRGB();
+            let ctx = CGBitmapContextCreate(null_mut(), 400, 200, 8, 0, cs, 1);
+            CGColorSpaceRelease(cs);
+            CGContextSetRGBFillColor(ctx, 1.0, 0.0, 0.0, 1.0);
+            let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 200.0));
+            CGContextFillRect(ctx, whole);
+            let img = CGBitmapContextCreateImage(ctx);
+            CGContextRelease(ctx);
+            // A field near the top left of a view of 200 × 100 points.
+            let covers = |height: f64| {
+                Covers::read(serde_json::json!({
+                    "width": 200, "height": height, "all": true, "boxes": [[20, 10, 50, 12]]
+                }))
+                .expect("covers")
+            };
+            let view = NSSize::new(200.0, 100.0);
+            let area = NSRect::new(NSPoint::new(0.0, 0.0), view);
+            let out = cover(img, &covers(100.0), view, area).expect("painted");
+            let (px, w, h) = pixels(out);
+            assert_eq!((w, h), (400, 200));
+            let red = |x: usize, y: usize| px[(y * w + x) * 4..][..3] == [255, 0, 0];
+            for (x, y) in [(40, 20), (139, 20), (40, 43), (139, 43)] {
+                assert!(!red(x, y), "{x},{y} is still to be seen");
+            }
+            for (x, y) in [(30, 30), (150, 30), (90, 10), (90, 50), (90, 170)] {
+                assert!(red(x, y), "{x},{y} is not a field's");
+            }
+            CGImageRelease(out);
+            assert!(cover(img, &covers(80.0), view, area).is_err());
             CGImageRelease(img);
         }
     }

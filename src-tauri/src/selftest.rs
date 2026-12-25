@@ -1097,7 +1097,7 @@ const BASICS_STEPS: &[Step] = &[
                 .collect();
             let urls: Vec<String> = popups
                 .iter()
-                .filter_map(|w| w.url().ok().map(|u| u.to_string()))
+                .filter_map(|w| native::page_url(w.as_ref()).map(|u| u.to_string()))
                 .collect();
             check(
                 "HTTPS-first applies in pop-up windows too",

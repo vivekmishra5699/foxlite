@@ -68,6 +68,20 @@ pub struct UpdateStatus {
     releases_page: String,
 }
 
+impl Release {
+    /// Without the links `trusted` rejects: the page falls back to the
+    /// releases list, the DMG to none.
+    fn vetted(mut self, trusted: &dyn Fn(&str) -> bool) -> Release {
+        if !trusted(&self.page) {
+            self.page = releases_page();
+        }
+        if !trusted(&self.dmg) {
+            self.dmg.clear();
+        }
+        self
+    }
+}
+
 static CHECKING: AtomicBool = AtomicBool::new(false);
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
 
@@ -100,13 +114,16 @@ fn endpoint() -> String {
     api_url(REPOSITORY)
 }
 
-/// Only GitHub's own pages and downloads are opened from a reply (and, in
-/// debug builds, the mock server's).
+/// Only this project's releases on GitHub are opened or downloaded (and, in
+/// debug builds, the mock server's): anybody can have a page on github.com.
 fn trusted(link: &str) -> bool {
     let Ok(u) = Url::parse(link) else {
         return false;
     };
-    if u.scheme() == "https" && u.host_str() == Some("github.com") {
+    // (Parsed: any `..` is resolved. GitHub's names ignore case.)
+    let ours = releases_page();
+    let (start, rest) = u.as_str().split_at_checked(ours.len()).unwrap_or_default();
+    if start.eq_ignore_ascii_case(&ours) && (rest.is_empty() || rest.starts_with('/')) {
         return true;
     }
     #[cfg(debug_assertions)]
@@ -147,7 +164,7 @@ pub fn parse_version(tag: &str) -> Option<semver::Version> {
 
 /// The newest proper release in a GitHub reply (the releases list, or a
 /// single release). `Ok(None)`: there is none. Links that `trusted` rejects
-/// are dropped (the page falls back to the releases list).
+/// are dropped (`Release::vetted`).
 pub fn newest_release(
     json: &[u8],
     trusted: &dyn Fn(&str) -> bool,
@@ -169,17 +186,12 @@ pub fn newest_release(
     let Some((version, r)) = best else {
         return Ok(None);
     };
-    Ok(Some(Release {
+    let found = Release {
         version: version.to_string(),
-        page: if trusted(&r.html_url) {
-            r.html_url.clone()
-        } else {
-            releases_page()
-        },
-        dmg: pick_dmg(&r.assets)
-            .filter(|u| trusted(u))
-            .unwrap_or_default(),
-    }))
+        page: r.html_url,
+        dmg: pick_dmg(&r.assets).unwrap_or_default(),
+    };
+    Ok(Some(found.vetted(trusted)))
 }
 
 /// The DMG for this Mac: universal first, then this architecture's, then
@@ -222,9 +234,16 @@ fn current_version(app: &AppHandle) -> semver::Version {
     app.package_info().version.clone()
 }
 
+/// What the last check found, as settings.json has it — a file any program
+/// at this Mac can edit, so its links are checked like GitHub's reply.
+fn saved(settings: &store::Settings) -> Option<Release> {
+    let latest = settings.update_latest.clone()?;
+    Some(latest.vetted(&trusted))
+}
+
 /// The newer release, if the last check found one.
 pub fn available(app: &AppHandle) -> Option<Release> {
-    let latest = store::lock(app).settings.update_latest.clone()?;
+    let latest = saved(&store::lock(app).settings)?;
     is_newer(&latest, &current_version(app)).then_some(latest)
 }
 
@@ -234,7 +253,7 @@ pub fn status(app: &AppHandle) -> UpdateStatus {
         (
             s.settings.check_updates,
             s.settings.update_checked_at,
-            s.settings.update_latest.clone(),
+            saved(&s.settings),
         )
     };
     let current = current_version(app);
@@ -582,9 +601,55 @@ mod tests {
             "https://api.github.com/repos/owner/name/releases?per_page=10"
         );
         assert!(REPOSITORY.starts_with("https://github.com/"));
-        assert!(trusted("https://github.com/o/r/releases"));
-        assert!(!trusted("http://github.com/o/r/releases"));
-        assert!(!trusted("https://github.com.evil.example/"));
+    }
+
+    #[test]
+    fn only_this_projects_releases_are_trusted() {
+        let ours = releases_page();
+        for path in ["", "/tag/v0.2.0", "/download/v0.2.0/Foxlite_universal.dmg"] {
+            assert!(trusted(&format!("{ours}{path}")), "{path}");
+        }
+        assert!(trusted(
+            &format!("{ours}/tag/v1").replace("foxlite", "Foxlite")
+        ));
+        let http = ours.replace("https:", "http:");
+        let login = ours.replace("https://", "https://github.com@evil.example/");
+        for bad in [
+            "https://github.com/o/r/releases/download/v9.9.9/Foxlite.dmg",
+            "https://github.com.evil.example/",
+            http.as_str(),
+            login.as_str(),
+            &format!("{ours}-evil/download/x.dmg"),
+            &format!("{ours}/../../../o/r/releases/download/x.dmg"),
+            &format!("{ours}/%2e%2e/%2E%2e/x.dmg"),
+            REPOSITORY,
+            "",
+        ] {
+            assert!(!trusted(bad), "{bad}");
+        }
+    }
+
+    /// Another program wrote a release of its own into settings.json.
+    #[test]
+    fn planted_links_are_not_offered() {
+        let read = |page: &str, dmg: &str| {
+            let latest = serde_json::json!({"version": "9.9.9", "page": page, "dmg": dmg});
+            let s = serde_json::json!({ "update_latest": latest });
+            saved(&serde_json::from_value(s).unwrap()).unwrap()
+        };
+        for evil in [
+            "https://evil.example/Foxlite.dmg",
+            "https://github.com/evil/foxlite/releases/download/v9.9.9/Foxlite.dmg",
+            "file:///tmp/Foxlite.dmg",
+        ] {
+            let r = read(evil, evil);
+            assert_eq!((r.page, r.dmg), (releases_page(), String::new()), "{evil}");
+        }
+        // One a real check saved stays as it is.
+        let page = format!("{}/tag/v9.9.9", releases_page());
+        let dmg = format!("{}/download/v9.9.9/Foxlite.dmg", releases_page());
+        let r = read(&page, &dmg);
+        assert_eq!((r.page, r.dmg), (page, dmg));
     }
 
     #[test]

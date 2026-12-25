@@ -166,6 +166,11 @@ pub fn focus_other(app: &AppHandle) {
     }
 }
 
+/// The other pane (`label`) is about to load a link of this one's page.
+pub(crate) fn goes_beside(label: &str, to: &str) {
+    crate::native::owner_follows(label, to);
+}
+
 /// Page menu "Open Link in Split View" in tab `opener_label`: beside the
 /// page — in the other pane when it already is in a split (a navigation
 /// there: Back returns), else in a new tab on its right. The page keeps the
@@ -189,7 +194,7 @@ pub fn open_link(app: &AppHandle, opener_label: &str, url: Url) {
         Some(p) => {
             tabs::wake(app, p);
             if let Some(view) = app.get_webview(&state::label_for(p)) {
-                crate::native::owner_goes(view.label(), url.as_str());
+                goes_beside(view.label(), url.as_str());
                 let _ = view.navigate(url);
             }
         }
