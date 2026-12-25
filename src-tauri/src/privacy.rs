@@ -7,7 +7,7 @@
 //!   settings page shows the state read back from WebKit.
 //! - **Fingerprinting protection** — WebKit's own Advanced Fingerprinting
 //!   Protection on every tab (see `native_privacy::set_fingerprint_protection`):
-//!   native, nothing injected into pages.
+//!   native, no script added to pages for it.
 //! - **HTTPS-first** — `https_first.rs`.
 //! - **Clear when Foxlite quits** — history, cookies & site data, cache and
 //!   the download list, each optional, in every profile. The WebKit part is

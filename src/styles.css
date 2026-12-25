@@ -490,8 +490,10 @@ body.private #private-badge {
 /* Address field: a glass capsule. The padlock, text, zoom pill and progress
    line sit inside it in a row (nothing hard-coded to text widths). Text
    starts 36px in (6 + padlock 24 + 6) — the suggestion rows line up with
-   that, and with the padlock's centre (18). */
+   that, and with the padlock's centre (18). Always as wide as its row makes
+   it, never as its content: a container, for the narrow rules below. */
 #address-box {
+  container: address / inline-size;
   position: relative;
   flex: 1;
   display: flex;
@@ -639,6 +641,23 @@ body.private #address-box:not(:focus-within) {
 #zoom-pill:hover {
   background: var(--bg-active);
   color: var(--text);
+}
+/* A narrow field (Compact) with more than the padlock in it: the red padlock
+   says "Not Secure" without the words, the zoom level goes without its
+   glyph — the address keeps some room. */
+@container address (max-width: 260px) {
+  #address-box:is(.zoomed, .readable) #site.insecure {
+    width: var(--h-xs);
+    padding: 0;
+    justify-content: center;
+  }
+  #address-box:is(.zoomed, .readable) #site.insecure span,
+  #address-box.readable #zoom-pill svg.icon {
+    display: none;
+  }
+  #address-box.readable #zoom-pill {
+    padding: 0 var(--space-15);
+  }
 }
 /* Load progress: a thin line along the bottom of the field, inside its
    rounded ends. */

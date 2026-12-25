@@ -887,6 +887,7 @@ function renderReader(tab) {
   const on = now === "on";
   readerEl.innerHTML = icon("reader", { filled: on });
   readerEl.classList.toggle("show", !!now);
+  addressBox.classList.toggle("readable", !!now);
   readerEl.classList.toggle("on", on);
   readerEl.setAttribute("aria-pressed", String(on));
   renderReaderTip();

@@ -92,11 +92,31 @@ rest of the system, and the app itself is a ~5 MB binary.
   bookmarks HTML file.
 - **History** — searchable; remove single entries, or clear the last hour /
   24 hours / 7 days / everything.
+- **Passwords** — Foxlite offers to save the logins you use, lists them under
+  a login field (and with ⌘\) and fills the one you click, never by itself;
+  it suggests a strong password on sign-up forms. They are kept in one file,
+  encrypted with a key that lives in the macOS Keychain, and each belongs to
+  its site: other subdomains, other ports and frames of other sites are never
+  offered it (`www.` counts as the same site), and a login saved on `https`
+  never goes to `http`. Settings ▸ Passwords: search, show, copy (it leaves
+  the clipboard after 90 seconds), edit, add, **import** a CSV from Chrome,
+  Edge, Brave, Safari, Firefox, 1Password or Bitwarden, and export. Showing,
+  copying and exporting ask for **Touch ID** or your Mac's password; filling
+  can too. Private tabs can fill but never save; agents and installed web apps
+  have no access; all profiles share one list.
+- **Login prompts** — routers, staging sites and intranets that ask for a name
+  and password through HTTP (Basic, Digest, NTLM) get a sheet that says which
+  server asks and whether the password travels unencrypted.
+- **Reader** (⌥⌘R, or the button in the address field where a page has an
+  article) — the text without everything around it, in serif or sans, the size
+  you like, light, sepia or dark; the page stays as it was underneath.
 - **Built-in blocking** — EasyList, EasyPrivacy, Peter Lowe's, NoCoin,
-  URLhaus, phishing lists and the EasyList Cookie List compiled into ~180k
+  URLhaus, phishing lists and the EasyList Cookie List compiled into ~170k
   WebKit content-blocker rules (ads & trackers, malware/phishing, cookie
   banners — each toggleable), plus WebKit's pop-up blocker and Safe Browsing
-  warnings. **The lists stay fresh by themselves**: every three days Foxlite
+  warnings. A site breaks? **Turn blocking off for that site** in the padlock
+  menu (malware and phishing stay blocked); Settings ▸ Site permissions lists
+  those sites. **The lists stay fresh by themselves**: every three days Foxlite
   downloads them straight from their publishers (no server of ours, nothing
   about you sent, never while only private tabs are open), checks them and
   swaps the rules in open tabs. *Update now* and the off switch are in
@@ -346,6 +366,7 @@ anything in cross-origin frames.
 | Tabs on top / in the sidebar | ⇧⌘S |
 | Toggle toolbar (zen) / collapse sidebar | ⇧⌘F · ⌥⌘S |
 | Split view | ⌃⌘S |
+| Fill password / reader | ⌘\ · ⌥⌘R |
 | History / Downloads / Settings / Print | ⌘Y · ⌥⌘L · ⌘, · ⌘P |
 | Web Inspector / View source | ⌥⌘I · ⌥⌘U |
 
@@ -468,6 +489,18 @@ src-tauri/src/
                               teardown via WebKit, content blocker, key monitor, z-order,
                               JS dialogs + ⌘-click policy on wry's delegates, clipboard
   native_split.rs             split view's divider and focus ring (AppKit views)
+  native_panel.rs             native list under a page's field and question over the page
+                              (AppKit; saved logins, "Save password?")
+  page_world.rs               Foxlite's isolated script world in the owner's pages: scripts,
+                              messages, calls — each checked against WebKit's frame origin
+  passwords/                  saved passwords: mod.rs (offer, fill, save), vault.rs (the
+                              encrypted file), site.rs (which page gets which login), page.js
+                              (runs in the isolated world), mac.rs (Keychain, Touch ID),
+                              csv.rs, generate.rs, commands.rs (Settings ▸ Passwords)
+  http_auth.rs                HTTP Basic / Digest / NTLM login sheets
+  blocking.rs                 blocking on or off per site
+  reader/                     the reader: mod.rs, check.js (is there an article?), reader.js +
+                              reader.css, Mozilla's Readability (unchanged)
   privacy.rs · https_first.rs · native_privacy.rs   tracking prevention, fingerprinting,
                               clear on quit; HTTPS-first; their WebKit hooks
   profiles.rs · profiles/model.rs   profiles: switch, add, delete, their menu and settings;
@@ -494,6 +527,7 @@ src-tauri/src/
                               memory goes back to the system)
   menu.rs · commands.rs · url_util.rs · watchdog.rs
   selftest.rs · selftest/ · selftest_privacy.rs   scripted self-tests (debug builds)
+  webkit_probe.rs             windowless tests of the WebKit hooks (tests/webkit.rs)
 src-tauri/Info.plist          http/https + HTML document types (default-browser choice)
 src-tauri/capabilities/       IPC scopes for the chrome and the internal pages
 tools/blocklist/build.mjs     filter lists → WebKit content-blocker rules (npm run blocklist)
@@ -521,8 +555,13 @@ tools/agent-tests/            page-helper tests in headless WebKit (saved fixtur
 - **UI events are coalesced** — one `state` push per run-loop turn.
 - **Privacy is WebKit's own** — fingerprinting protection is WebKit's
   Advanced Fingerprinting Protection and tracking prevention its ITP; nothing
-  is injected into pages. HTTPS-first rides on the navigation-policy hook that
-  is already there: no script, no polling.
+  is injected into pages for either. HTTPS-first rides on the
+  navigation-policy hook that is already there: no script, no polling.
+- **One small script in pages, for passwords** — `passwords/page.js` listens
+  for a focused login field and a sent form, in an isolated world; no timers,
+  no observers, and not there at all with both passwords settings off. The
+  reader costs one short check when a page has loaded; its own code loads only
+  when you open it.
 - **Zen costs nothing while hidden** — the chrome webview shrinks to the
   frame's 8 px edge, which only hears the pointer when it gets there: no idle
   timers, no polling.
@@ -607,6 +646,12 @@ mock control socket (`src-tauri/tests/agent_cli.rs`, with
 `FOXLITE_AGENT_SOCKET` and `FOXLITE_AGENT_NO_LAUNCH=1`: nothing is started).
 `FOXLITE_AGENT_SOCKET` works in debug builds only (it switches off the check
 of who is listening); a release build ignores it.
+
+`cargo test --test webkit` drives the real WebKit hooks — per-site blocking,
+login prompts, the isolated world, filling and saving logins, the reader and
+the native panels — in web views that are never put on screen, against a
+server on localhost, with a temporary store and a made-up key (never the
+Keychain). `FOXLITE_PROBE_SHOTS=<folder>` also draws the panels to pictures.
 
 The basics test uses a private pasteboard, never your clipboard. The tests
 that change settings put back what they changed when they finish (the
@@ -756,12 +801,37 @@ Guardrails (from the 2026-08 audit and since — please keep them):
 - No tool reads or changes settings, history, bookmarks, downloads, stored
   permissions or the owner's cookies; `evaluate` runs only in the agent's
   own tabs.
+- A saved login is filled only after the owner's click or menu choice on
+  Foxlite's own native list, and only into the origin it belongs to: decided
+  in Rust from the origin WebKit reports for the frame
+  (`page_world`, `passwords/site.rs`), never from what the page says, and
+  checked again by `page.js` right before it fills. The "Save password?"
+  question and the list are AppKit views — never HTML in a page or in the
+  chrome.
+- No password is logged, put in an event or sent to a page of ours, except
+  the one the owner asked Settings to show (`passwords_show`); private tabs
+  never save or remember; agents' tabs, web apps and the chrome have no
+  `page_world` at all.
+- The Keychain is touched only when there is something to read or save, and
+  never on the main thread (macOS may ask the owner first). The vault file is
+  written whole and swapped in; a file that can't be read is kept, never
+  overwritten, until the owner says "Start over".
+- Scripts of ours in the owner's pages run in `page_world`'s isolated world
+  only, and take what they read from a page as untrusted data.
+- `reader/Readability*.js` are Mozilla's files, unchanged; what they return is
+  rebuilt from an allowlist of elements and attributes (`reader.js`), never
+  inserted as HTML.
+- An authentication challenge's completion handler is called **exactly once**
+  (`http_auth.rs`), like a dialog's; server and client certificates keep
+  WebKit's default handling.
+- Per-site blocking never lets the malware / phishing list go
+  (`native_privacy::decide_with_preferences`).
 
 ## Roadmap
 
 - [x] Set as default browser (open links from other apps)
 - [ ] Sign & notarize the macOS build
-- [ ] Passwords (WebKit gives apps no access to Safari's AutoFill)
+- [x] Passwords (Foxlite's own: WebKit gives apps no access to Safari's AutoFill)
 - [ ] Passkeys (needs Apple's browser entitlement)
 - [x] Profiles (isolated cookies/logins)
 - [ ] Sync
@@ -777,7 +847,8 @@ The bundled blocklist (`src-tauri/blocklist/rules.jsonl.br`) is compiled from
 third-party filter lists — EasyList, EasyPrivacy, Peter Lowe's list, NoCoin,
 URLhaus, the malware-filter phishing list and the EasyList Cookie List — which
 keep their own licenses and are credited in
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), as are the interface icons
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), as are the reader's article
+finder (Mozilla Readability, Apache 2.0), the interface icons
 (Phosphor, MIT), the brand marks (Simple Icons, CC0 — the Vivaldi mark CC BY
 4.0) and the Geist typeface (SIL OFL 1.1). That file is regenerated by
 `npm run blocklist`; commit it with the rules.
