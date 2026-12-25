@@ -4,526 +4,35 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Settings</title>
+    <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="theme.css" />
     <link rel="stylesheet" href="pages.css" />
-    <style>
-      html {
-        scroll-behavior: smooth;
-      }
-      body {
-        overflow-x: hidden;
-      }
-      .layout {
-        display: flex;
-        align-items: flex-start;
-        min-height: 100%;
-      }
-
-      /* ---- Sidebar ---- */
-      .sidebar {
-        position: sticky;
-        top: 0;
-        flex: none;
-        width: 224px;
-        height: 100vh;
-        padding: 26px 14px;
-        border-right: 1px solid var(--border);
-      }
-      .brand {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        font-size: 16px;
-        font-weight: 600;
-        padding: 0 10px 20px;
-      }
-      .brand .logo {
-        width: 28px;
-        height: 28px;
-        border-radius: 9px;
-        background: var(--accent);
-        display: grid;
-        place-items: center;
-        font-size: 15px;
-      }
-      .nav {
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-      }
-      .nav a {
-        position: relative;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        padding: 8px 10px;
-        border-radius: var(--radius-sm);
-        color: var(--text-dim);
-        text-decoration: none;
-        font-size: 13.5px;
-        cursor: pointer;
-        transition: background 0.12s, color 0.12s;
-      }
-      .nav a svg {
-        width: 16px;
-        height: 16px;
-        flex: none;
-        opacity: 0.8;
-      }
-      .nav a:hover {
-        background: var(--bg-hover);
-        color: var(--text);
-      }
-      .nav a.active {
-        background: var(--bg-active);
-        color: var(--text);
-        font-weight: 500;
-      }
-      .nav a.active svg {
-        color: var(--accent);
-        opacity: 1;
-      }
-      .nav .spacer {
-        height: 8px;
-      }
-
-      /* ---- Content ---- */
-      .content {
-        flex: 1;
-        min-width: 0;
-        max-width: 760px;
-        margin: 0 auto;
-        padding: 42px 40px 120px;
-      }
-      .page-title {
-        font-size: 26px;
-        font-weight: 700;
-        letter-spacing: -0.3px;
-        margin: 0 4px 4px;
-      }
-      .page-sub {
-        color: var(--text-dim);
-        font-size: 14px;
-        margin: 0 4px 24px;
-      }
-      .section {
-        scroll-margin-top: 24px;
-      }
-      .section h2 {
-        font-size: 12px;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.6px;
-        color: var(--text-dim);
-        margin: 34px 4px 10px;
-      }
-      .card {
-        padding: 2px 18px;
-      }
-
-      /* Row = label column | control column (right-aligned). Wraps into a
-         single column on narrow windows. */
-      .row {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) auto;
-        align-items: center;
-        gap: 12px 28px;
-        padding: 14px 0;
-      }
-      .row.stack {
-        grid-template-columns: minmax(0, 1fr);
-      }
-      .row[hidden] {
-        display: none;
-      }
-      .row .label {
-        font-size: 14px;
-        font-weight: 500;
-      }
-      .row .desc {
-        font-size: 12.5px;
-        line-height: 1.5;
-        color: var(--text-dim);
-        margin-top: 2px;
-        max-width: 46ch;
-      }
-      .row .desc kbd {
-        font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
-        padding: 1px 5px;
-        border: 1px solid var(--border-strong);
-        border-bottom-width: 2px;
-        border-radius: 5px;
-        color: var(--text);
-      }
-      .ctl {
-        display: flex;
-        align-items: center;
-        justify-content: flex-end;
-        gap: 8px;
-        min-width: 0;
-      }
-      .ctl select {
-        min-width: 190px;
-      }
-      @media (max-width: 720px) {
-        .row {
-          grid-template-columns: minmax(0, 1fr);
-        }
-        .ctl {
-          justify-content: flex-start;
-        }
-      }
-
-      /* Segmented control (theme). */
-      .seg {
-        display: inline-flex;
-        background: var(--bg-sink);
-        border: 1px solid var(--border);
-        border-radius: var(--radius-sm);
-        padding: 2px;
-      }
-      .seg button {
-        height: 28px;
-        border: none;
-        background: transparent;
-        border-radius: 6px;
-        padding: 0 14px;
-        color: var(--text-dim);
-      }
-      .seg button:hover {
-        color: var(--text);
-        background: transparent;
-      }
-      .seg button.active {
-        background: var(--accent);
-        color: var(--accent-text);
-      }
-
-      /* Accent colour picker — one tidy row. */
-      .accents {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-      }
-      .accent-dot {
-        width: 22px;
-        height: 22px;
-        border-radius: 50%;
-        cursor: pointer;
-        border: none;
-        padding: 0;
-        transition: transform 0.1s;
-      }
-      .accent-dot:hover {
-        transform: scale(1.12);
-      }
-      .accent-dot.sel {
-        outline: 2px solid var(--text);
-        outline-offset: 2px;
-      }
-      .accent-custom {
-        width: 24px;
-        height: 24px;
-        border-radius: 50%;
-        overflow: hidden;
-        border: 1px dashed var(--border-strong);
-        background: none;
-        cursor: pointer;
-        padding: 0;
-        margin-left: 4px;
-      }
-      .accent-custom::-webkit-color-swatch-wrapper {
-        padding: 0;
-      }
-      .accent-custom::-webkit-color-swatch {
-        border: none;
-        border-radius: 50%;
-      }
-
-      /* Wallpaper: live preview + one row of presets + source inputs. */
-      .wp-preview {
-        width: 100%;
-        height: 132px;
-        border-radius: 10px;
-        border: 1px solid var(--border);
-        background: var(--bg-sink) center / cover no-repeat;
-        margin: 6px 0 12px;
-        position: relative;
-        overflow: hidden;
-      }
-      .wp-preview .tag {
-        position: absolute;
-        left: 10px;
-        bottom: 8px;
-        padding: 3px 8px;
-        border-radius: 999px;
-        background: rgba(0, 0, 0, 0.45);
-        color: #fff;
-        font-size: 11px;
-        backdrop-filter: blur(6px);
-      }
-      .wp-bar {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        flex-wrap: wrap;
-      }
-      .swatches {
-        display: flex;
-        gap: 8px;
-        flex: none;
-      }
-      .swatch {
-        width: 44px;
-        height: 30px;
-        border-radius: 7px;
-        cursor: pointer;
-        border: 2px solid transparent;
-        transition: transform 0.1s;
-      }
-      .swatch:hover {
-        transform: translateY(-1px);
-      }
-      .swatch.sel {
-        border-color: var(--text);
-      }
-      .wp-src {
-        display: flex;
-        gap: 8px;
-        flex: 1 1 260px;
-        min-width: 0;
-        justify-content: flex-end;
-      }
-      .wp-src input[type="url"] {
-        flex: 1;
-        min-width: 140px;
-        height: 32px;
-      }
-      .file-btn {
-        position: relative;
-        overflow: hidden;
-        height: 32px;
-        flex: none;
-      }
-      .file-btn input[type="file"] {
-        position: absolute;
-        inset: 0;
-        opacity: 0;
-        cursor: pointer;
-      }
-
-      /* Bookmarks manager. */
-      .bm-item {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        padding: 10px 2px;
-        border-bottom: 1px solid var(--border);
-      }
-      .bm-item:last-child {
-        border-bottom: none;
-      }
-      .bm-item .tab-fav {
-        width: 18px;
-        height: 18px;
-        flex: none;
-        display: grid;
-        place-items: center;
-        color: var(--text-dim);
-      }
-      .bm-item .tab-fav img,
-      .bm-item .tab-fav svg {
-        width: 18px;
-        height: 18px;
-        border-radius: 4px;
-      }
-      .bm-item .meta {
-        flex: 1;
-        min-width: 0;
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-      }
-      .bm-item .meta .t {
-        font-size: 13.5px;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .bm-item .meta .u {
-        font-size: 12px;
-        color: var(--text-dim);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .bm-del {
-        flex: none;
-        width: 30px;
-        height: 30px;
-        padding: 0;
-        display: grid;
-        place-items: center;
-        border-radius: 50%;
-        color: var(--text-dim);
-        border-color: transparent;
-        background: transparent;
-      }
-      .bm-del:hover {
-        background: color-mix(in srgb, var(--danger) 16%, transparent);
-        color: var(--danger);
-      }
-      .bm-del svg {
-        width: 15px;
-        height: 15px;
-      }
-      .muted {
-        color: var(--text-dim);
-        font-size: 13px;
-        padding: 14px 2px;
-        text-align: center;
-      }
-
-      /* Memory readout. */
-      .memlist {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 6px 14px;
-        margin-top: 6px;
-        font-size: 12px;
-        color: var(--text-dim);
-      }
-      .memlist b {
-        color: var(--text);
-        font-weight: 500;
-      }
-      .memtotal b {
-        color: var(--text);
-        font-size: 15px;
-        font-weight: 600;
-      }
-
-      /* Shortcuts table. */
-      .keys {
-        display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-        gap: 2px 28px;
-        padding: 6px 0 4px;
-      }
-      .key {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        padding: 8px 2px;
-        border-bottom: 1px solid var(--border);
-        font-size: 13px;
-      }
-      .key:nth-last-child(-n + 2) {
-        border-bottom: none;
-      }
-      .key span {
-        color: var(--text-dim);
-      }
-      .key kbd {
-        flex: none;
-        font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        padding: 2px 7px;
-        border: 1px solid var(--border-strong);
-        border-bottom-width: 2px;
-        border-radius: 6px;
-        color: var(--text);
-        background: var(--card-frost);
-        min-width: 44px;
-        text-align: center;
-      }
-
-      .about {
-        color: var(--text-dim);
-        font-size: 13px;
-        line-height: 1.7;
-        padding: 12px 2px;
-      }
-      .about b {
-        color: var(--text);
-      }
-      .about .chips {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 6px;
-        margin-top: 8px;
-      }
-      .about .chip {
-        padding: 2px 9px;
-        border-radius: 999px;
-        border: 1px solid var(--border);
-        font-size: 12px;
-      }
-
-      .saved {
-        position: fixed;
-        left: 50%;
-        bottom: 26px;
-        transform: translate(-50%, 20px);
-        padding: 8px 16px;
-        border-radius: 999px;
-        background: var(--text);
-        color: var(--bg);
-        font-size: 13px;
-        font-weight: 500;
-        opacity: 0;
-        pointer-events: none;
-        transition: opacity 0.18s, transform 0.18s;
-      }
-      .saved.show {
-        opacity: 1;
-        transform: translate(-50%, 0);
-      }
-
-      /* Narrow window: sidebar becomes a horizontal strip on top. */
-      @media (max-width: 760px) {
-        .layout {
-          flex-direction: column;
-        }
-        .sidebar {
-          position: static;
-          width: 100%;
-          height: auto;
-          padding: 20px 14px 8px;
-          border-right: none;
-          border-bottom: 1px solid var(--border);
-        }
-        .brand {
-          padding-bottom: 10px;
-        }
-        .nav {
-          flex-direction: row;
-          flex-wrap: wrap;
-        }
-        .nav .spacer {
-          display: none;
-        }
-        .content {
-          padding: 22px 18px 100px;
-        }
-      }
-    </style>
+    <link rel="stylesheet" href="settings.css" />
+    <link rel="stylesheet" href="webapps.css" />
+    <link rel="stylesheet" href="agents.css" />
     <script type="module" src="settings.js"></script>
   </head>
   <body>
     <div class="layout">
       <aside class="sidebar">
-        <div class="brand"><span class="logo">🦊</span> Foxlite</div>
+        <!-- <i data-icon="…"> placeholders become icons (icons.js); with
+             data-filled-icon the current section shows the filled twin. -->
+        <div class="brand"><span class="logo"><i data-icon="paw-print" data-filled></i></span> Foxlite</div>
         <nav class="nav">
-          <a href="#appearance" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 2a10 10 0 1 0 0 20 2 2 0 0 0 1.6-3.2 2 2 0 0 1 1.6-3.2H17a5 5 0 0 0 5-5c0-4.8-4.5-8.6-10-8.6Z"/></svg>Appearance</a>
-          <a href="#search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>Search</a>
-          <a href="#bookmarks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.8 5.8 21 7 14.1 2 9.3 8.9 8.3"/></svg>Bookmarks</a>
-          <a href="#performance"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>Performance</a>
-          <a href="#privacy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>Privacy &amp; security</a>
-          <a href="#developer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg>Developer</a>
+          <a href="#appearance" class="active"><i data-icon="palette" data-filled-icon></i>Appearance</a>
+          <a href="#search"><i data-icon="search" data-filled-icon></i>Search</a>
+          <a href="#bookmarks"><i data-icon="star" data-filled-icon></i>Bookmarks</a>
+          <a href="#downloads"><i data-icon="download" data-filled-icon></i>Downloads</a>
+          <a href="#performance"><i data-icon="gauge" data-filled-icon></i>Performance</a>
+          <a href="#privacy"><i data-icon="shield" data-filled-icon></i>Privacy &amp; security</a>
+          <a href="#sites"><i data-icon="sliders-horizontal" data-filled-icon></i>Site permissions</a>
+          <a href="#webapps"><i data-icon="app-window" data-filled-icon></i>Web apps</a>
+          <a href="#developer"><i data-icon="code" data-filled-icon></i>Developer</a>
+          <a href="#agents"><i data-icon="robot" data-filled-icon></i>Agents &amp; automation</a>
+          <a href="#system"><i data-icon="monitor" data-filled-icon></i>System</a>
           <div class="spacer"></div>
-          <a href="#shortcuts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 13h6"/></svg>Shortcuts</a>
-          <a href="#about"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>About</a>
+          <a href="#shortcuts"><i data-icon="keyboard" data-filled-icon></i>Shortcuts</a>
+          <a href="#about"><i data-icon="info" data-filled-icon></i>About</a>
         </nav>
       </aside>
 
@@ -548,10 +57,17 @@
                 </div>
               </div>
             </div>
+            <div class="row stack">
+              <div>
+                <div class="label">Colour theme</div>
+                <div class="desc">Tints the window, menus and pages. Each has a light and a dark version, picked by the theme above.</div>
+              </div>
+              <div class="palettes" id="palettes" role="radiogroup" aria-label="Colour theme"></div>
+            </div>
             <div class="row">
               <div>
                 <div class="label">Accent colour</div>
-                <div class="desc">Tints buttons, highlights, and the address bar.</div>
+                <div class="desc">Tints buttons, highlights, and the address bar. The first follows the colour theme.</div>
               </div>
               <div class="ctl"><div class="accents" id="accents"></div></div>
             </div>
@@ -589,7 +105,7 @@
             <div class="row">
               <div>
                 <div class="label">Show bookmarks bar</div>
-                <div class="desc">A row of your bookmarks under the toolbar (<kbd>⇧⌘B</kbd>).</div>
+                <div class="desc">A row of your bookmarks under the toolbar (<kbd data-shortcut="toggle-bookmarks">⇧⌘B</kbd>).</div>
               </div>
               <div class="ctl">
                 <label class="switch">
@@ -601,19 +117,46 @@
           </div>
 
           <div class="card">
-            <div class="row">
+            <!-- Layout: live-drawn previews (layout_settings.js), like the
+                 colour themes. -->
+            <div class="row stack" id="layout-row">
               <div>
-                <div class="label">Vertical tabs</div>
+                <div class="label">Layout</div>
                 <div class="desc">
-                  Tabs in a sidebar on the left, with the address bar — instead of
-                  a strip across the top (<kbd>⇧⌘S</kbd>).
+                  Where tabs and the toolbar go. Zen hides them until the pointer
+                  reaches the window's edge (<kbd data-shortcut="toggle-toolbar">⇧⌘F</kbd>
+                  toggles it from any layout; <kbd data-shortcut="toggle-vertical-tabs">⇧⌘S</kbd>
+                  moves tabs between the top and the sidebar).
+                </div>
+              </div>
+              <div class="layouts" id="layouts" role="radiogroup" aria-label="Layout"></div>
+            </div>
+            <div class="row" id="collapse-row" hidden>
+              <div>
+                <div class="label">Collapse the sidebar to icons</div>
+                <div class="desc">
+                  A narrow rail of tab icons; rest the pointer on it for the whole
+                  sidebar (<kbd data-shortcut="toggle-sidebar-collapse">⌥⌘S</kbd>).
                 </div>
               </div>
               <div class="ctl">
                 <label class="switch">
-                  <input type="checkbox" id="verticaltabs" />
+                  <input type="checkbox" id="sidebarcollapsed" />
                   <span class="slider"></span>
                 </label>
+              </div>
+            </div>
+            <div class="row" id="zenfrom-row" hidden>
+              <div>
+                <div class="label">Zen reveals</div>
+                <div class="desc">What slides in from the edge when you reach for it.</div>
+              </div>
+              <div class="ctl">
+                <div class="seg" id="zenfrom">
+                  <button data-v="standard">Standard</button>
+                  <button data-v="compact">Compact</button>
+                  <button data-v="sidebar">Sidebar</button>
+                </div>
               </div>
             </div>
             <div class="row">
@@ -631,6 +174,35 @@
                   <input type="checkbox" id="mrutabs" />
                   <span class="slider"></span>
                 </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Toolbar: which buttons, in what order (layout_settings.js). -->
+          <div class="card">
+            <div class="row stack" id="toolbar-row">
+              <div>
+                <div class="label">Toolbar</div>
+                <div class="desc">
+                  Drag buttons to reorder them, or select one and use the arrows.
+                  The address field and the menu always stay; the compact and
+                  sidebar layouts arrange the same buttons their own way, and
+                  whatever doesn't fit goes into the menu.
+                </div>
+              </div>
+              <div class="tb-editor">
+                <div class="tb-preview" id="tb-preview" role="listbox" aria-label="Toolbar buttons, in order" aria-orientation="horizontal"></div>
+                <div class="tb-tools" id="tb-tools">
+                  <span class="tb-picked" id="tb-picked" aria-live="polite">Select a button to move or remove it.</span>
+                  <button id="tb-left" title="Move left (⌥←)" aria-label="Move left" disabled><i data-icon="chevron-left"></i></button>
+                  <button id="tb-right" title="Move right (⌥→)" aria-label="Move right" disabled><i data-icon="chevron-right"></i></button>
+                  <button id="tb-remove" title="Remove from the toolbar (⌫)" aria-label="Remove from the toolbar" disabled><i data-icon="minus"></i>Remove</button>
+                </div>
+                <div class="tb-avail-head">
+                  <span>More buttons</span>
+                  <button id="tb-reset">Reset to default</button>
+                </div>
+                <div class="tb-avail" id="tb-avail" aria-label="Buttons you can add"></div>
               </div>
             </div>
           </div>
@@ -667,7 +239,8 @@
                 <div class="label">Default search engine</div>
                 <div class="desc">Used for address-bar and home-page searches.</div>
               </div>
-              <div class="ctl">
+              <div class="ctl brand-select">
+                <span class="brand-mark" data-brand-for="engine"></span>
                 <select id="engine">
                   <option value="duckduckgo">DuckDuckGo</option>
                   <option value="google">Google</option>
@@ -691,6 +264,31 @@
                 </div>
               </div>
             </div>
+            <div class="row">
+              <div>
+                <div class="label">!Bangs</div>
+                <div class="desc">
+                  Start or end a search with a bang to search that site directly:
+                  <kbd>!w rust</kbd> Wikipedia, <kbd>rust !gh</kbd> GitHub,
+                  <kbd>!yt lofi</kbd> YouTube, <kbd>!so</kbd> Stack Overflow,
+                  <kbd>!mdn</kbd> MDN, <kbd>!a</kbd> Amazon, <kbd>!m</kbd> Maps.
+                  A bang on its own (<kbd>!w</kbd>) opens the site. Bangs are
+                  looked up on this Mac — nothing is sent anywhere first — and
+                  unknown ones search normally. Works in the address bar, the
+                  home page and with <kbd>⌘↵</kbd>.
+                </div>
+                <details class="desc" id="banglist-wrap">
+                  <summary id="banglist-sum">All bangs</summary>
+                  <div id="banglist"></div>
+                </details>
+              </div>
+              <div class="ctl">
+                <label class="switch">
+                  <input type="checkbox" id="bangs" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -700,11 +298,51 @@
           <div class="card">
             <div class="row" style="border-bottom: 1px solid var(--border)">
               <div>
-                <div class="label">Saved bookmarks</div>
-                <div class="desc" id="bm-count">Manage the pages you've starred.</div>
+                <div class="label">Your bookmarks</div>
+                <div class="desc" id="bm-count">Folders and bookmarks. Drag a bookmark onto a folder to move it; the top level is the bookmarks bar.</div>
+              </div>
+              <div class="ctl">
+                <button id="bm-newfolder">New folder</button>
+                <button id="bm-export">Export…</button>
               </div>
             </div>
-            <div id="bmlist"></div>
+            <div id="bmtree"></div>
+          </div>
+          <div class="card" style="margin-top: 12px">
+            <div class="row stack">
+              <div>
+                <div class="label">Import from another browser</div>
+                <div class="desc">Brings in bookmarks (into an “Imported from …” folder on the bar) and browsing history.</div>
+              </div>
+              <div class="ctl" id="import-sources" style="justify-content: flex-start; flex-wrap: wrap"></div>
+              <div class="desc" id="import-status"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= Downloads ================= -->
+        <section class="section" id="downloads">
+          <h2>Downloads</h2>
+          <div class="card">
+            <div class="row">
+              <div>
+                <div class="label">Save downloads to</div>
+                <div class="desc" id="dl-dir">Downloads</div>
+              </div>
+              <div class="ctl">
+                <button id="dl-choose">Change…</button>
+                <button id="dl-default">Use Downloads</button>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Ask where to save each file</div>
+                <div class="desc">Shows a save dialog for every download instead of saving straight to the folder above.</div>
+              </div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="dl-ask" /><span class="slider"></span></label>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -825,7 +463,7 @@
             <div class="row">
               <div>
                 <div class="label">Private tabs</div>
-                <div class="desc">Pages aren't saved to history and use a separate, temporary session (<kbd>⇧⌘N</kbd>).</div>
+                <div class="desc">Pages aren't saved to history and use a separate, temporary session (<kbd data-shortcut="new-incognito">⇧⌘N</kbd>). Their downloads list, zoom levels and site permissions are forgotten when you quit.</div>
               </div>
               <div class="ctl"><button id="newprivate">New private tab</button></div>
             </div>
@@ -844,6 +482,137 @@
               <div class="ctl"><button id="clearsite" class="danger">Clear site data</button></div>
             </div>
           </div>
+
+          <div class="card">
+            <div class="row">
+              <div>
+                <div class="label">HTTPS-first</div>
+                <div class="desc">
+                  Pages opened as <i>http://</i> — links, bookmarks, history,
+                  pop-ups — are tried over a secure HTTPS connection first. If a
+                  site has no working HTTPS, Foxlite asks before continuing
+                  unencrypted, and remembers your choice for that site until you
+                  quit (in a private tab, only in that tab). Your own network
+                  (localhost, private addresses, <i>.local</i> names) is left as
+                  it is, and so is an address you type yourself with
+                  <i>http://</i> — in that tab only.
+                </div>
+              </div>
+              <div class="ctl">
+                <label class="switch">
+                  <input type="checkbox" id="httpsfirst" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Cross-site tracking prevention</div>
+                <div class="desc" id="itpstatus">Checking…</div>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Fingerprinting protection</div>
+                <div class="desc" id="fpdesc">
+                  WebKit's Advanced Fingerprinting Protection (as in Safari):
+                  canvas and audio read back by a page get slight per-site noise
+                  that changes every session, and pages see your window size
+                  instead of your screen's. Drawing itself is untouched and
+                  nothing is injected into pages. Applies to pages loaded after
+                  the change.
+                </div>
+              </div>
+              <div class="ctl">
+                <label class="switch">
+                  <input type="checkbox" id="fpprotect" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row">
+              <div>
+                <div class="label">Clear when Foxlite quits</div>
+                <div class="desc">
+                  Chosen data is erased every time you quit (⌘Q, or closing the
+                  last window). With history cleared and <i>On startup: Restore
+                  last session</i>, the tabs you had open still come back — their
+                  addresses are kept, nothing else; with <i>Open the home page</i>
+                  no tab addresses are kept at all.
+                </div>
+              </div>
+            </div>
+            <div class="row">
+              <div><div class="label">Browsing history</div></div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="coe-history" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Cookies and site data</div>
+                <div class="desc">Signs you out of sites.</div>
+              </div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="coe-cookies" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div><div class="label">Cached images and files</div></div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="coe-cache" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Download list</div>
+                <div class="desc">The list only — downloaded files stay where they are.</div>
+              </div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="coe-downloads" /><span class="slider"></span></label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= Site permissions ================= -->
+        <section class="section" id="sites">
+          <h2>Site permissions</h2>
+          <div class="card">
+            <div class="row" style="border-bottom: 1px solid var(--border)">
+              <div>
+                <div class="label">Camera, microphone, location and zoom</div>
+                <div class="desc">Sites ask before using your camera, microphone or location. What you chose — and pages you zoomed — is listed here. Change it here or from the padlock in the address bar.</div>
+              </div>
+            </div>
+            <div id="sitelist"></div>
+          </div>
+        </section>
+
+        <!-- ================= Web apps (webapps_settings.js) ================= -->
+        <section class="section" id="webapps">
+          <h2>Web apps</h2>
+          <div class="card">
+            <div class="row" style="border-bottom: 1px solid var(--border)">
+              <div>
+                <div class="label">Sites installed as apps</div>
+                <div class="desc">
+                  ☰ ▸ <i>Install Page as App…</i> gives a site its own window and
+                  Dock icon, in Launchpad and Spotlight too. Each app signs in
+                  separately from Foxlite — its cookies and site data are its own —
+                  and uninstalling it removes them. Apps live in
+                  ~/Applications/Foxlite Apps and follow Foxlite's appearance,
+                  blocking and privacy settings; links to other sites open in Foxlite.
+                  Apps update with Foxlite; if you move Foxlite, open each app once
+                  from this list so it follows.
+                </div>
+              </div>
+            </div>
+            <div id="webapplist"></div>
+          </div>
         </section>
 
         <!-- ================= Developer ================= -->
@@ -854,7 +623,7 @@
               <div>
                 <div class="label">Web Inspector</div>
                 <div class="desc">
-                  Safari's inspector for any tab: <kbd>⌥⌘I</kbd>, right-click ▸
+                  Safari's inspector for any tab: <kbd data-shortcut="devtools">⌥⌘I</kbd>, right-click ▸
                   <i>Inspect Element</i>, or the Develop menu. Applies to tabs
                   opened after changing.
                 </div>
@@ -891,31 +660,203 @@
           </div>
         </section>
 
+        <!-- ================= Agents & automation (agents_settings.js) ================= -->
+        <section class="section" id="agents">
+          <h2>Agents &amp; automation</h2>
+          <div class="card">
+            <div class="row">
+              <div>
+                <div class="label">Allow agents and scripts to control Foxlite</div>
+                <div class="desc">
+                  AI agents — Claude Code, Codex, any MCP client — and your own
+                  scripts can open tabs of their own, in the background and in a
+                  separate temporary session, to read pages as Markdown, search,
+                  take screenshots, click and type, and see console messages and
+                  network requests: research on the web, or debugging the web app
+                  you're building (<i>localhost</i> works). They can't see your
+                  other tabs, history, bookmarks, passwords or settings, and each
+                  new program asks you first — named by macOS and its code
+                  signature, not by what it says. Their tabs load web pages only
+                  and carry a robot badge. Off, nothing listens.
+                </div>
+                <div class="desc agents-status" id="agents-status"></div>
+              </div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="agents-on" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Let agents read the tab I'm looking at</div>
+                <div class="desc">
+                  Agents may read — never change — the page in front of you, when
+                  asked for it, without what you typed into its fields (no form
+                  values at all). Never a private tab, Foxlite's own pages or a
+                  file on your Mac. Turning this off stops it at once.
+                </div>
+              </div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="agents-read" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Use my signed-in session in agent tabs</div>
+                <div class="desc">
+                  Agent tabs share your cookies and logins, so they can act as you
+                  on sites you're signed in to. Leave this off unless a task needs
+                  it; while it is on, agent tabs can't reach addresses on your own
+                  network (a site whose name points there still can). Applies to
+                  tabs opened afterwards; turning it off closes the agent tabs
+                  that had it.
+                </div>
+              </div>
+              <div class="ctl">
+                <label class="switch"><input type="checkbox" id="agents-session" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Tabs per agent</div>
+                <div class="desc">Idle agent tabs are put to sleep like any background tab.</div>
+              </div>
+              <div class="ctl">
+                <select id="agents-tabs">
+                  <option value="4">4</option>
+                  <option value="8">8</option>
+                  <option value="16">16</option>
+                  <option value="32">32</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row stack">
+              <div>
+                <div class="label">Set up an agent</div>
+                <div class="desc">
+                  Run once in Terminal. When an agent needs Foxlite and it isn't
+                  open, it starts in the background (hidden, without taking focus).
+                </div>
+              </div>
+            </div>
+            <div class="setup-row">
+              <span class="setup-name">Claude Code</span>
+              <code class="setup-cmd" id="setup-claude"></code>
+              <button class="mini" data-copy="claude">Copy</button>
+            </div>
+            <div class="setup-row">
+              <span class="setup-name">Codex</span>
+              <code class="setup-cmd" id="setup-codex"></code>
+              <button class="mini" data-copy="codex">Copy</button>
+            </div>
+            <div class="setup-row">
+              <span class="setup-name">Codex (config.toml)</span>
+              <code class="setup-cmd" id="setup-codex-toml"></code>
+              <button class="mini" data-copy="codex-toml">Copy</button>
+            </div>
+            <div class="setup-row">
+              <span class="setup-name">Shell</span>
+              <code class="setup-cmd" id="setup-shell"></code>
+              <button class="mini" data-copy="shell">Copy</button>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">The <i>foxlite</i> command</div>
+                <div class="desc" id="cli-desc">
+                  Puts a <i>foxlite</i> command (a link to this app) in
+                  ~/.local/bin — no administrator password — so scripts can run
+                  <i>foxlite ctl read https://example.com</i>.
+                </div>
+              </div>
+              <div class="ctl"><button id="cli-install">Install command</button></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row" style="border-bottom: 1px solid var(--border)">
+              <div>
+                <div class="label">Connected now</div>
+                <div class="desc" id="agents-tabs-count"></div>
+              </div>
+              <div class="ctl"><button id="agents-stop" class="danger">Stop all agent activity</button></div>
+            </div>
+            <div id="agents-clients"></div>
+          </div>
+
+          <div class="card">
+            <div class="row" style="border-bottom: 1px solid var(--border)">
+              <div>
+                <div class="label">Always allowed</div>
+                <div class="desc">
+                  Programs you answered “Always Allow” for — by their code
+                  signature, or for unsigned programs this exact build. Others
+                  ask each time Foxlite runs. Commands run from a shell or a
+                  script (Terminal, node, python…) can only be allowed until
+                  Foxlite quits: Foxlite can't tell them apart.
+                </div>
+              </div>
+            </div>
+            <div id="agents-trusted"></div>
+          </div>
+
+          <div class="card">
+            <div class="row" style="border-bottom: 1px solid var(--border)">
+              <div>
+                <div class="label">Recent activity</div>
+                <div class="desc">What agents did — tool, tab and address, never page content. Kept until Foxlite quits.</div>
+              </div>
+            </div>
+            <div id="agents-log" class="agents-log"></div>
+          </div>
+        </section>
+
+        <!-- ================= System ================= -->
+        <section class="section" id="system">
+          <h2>System</h2>
+          <div class="card">
+            <div class="row">
+              <div>
+                <div class="label">Default browser</div>
+                <div class="desc" id="defbrowser-desc">Checking…</div>
+              </div>
+              <div class="ctl"><button id="defbrowser-make" disabled>Make default</button></div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Translate pages with</div>
+                <div class="desc" id="translate-desc">
+                  View ▸ <i>Translate Page</i>, or right-click a page. Only the
+                  page's address is sent to the service, and only when you choose
+                  Translate — never for private tabs or pages on your own network.
+                </div>
+              </div>
+              <div class="ctl brand-select">
+                <span class="brand-mark" data-brand-for="translate-provider"></span>
+                <select id="translate-provider"></select>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- ================= Shortcuts ================= -->
         <section class="section" id="shortcuts">
           <h2>Keyboard shortcuts</h2>
           <div class="card">
+            <div class="row" style="border-bottom: 1px solid var(--border)">
+              <div>
+                <div class="label">Menu shortcuts</div>
+                <div class="desc" id="keys-status">
+                  Click a shortcut, then press the keys you want — <kbd>Esc</kbd>
+                  cancels, <kbd>⌫</kbd> removes it. Combinations macOS needs
+                  (<kbd>⌘Q</kbd>, <kbd>⌘C</kbd>, <kbd>⌘V</kbd>…) can't be taken.
+                </div>
+              </div>
+              <div class="ctl"><button id="keys-reset">Reset all</button></div>
+            </div>
+            <div class="keys" id="keylist"></div>
             <div class="keys">
-              <div class="key"><span>New tab</span><kbd>⌘T</kbd></div>
-              <div class="key"><span>New private tab</span><kbd>⇧⌘N</kbd></div>
-              <div class="key"><span>Close tab</span><kbd>⌘W</kbd></div>
-              <div class="key"><span>Reopen closed tab</span><kbd>⇧⌘T</kbd></div>
-              <div class="key"><span>Switch tabs (recent first)</span><kbd>⌃⇥ · ⌃⇧⇥</kbd></div>
-              <div class="key"><span>Toggle vertical tabs</span><kbd>⇧⌘S</kbd></div>
-              <div class="key"><span>Jump to tab 1–8, last</span><kbd>⌘1…8 · ⌘9</kbd></div>
-              <div class="key"><span>Open location</span><kbd>⌘L</kbd></div>
-              <div class="key"><span>Find in page</span><kbd>⌘F</kbd></div>
-              <div class="key"><span>Back / forward</span><kbd>⌘[ · ⌘]</kbd></div>
-              <div class="key"><span>Reload · ignoring cache</span><kbd>⌘R · ⇧⌘R</kbd></div>
-              <div class="key"><span>Stop loading</span><kbd>⌘.</kbd></div>
-              <div class="key"><span>Zoom in / out / reset</span><kbd>⌘+ · ⌘− · ⌘0</kbd></div>
-              <div class="key"><span>Bookmark page</span><kbd>⌘D</kbd></div>
-              <div class="key"><span>Toggle bookmarks bar</span><kbd>⇧⌘B</kbd></div>
-              <div class="key"><span>History</span><kbd>⌘Y</kbd></div>
-              <div class="key"><span>Print</span><kbd>⌘P</kbd></div>
-              <div class="key"><span>Web Inspector</span><kbd>⌥⌘I</kbd></div>
-              <div class="key"><span>View page source</span><kbd>⌥⌘U</kbd></div>
-              <div class="key"><span>Settings</span><kbd>⌘,</kbd></div>
               <div class="key"><span>Middle-click a tab</span><kbd>Close</kbd></div>
             </div>
           </div>
@@ -926,11 +867,41 @@
           <h2>About</h2>
           <div class="card">
             <div class="about">
-              <b>Foxlite</b> · version 0.1.0<br />
+              <b>Foxlite</b> · version <span id="appversion">0.1.0</span><br />
               A minimal, memory-light browser on the system WebView (WKWebView on
               macOS) — real sites, including streaming video, just work while
               memory stays low. macOS only for now.
               <div class="chips" id="aboutchips"></div>
+              <div class="about-links">
+                <button id="about-source" data-url="https://github.com/vivekmishra5699/foxlite" title="Foxlite's source code on GitHub">Source on GitHub</button>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label" id="upd-label">Updates</div>
+                <div class="desc" id="upd-desc">Never checked.</div>
+              </div>
+              <div class="ctl">
+                <button id="upd-download" hidden>Download</button>
+                <button id="upd-notes" hidden>Release notes</button>
+                <button id="upd-check">Check now</button>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Check for updates automatically</div>
+                <div class="desc">
+                  Once a day Foxlite asks GitHub for its latest release — nothing
+                  about you or your browsing is sent, and nothing installs by
+                  itself. Never while only private tabs are open.
+                </div>
+              </div>
+              <div class="ctl">
+                <label class="switch">
+                  <input type="checkbox" id="upd-auto" />
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
           </div>
         </section>

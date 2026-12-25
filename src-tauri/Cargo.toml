@@ -25,17 +25,23 @@ base64 = "0.22" # decode uploaded wallpapers (already in Tauri's dependency tree
 # Decompress the embedded EasyList/EasyPrivacy rule set (already in Tauri's
 # dependency tree via tauri-utils' asset compression).
 brotli = { version = "8", default-features = false, features = ["std"] }
+# Version comparison for the update check (already in Tauri's dependency tree
+# via tauri-utils).
+semver = "1"
+# Process and socket facts for agent control (peer pid/uid, executable
+# paths) and the `foxlite mcp` / `ctl` clients. Already compiled as part of
+# Tauri; now on every platform, not just macOS.
+libc = "0.2"
 
 # macOS-only native hooks (URL observer, WebContent pid, content blocker).
 # These crates are already compiled as part of Tauri/wry, so they add no
 # build weight; we just enable the WebKit APIs we need.
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
   "std", "NSString", "NSDictionary", "NSObject", "NSURL", "NSError",
-  "NSKeyValueObserving", "NSArray",
+  "NSKeyValueObserving", "NSArray", "NSGeometry", "NSURLRequest",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std", "block2", "NSEvent", "NSResponder", "NSView",
@@ -43,7 +49,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-web-kit = { version = "0.3", default-features = false, features = [
   "std", "objc2-app-kit", "block2", "WKWebView", "WKWebViewConfiguration",
   "WKUserContentController", "WKContentRuleList", "WKContentRuleListStore", "WKPreferences",
-  "WKNavigation",
+  "WKNavigation", "WKNavigationAction",
 ] }
 
 [profile.release]
@@ -52,3 +58,10 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Host-only artifacts (proc-macros, build scripts) are never shipped, so don't
+# strip them: with the Xcode 27 toolchain a stripped proc-macro dylib can come
+# out with a mis-aligned LINKEDIT string pool, dyld refuses to load it, and
+# the build fails with "can't find crate for `tauri_macros`".
+[profile.release.build-override]
+strip = false

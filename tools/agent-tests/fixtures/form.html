@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="csrf-token" content="csrf-SECRET-TOKEN" />
+    <title>Account details</title>
+  </head>
+  <body>
+    <main>
+      <h1>Account details</h1>
+      <p>Update your details below. This paragraph is ordinary page text.</p>
+      <form id="f">
+        <label for="name">Name</label>
+        <input id="name" name="name" value="visible name" />
+        <label for="pw">Password</label>
+        <input id="pw" type="password" name="pw" autocomplete="current-password" />
+        <label for="pw2">New password</label>
+        <input id="pw2" type="text" name="pw2" autocomplete="new-password" value="new-pass-value" />
+        <label for="cc">Card number</label>
+        <input id="cc" name="cc" autocomplete="billing cc-number" value="4111111111111111" />
+        <label for="otp">Code</label>
+        <input id="otp" name="otp" autocomplete="one-time-code" value="123456" />
+        <label for="note">Note</label>
+        <textarea id="note" name="note">draft note</textarea>
+        <label for="plan">Plan</label>
+        <select id="plan" name="plan"><option value="a">Option A</option><option value="b" selected>Option B</option></select>
+        <input type="hidden" name="token" value="hidden-SECRET-TOKEN" />
+        <button type="submit">Save</button>
+      </form>
+    </main>
+    <script>
+      window.__state = { session: "inline-SECRET-TOKEN" };
+      document.getElementById("pw").value = "hunter2-secret";
+      document.getElementById("name").value = "typed name";
+    </script>
+  </body>
+</html>

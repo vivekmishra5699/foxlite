@@ -1,110 +1,503 @@
-/* Shared design tokens + base reset for every Foxlite surface (chrome UI and
-   the bundled internal pages). Toggle light/dark with `data-theme` on <html>.
+/* Shared design tokens + base reset for every Foxlite surface (the chrome UI
+   and the bundled internal pages). Two attributes on <html> pick the look
+   (appearance.js sets both):
+     data-theme   = "dark" | "light"     (the Theme setting, "system" resolved)
+     data-palette = "foxlite" | "graphite" | "ocean" | "forest" | "rose" |
+                    "lavender" | "sand"  (Settings ▸ Appearance ▸ Colour theme)
 
-   Zen-inspired look: soft neutral surfaces, a warm amber accent, translucent
-   hairline borders, and generous rounding. Surfaces "float" on a darker frame
-   (`--frame`), which is also painted as the native window background so the
-   page content reads as an inset card. */
+   Design language — "quiet glass" (after the current Apple-platform look):
+   - Shapes: capsules for anything you press or type into on its own (tabs,
+     address / find fields, toolbar buttons, page buttons, pills, toasts);
+     rounded containers for groups, concentric: outer radius = inner + padding
+     (panel 16 = row 10 + 6, switcher 22 = card 14 + 8, field 16 = pill 12 + 4).
+   - Depth, not lines: the window is frosted glass; controls are tinted glass
+     on it; the selected tab and floating panels are lifted with a soft shadow
+     and a half-pixel rim. No hairline dividers in the chrome.
+   - Density: compact and fixed — 28px tabs, 32px controls, a 72px chrome.
+   - Type: Geist (bundled, variable). Weight, not size, carries hierarchy
+     (400 · 500 selected · 600 headings); tabular figures for every number;
+     the tailed-l alternate in addresses so l / I / 1 never pass for each other.
+   - Colour: palette-tinted neutrals; the accent only marks focus, selection,
+     progress and "on". Private tabs carry the accent as a tint.
+   - Icons: outline by default, the filled twin for state (on, selected).
+   - Motion: easing.dev curves — a quick ease-out for state, a soft spring for
+     things that appear; transform / opacity only, under 300ms, nothing loops
+     while idle, all of it off with "reduce motion".
+   The chrome recedes: no colour, no outline, no motion unless something
+   changed or wants the user. */
 
+/* ======================================================================
+   Typeface. Geist (OFL-1.1, src/fonts/geist.woff2 — variable 100–900,
+   subset to Latin + Latin Extended + punctuation / arrows; see
+   THIRD-PARTY-NOTICES.md). ⌘ ⌥ ⌃ are not in Geist and come from the
+   system font. "Geist Fallback" is Helvetica Neue scaled to Geist's
+   metrics, so a missing or late font doesn't shift the layout.
+   Made from the `geist` npm package's Geist-Variable.ttf with fontTools:
+     pyftsubset Geist-Variable.ttf --flavor=woff2 --output-file=geist.woff2
+       --layout-features=kern,liga,calt,ccmp,locl,mark,mkmk,tnum,case,ss01,ss05
+       --unicodes=U+0000-024F,U+0259,U+02BB-02BC,U+02C6,U+02DA,U+02DC,
+         U+0300-0301,U+0303-0304,U+0308,U+0329,U+1E00-1EFF,U+2000-206F,U+20A0-20CF,
+         U+2100-214F,U+2190-21FF,U+2212,U+2215,U+2219,U+221E,U+2248,
+         U+2260,U+2264,U+2265,U+FEFF,U+FFFD          (38,284 bytes)
+   ====================================================================== */
+@font-face {
+  font-family: "Geist";
+  src: url("fonts/geist.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Fallback";
+  src: local("Helvetica Neue"), local("HelveticaNeue"), local("Arial");
+  size-adjust: 101.6%;
+  ascent-override: 98.9%;
+  descent-override: 29%;
+  line-gap-override: 0%;
+}
+
+/* ======================================================================
+   Scale — spacing, sizes, radii, type, motion. Not colour; never themed.
+   ====================================================================== */
 :root {
-  /* Frame = window background behind the floating page + the chrome backdrop. */
+  /* Spacing: --space-N = N × 4px (05 = 2px, 15 = 6px, 25 = 10px). */
+  --space-05: 2px;
+  --space-1: 4px;
+  --space-15: 6px;
+  --space-2: 8px;
+  --space-25: 10px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* Control heights. lg is the chrome's working size (toolbar buttons, the
+     address field) and the pages' buttons / inputs / selects. */
+  --h-xs: 20px; /* tab close / mute, inline glyph buttons */
+  --h-sm: 24px; /* small buttons, pills, row actions */
+  --h-md: 28px; /* tabs, bookmarks-bar items, segmented items */
+  --h-lg: 32px; /* toolbar buttons, address + find fields, page controls */
+  --h-xl: 36px; /* list rows: suggestions, history, settings navigation */
+
+  /* Radii. Nested shapes are concentric: outer = inner + padding. */
+  --radius-xs: 4px; /* favicons, kbd */
+  --radius-sm: 7px; /* small square-ish buttons */
+  --radius-md: 10px; /* rows inside panels and lists */
+  --radius-lg: 16px; /* panels, menus, the dropdown, cards (= md + 6) */
+  --radius-xl: 22px; /* the ⌃⇥ switcher (= card 14 + 8) */
+  --radius-pill: 999px; /* tabs, fields, buttons, toasts */
+  --radius: var(--radius-lg); /* older name */
+
+  /* Type. */
+  --font: "Geist", "Geist Fallback", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-system: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; /* keycaps */
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --text-xs: 11px; /* pills, kbd, captions */
+  --text-sm: 12px; /* secondary text, URLs, meta */
+  --text-md: 13px; /* chrome text: tabs, address, menus, rows */
+  --text-base: 14px; /* page body, settings labels */
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 28px; /* page titles */
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-strong: 600;
+  --tracking-tight: -0.022em; /* titles */
+  --tracking-display: -0.045em; /* the home clock */
+  /* Addresses: tailed l (Geist ss01) — "paypaI" can't pass for "paypal". */
+  --features-url: "ss01";
+
+  /* Icons (src/icons.js) take their size from here. */
+  --icon-size: 16px;
+  --icon-size-lg: 24px; /* switcher cards only */
+
+  /* Motion — curves from easing.dev:
+       --ease-out     "Out Quint", the default for state changes
+       --ease-emph    "Snappy Out", for things that travel (progress, panels)
+       --ease-in      "In Cubic", for the rare exit
+       --ease-spring  the "Elegant" spring (stiffness 150, damping 19,
+                      mass 1.2) sampled into linear(): ~4% overshoot. WebKit
+                      without linear() gets "Swift Out", its closest bezier.
+     Durations: fast = hover / press, base = state, slow = enter / spring. */
+  --dur-fast: 100ms;
+  --dur: 160ms;
+  --dur-slow: 260ms;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-emph: cubic-bezier(0.19, 1, 0.22, 1);
+  --ease-in: cubic-bezier(0.55, 0.055, 0.675, 0.19);
+  --ease-spring: cubic-bezier(0.175, 0.885, 0.32, 1.1);
+  --ease: var(--ease-out); /* older name */
+}
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    --ease-spring: linear(0, 0.041, 0.141, 0.272, 0.412, 0.547, 0.669, 0.774, 0.858, 0.924, 0.972, 1.005, 1.026,
+      1.038, 1.042, 1.042, 1.039, 1.034, 1.028, 1.022, 1.016, 1.011, 1.007, 1.004, 1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur: 0ms;
+    --dur-slow: 0ms;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+  }
+}
+
+/* Entrances shared by every surface (panels, toasts, the switcher). They run
+   once when an element is shown (display: none → shown restarts them). */
+@keyframes fx-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+}
+@keyframes fx-zoom {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+}
+@keyframes fx-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* ======================================================================
+   Palettes — seed colours per colour theme, dark first then light.
+   Selectors also match any element carrying data-palette (the preview
+   cards in Settings), so a card renders its own palette in place.
+   Checked: text ≥ 13:1 and secondary text ≥ 4.5:1 on every surface, label
+   on accent ≥ 5:1, accent ≥ 4.4:1 on the page (focus rings, links). In
+   dark mode the accent is a light tone with dark labels; in light mode a
+   deep tone with white labels.
+   ====================================================================== */
+:root,
+[data-palette="foxlite"] {
+  --p-bg: #151418;
+  --p-elev: #222127;
+  --p-sink: #0d0c10;
+  --p-text: #f1eff6;
+  --p-dim: #a7a2b4;
+  --p-accent: #f28c45;
+  --p-accent-text: #1e1007;
+}
+[data-palette="graphite"] {
+  --p-bg: #141416;
+  --p-elev: #222225;
+  --p-sink: #0c0c0d;
+  --p-text: #efeff1;
+  --p-dim: #a3a3aa;
+  --p-accent: #5a9bff;
+  --p-accent-text: #06142b;
+}
+[data-palette="ocean"] {
+  --p-bg: #11171f;
+  --p-elev: #1d2632;
+  --p-sink: #0a0f15;
+  --p-text: #e8eef5;
+  --p-dim: #98a6b8;
+  --p-accent: #5bb6e8;
+  --p-accent-text: #04192a;
+}
+[data-palette="forest"] {
+  --p-bg: #111713;
+  --p-elev: #1d2620;
+  --p-sink: #0a0f0c;
+  --p-text: #e7efe9;
+  --p-dim: #97ac9d;
+  --p-accent: #5cc98d;
+  --p-accent-text: #05200f;
+}
+[data-palette="rose"] {
+  --p-bg: #181215;
+  --p-elev: #271e23;
+  --p-sink: #100b0e;
+  --p-text: #f4eaef;
+  --p-dim: #b39da9;
+  --p-accent: #f27aa0;
+  --p-accent-text: #2a0714;
+}
+[data-palette="lavender"] {
+  --p-bg: #141219;
+  --p-elev: #231f2c;
+  --p-sink: #0d0b12;
+  --p-text: #efebf8;
+  --p-dim: #a69ebb;
+  --p-accent: #ab8ff7;
+  --p-accent-text: #170b33;
+}
+[data-palette="sand"] {
+  --p-bg: #171512;
+  --p-elev: #26231d;
+  --p-sink: #0f0e0b;
+  --p-text: #f1ece2;
+  --p-dim: #aca394;
+  --p-accent: #4fc2b1;
+  --p-accent-text: #04201c;
+}
+
+[data-theme="light"],
+[data-theme="light"] [data-palette="foxlite"] {
+  --p-bg: #efeef3;
+  --p-elev: #ffffff;
+  --p-sink: #e3e1e9;
+  --p-text: #1b1921;
+  --p-dim: #625e6c;
+  --p-accent: #b5520f;
+  --p-accent-text: #ffffff;
+}
+[data-theme="light"][data-palette="graphite"],
+[data-theme="light"] [data-palette="graphite"] {
+  --p-bg: #eeeef0;
+  --p-elev: #ffffff;
+  --p-sink: #e1e1e5;
+  --p-text: #1b1b1e;
+  --p-dim: #616167;
+  --p-accent: #0a63e0;
+  --p-accent-text: #ffffff;
+}
+[data-theme="light"][data-palette="ocean"],
+[data-theme="light"] [data-palette="ocean"] {
+  --p-bg: #e6edf5;
+  --p-elev: #ffffff;
+  --p-sink: #d6e0ec;
+  --p-text: #16202b;
+  --p-dim: #536173;
+  --p-accent: #1b6898;
+  --p-accent-text: #ffffff;
+}
+[data-theme="light"][data-palette="forest"],
+[data-theme="light"] [data-palette="forest"] {
+  --p-bg: #e6efe8;
+  --p-elev: #ffffff;
+  --p-sink: #d6e3da;
+  --p-text: #16211a;
+  --p-dim: #536558;
+  --p-accent: #1c7444;
+  --p-accent-text: #ffffff;
+}
+[data-theme="light"][data-palette="rose"],
+[data-theme="light"] [data-palette="rose"] {
+  --p-bg: #f5e9ee;
+  --p-elev: #ffffff;
+  --p-sink: #eadbe1;
+  --p-text: #2a1b22;
+  --p-dim: #735d68;
+  --p-accent: #b3305c;
+  --p-accent-text: #ffffff;
+}
+[data-theme="light"][data-palette="lavender"],
+[data-theme="light"] [data-palette="lavender"] {
+  --p-bg: #ece8f7;
+  --p-elev: #ffffff;
+  --p-sink: #ddd6f0;
+  --p-text: #1f1b2b;
+  --p-dim: #625b77;
+  --p-accent: #6643cf;
+  --p-accent-text: #ffffff;
+}
+[data-theme="light"][data-palette="sand"],
+[data-theme="light"] [data-palette="sand"] {
+  --p-bg: #f1ebdf;
+  --p-elev: #fffdf8;
+  --p-sink: #e5ddcd;
+  --p-text: #25211a;
+  --p-dim: #686152;
+  --p-accent: #157367;
+  --p-accent-text: #ffffff;
+}
+
+/* ======================================================================
+   Semantic tokens — what the UI uses. Declared on every palette element
+   too, so they resolve against that element's seeds.
+   ====================================================================== */
+:root,
+[data-palette] {
+  /* `--frame` is the opaque window colour ("reduce transparency"). It must
+     equal tabs::FRAME_DARK / FRAME_LIGHT in Rust, which paint the margins
+     round the page — so it follows light/dark only, never the palette. */
   --frame: #161519;
-  /* Translucent scrim laid over the window's vibrancy in the chrome strip, so
-     text/icons stay readable over the frosted glass without killing the blur. */
-  --chrome-veil: rgba(16, 15, 20, 0.22);
-  /* Frosted-glass surfaces for the bundled internal pages (settings/history),
-     which run in transparent webviews so the vibrancy shows through them too.
-     A touch more opaque than the chrome veil for body-text readability. */
-  --page-veil: rgba(18, 17, 22, 0.5);
-  --card-frost: rgba(255, 255, 255, 0.05);
-  --bg: #161519;
-  /* Elevated, floating surfaces: the active tab, address pill, menu. */
-  --bg-elev: #242329;
-  --bg-hover: rgba(255, 255, 255, 0.06);
-  --bg-active: rgba(255, 255, 255, 0.1);
-  --bg-sink: #100f13;
-  --surface: #1d1c22;
+  /* Scrim over the frosted glass in the chrome strip / under internal pages:
+     text stays readable without killing the blur. */
+  --chrome-veil: color-mix(in srgb, var(--p-sink) 28%, transparent);
+  --page-veil: color-mix(in srgb, var(--p-bg) 62%, transparent);
+  --card-frost: color-mix(in srgb, var(--p-text) 5%, transparent);
 
-  /* Translucent control surfaces for the chrome — they sit ON the frosted glass
-     so they're tinted glass too, not opaque blocks. `--icon` keeps line icons
-     crisp over the blur. */
-  --ctl: rgba(255, 255, 255, 0.08);
-  --ctl-hover: rgba(255, 255, 255, 0.13);
-  --ctl-strong: rgba(255, 255, 255, 0.18);
-  --icon: rgba(236, 234, 243, 0.78);
+  --bg: var(--p-bg);
+  --bg-elev: var(--p-elev); /* menus, dropdown, panels, switcher */
+  --bg-sink: var(--p-sink);
+  --surface: var(--p-elev);
+  --bg-hover: color-mix(in srgb, var(--p-text) 7%, transparent);
+  --bg-active: color-mix(in srgb, var(--p-text) 11%, transparent);
+  /* Highlighted row in a list / menu (keyboard or pointer). */
+  --row-sel: color-mix(in srgb, var(--p-text) 9%, transparent);
 
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.13);
+  /* Tinted glass for chrome controls, faint → strong. */
+  --ctl-faint: rgba(255, 255, 255, 0.035);
+  --ctl: rgba(255, 255, 255, 0.07);
+  --ctl-hover: rgba(255, 255, 255, 0.11);
+  --ctl-strong: rgba(255, 255, 255, 0.15);
+  /* Lift: the selected tab, the segmented thumb — a raised glass chip. */
+  --lift: 0 1px 2px rgba(0, 0, 0, 0.32), 0 0 0 0.5px rgba(255, 255, 255, 0.07),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
 
-  --text: #eceaf3;
-  --text-dim: #9d99ab;
+  --text: var(--p-text);
+  --text-dim: var(--p-dim);
+  --icon: color-mix(in srgb, var(--p-text) 80%, transparent);
+  --border: color-mix(in srgb, var(--p-text) 8%, transparent);
+  --border-strong: color-mix(in srgb, var(--p-text) 14%, transparent);
 
-  /* Warm amber accent (the fox). The soft/hover variants derive from
-     `--accent` so a custom accent (Settings ▸ Appearance) recolours the whole
-     UI by overriding just `--accent` + `--accent-text` (see appearance.js). */
-  --accent: #d97b32;
-  --accent-text: #ffffff;
-  --accent-hover: color-mix(in srgb, var(--accent), #fff 16%);
+  /* Form controls on the internal pages (fields, secondary buttons). */
+  --field: color-mix(in srgb, var(--p-text) 7%, transparent);
+  --field-hover: color-mix(in srgb, var(--p-text) 11%, transparent);
+  --field-active: color-mix(in srgb, var(--p-text) 15%, transparent);
+
+  /* Accent: a custom accent (Settings ▸ Appearance) overrides `--accent` +
+     `--accent-text` on <html>; every variant below derives from it. */
+  --accent: var(--p-accent);
+  --accent-text: var(--p-accent-text);
+  --accent-hover: color-mix(in srgb, var(--accent), #fff 12%);
   --accent-soft: color-mix(in srgb, var(--accent) 18%, transparent);
   --accent-grad: var(--accent);
+  --focus: var(--accent);
+  /* Focus ring for fields: an accent edge plus a soft halo. */
+  --ring: 0 0 0 1.5px var(--accent), 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent);
 
-  --danger: #f0867f;
+  --danger: #ff8f86;
+  --warning: #f2b552;
+  --star: #f7c04a;
 
-  --radius: 13px;
-  --radius-sm: 9px;
-  --radius-pill: 999px;
-  --shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
-  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.3);
-  --ring: 0 0 0 3px var(--accent-soft);
+  /* Tab groups (strip.rs GROUP_COLORS): one tone per colour for the chip's
+     label, dot and the line under the group's tabs; the chip tints itself
+     with it. Light on the dark glass here, deep in the light theme; the
+     palette never changes them (a group keeps its colour across themes). */
+  --group-blue: #7cacf8;
+  --group-purple: #b59cf9;
+  --group-pink: #f490c6;
+  --group-red: #f78b84;
+  --group-orange: #f7a766;
+  --group-yellow: #ebc65b;
+  --group-green: #6fcf97;
+  --group-grey: #aeadb8;
+
+  /* Floating surfaces: rim + soft shadow. It reaches at most 16px sideways
+     and 32px down — the margin the chrome webview is grown by round an
+     overlay (chrome.js / suggest.js), so it is never cut off. */
+  --shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.09), 0 16px 28px -12px rgba(0, 0, 0, 0.6),
+    0 2px 8px rgba(0, 0, 0, 0.3), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  /* Inside the chrome strip (toasts): nothing may fall below the strip. */
+  --shadow-pop: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 3px rgba(0, 0, 0, 0.35),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   color-scheme: dark;
 }
 
-:root[data-theme="light"] {
-  --frame: #e8e7ee;
-  --chrome-veil: rgba(255, 255, 255, 0.45);
-  --page-veil: rgba(238, 238, 244, 0.55);
-  --card-frost: rgba(255, 255, 255, 0.55);
-  --bg: #e8e7ee;
-  --bg-elev: #ffffff;
-  --bg-hover: rgba(0, 0, 0, 0.05);
-  --bg-active: rgba(0, 0, 0, 0.08);
-  --bg-sink: #dedce6;
-  --surface: #ffffff;
+[data-theme="light"],
+[data-theme="light"] [data-palette] {
+  --frame: #ecebf1;
+  --chrome-veil: color-mix(in srgb, color-mix(in srgb, var(--p-bg), #fff 55%) 50%, transparent);
+  --page-veil: color-mix(in srgb, var(--p-bg) 66%, transparent);
+  --card-frost: rgba(255, 255, 255, 0.62);
+  --bg-hover: color-mix(in srgb, var(--p-text) 6%, transparent);
+  --bg-active: color-mix(in srgb, var(--p-text) 10%, transparent);
+  --row-sel: color-mix(in srgb, var(--p-text) 7%, transparent);
 
-  --ctl: rgba(255, 255, 255, 0.45);
-  --ctl-hover: rgba(255, 255, 255, 0.65);
-  --ctl-strong: rgba(255, 255, 255, 0.9);
-  --icon: rgba(31, 29, 38, 0.72);
+  --ctl-faint: rgba(255, 255, 255, 0.3);
+  --ctl: rgba(255, 255, 255, 0.55);
+  --ctl-hover: rgba(255, 255, 255, 0.75);
+  --ctl-strong: rgba(255, 255, 255, 0.96);
+  --lift: 0 1px 2px rgba(30, 25, 50, 0.1), 0 0 0 0.5px rgba(30, 25, 50, 0.08), 0 2px 8px -2px rgba(30, 25, 50, 0.08);
+  --icon: color-mix(in srgb, var(--p-text) 76%, transparent);
+  --border: color-mix(in srgb, var(--p-text) 9%, transparent);
+  --border-strong: color-mix(in srgb, var(--p-text) 15%, transparent);
 
-  --border: rgba(0, 0, 0, 0.08);
-  --border-strong: rgba(0, 0, 0, 0.13);
+  --field: rgba(255, 255, 255, 0.72);
+  --field-hover: rgba(255, 255, 255, 0.95);
+  --field-active: color-mix(in srgb, var(--p-text) 6%, #fff);
 
-  --text: #1f1d26;
-  --text-dim: #6e6a7a;
-
-  --accent: #c96a24;
-  --accent-text: #ffffff;
   --accent-hover: color-mix(in srgb, var(--accent), #000 12%);
-  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
-  --accent-grad: var(--accent);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
 
-  --danger: #e0544c;
+  --danger: #c9352c;
+  --warning: #9a650f;
+  --star: #e09b00;
 
-  --shadow: 0 12px 40px rgba(60, 50, 90, 0.16);
-  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.07);
+  --group-blue: #1d5fd1;
+  --group-purple: #6b45cf;
+  --group-pink: #b8306f;
+  --group-red: #c23a33;
+  --group-orange: #a95613;
+  --group-yellow: #876705;
+  --group-green: #1f7a46;
+  --group-grey: #62616c;
+
+  --shadow: 0 0 0 0.5px rgba(30, 25, 50, 0.1), 0 16px 28px -12px rgba(30, 25, 50, 0.24),
+    0 2px 8px rgba(30, 25, 50, 0.08);
+  --shadow-pop: 0 0 0 0.5px rgba(30, 25, 50, 0.12), 0 1px 3px rgba(30, 25, 50, 0.14);
+  --shadow-sm: 0 1px 2px rgba(30, 25, 50, 0.1), 0 0 0 0.5px rgba(30, 25, 50, 0.06);
   color-scheme: light;
 }
 
+/* ======================================================================
+   Base
+   ====================================================================== */
 * {
   box-sizing: border-box;
+}
+/* `hidden` always wins over a control's own display (buttons are flex). */
+[hidden] {
+  display: none !important;
 }
 
 html,
 body {
   margin: 0;
   height: 100%;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  font-size: 14px;
+  font-family: var(--font);
+  font-size: var(--text-base);
+  font-synthesis: none;
   background: var(--bg);
   color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+/* One focus style for keyboard focus everywhere; text fields draw their own. */
+:focus {
+  outline: none;
+}
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Icons (src/icons.js) take their size from here. */
+svg.icon {
+  display: block;
+  flex: none;
+  width: var(--icon-size);
+  height: var(--icon-size);
+}
+/* Brand marks (Simple Icons) sit a touch smaller: they are solid shapes. */
+svg.mark {
+  display: block;
+  flex: none;
+  width: 14px;
+  height: 14px;
 }

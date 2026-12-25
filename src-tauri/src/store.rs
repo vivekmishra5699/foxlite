@@ -76,8 +76,12 @@ impl Default for Wallpaper {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    pub theme: String,         // "dark" | "light" | "system"
-    pub accent: String,        // UI accent colour, hex e.g. "#a78bfa"
+    pub theme: String,  // "dark" | "light" | "system"
+    pub accent: String, // UI accent colour, hex e.g. "#a78bfa"; "" = the palette's own
+    /// Colour theme ("foxlite" | "graphite" | "ocean" | "forest" | "rose" |
+    /// "lavender" | "sand"), defined in `src/theme.css`; light and dark
+    /// variants each, picked by `theme`.
+    pub palette: String,
     pub search_engine: String, // "duckduckgo" | "google" | "bing" | …
     pub show_bookmarks_bar: bool,
     pub wallpaper: Wallpaper,
@@ -101,12 +105,72 @@ pub struct Settings {
     /// Appearance: opaque window instead of the frosted-glass vibrancy (less
     /// GPU/compositing work). Takes effect on the next launch.
     pub reduce_transparency: bool,
-    /// Tabs in a sidebar on the left (with the address bar) instead of a strip
-    /// across the top.
+    /// Arrangement of the chrome: "standard" | "compact" | "sidebar" | "zen"
+    /// (`layout::Layout`; an unknown value reads as standard).
+    #[serde(deserialize_with = "crate::layout::Layout::lenient")]
+    pub layout: crate::layout::Layout,
+    /// What zen reveals: "standard" | "compact" | "sidebar".
+    #[serde(deserialize_with = "crate::layout::Layout::lenient")]
+    pub zen_from: crate::layout::Layout,
+    /// The sidebar layout collapsed to a rail of icons.
+    pub sidebar_collapsed: bool,
+    /// Toolbar buttons in order (`toolbar.rs`): "address" is the address
+    /// field (always there), the ☰ menu always ends the row.
+    #[serde(deserialize_with = "crate::toolbar::lenient")]
+    pub toolbar: Vec<String>,
+    /// Before layouts: tabs in a sidebar. Still read from older files —
+    /// `true` becomes `layout: "sidebar"` (`migrate_layout`) — never written.
+    #[serde(skip_serializing)]
     pub vertical_tabs: bool,
     /// ⌃⇥ cycles tabs by most recent use (Arc-style switcher, hold ⌃ to pick)
     /// instead of strip order.
     pub mru_tab_switching: bool,
+    /// Where downloads go ("" = the user's Downloads folder).
+    pub download_dir: String,
+    /// Ask where to save each download (save panel) instead.
+    pub ask_download_location: bool,
+    /// Keyboard shortcuts the user changed: menu action id → accelerator
+    /// ("" = no shortcut). Only the overrides are stored (`shortcuts.rs`
+    /// holds the defaults), so older files load unchanged.
+    pub shortcuts: std::collections::BTreeMap<String, String>,
+    /// Look for a newer Foxlite release on GitHub at most once a day.
+    pub check_updates: bool,
+    /// When the update check last ran (epoch seconds; 0 = never). Kept by
+    /// `update.rs`, not by the settings page.
+    pub update_checked_at: u64,
+    /// The newest release the last successful check found.
+    pub update_latest: Option<crate::update::Release>,
+    /// Web service "Translate Page" opens the page through ("google" |
+    /// "yandex"). Only the page's address is sent, and only on click.
+    pub translate_provider: String,
+    /// Address bar: `!w rust` / `rust !gh` search that site (`bangs.rs`).
+    pub bangs: bool,
+    /// Try http:// pages over https:// first; ask before falling back
+    /// (`https_first.rs`).
+    pub https_first: bool,
+    /// WebKit's Advanced Fingerprinting Protection in tabs (`privacy.rs`).
+    pub fingerprint_protection: bool,
+    /// Clear when Foxlite quits (`privacy.rs`): browsing history…
+    pub clear_on_exit_history: bool,
+    /// …cookies and site data…
+    pub clear_on_exit_cookies: bool,
+    /// …the HTTP cache…
+    pub clear_on_exit_cache: bool,
+    /// …and the downloads list.
+    pub clear_on_exit_downloads: bool,
+    /// Agent control (`agent/`): AI agents and scripts may drive Foxlite
+    /// through its control socket. Off by default; off = no socket at all.
+    pub agents_enabled: bool,
+    /// Agent tabs use the owner's signed-in session (cookies, logins)
+    /// instead of a temporary one of their own.
+    pub agents_owner_session: bool,
+    /// Agents may read (never change) the tab the owner is looking at.
+    pub agents_read_active: bool,
+    /// Tabs one agent may have open at once.
+    pub agents_max_tabs: u32,
+    /// Programs the owner answered "Always Allow" for (executable paths).
+    /// Kept by `agent::server`, not by the settings page.
+    pub agents_trusted: Vec<String>,
 }
 
 impl Default for Settings {
@@ -114,6 +178,7 @@ impl Default for Settings {
         Settings {
             theme: "dark".into(),
             accent: DEFAULT_ACCENT.into(),
+            palette: "foxlite".into(),
             search_engine: "duckduckgo".into(),
             show_bookmarks_bar: true,
             wallpaper: Wallpaper::default(),
@@ -127,25 +192,79 @@ impl Default for Settings {
             devtools: true,
             user_agent: String::new(),
             reduce_transparency: false,
+            layout: Default::default(),
+            zen_from: Default::default(),
+            sidebar_collapsed: false,
+            toolbar: crate::toolbar::default_items(),
             vertical_tabs: false,
             mru_tab_switching: true,
+            download_dir: String::new(),
+            ask_download_location: false,
+            shortcuts: Default::default(),
+            check_updates: true,
+            update_checked_at: 0,
+            update_latest: None,
+            translate_provider: "google".into(),
+            bangs: true,
+            https_first: true,
+            fingerprint_protection: true,
+            clear_on_exit_history: false,
+            clear_on_exit_cookies: false,
+            clear_on_exit_cache: false,
+            clear_on_exit_downloads: false,
+            agents_enabled: false,
+            agents_owner_session: false,
+            agents_read_active: false,
+            agents_max_tabs: 8,
+            agents_trusted: Vec::new(),
         }
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+impl Settings {
+    /// A settings file from before layouts said `vertical_tabs: true`: that
+    /// is the sidebar layout now. Returns whether anything changed (so the
+    /// file is rewritten without the old field).
+    pub fn migrate_layout(&mut self) -> bool {
+        if !std::mem::take(&mut self.vertical_tabs) {
+            return false;
+        }
+        if self.layout == crate::layout::Layout::Standard {
+            self.layout = crate::layout::Layout::Sidebar;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
 #[serde(default)]
 pub struct Bookmark {
+    /// Unique among bookmarks and folders (0 only in files from before
+    /// folders existed — assigned on load).
+    pub id: u64,
     pub title: String,
     pub url: String,
+    /// Folder id; 0 = the bookmarks bar.
+    pub folder: u64,
+}
+
+/// A bookmark folder (nested via `parent`; 0 = the bookmarks bar).
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct BookmarkFolder {
+    pub id: u64,
+    pub title: String,
+    pub parent: u64,
 }
 
 /// A bookmark plus its cached favicon (for the UI).
 #[derive(Clone, Serialize)]
 pub struct BookmarkView {
+    pub id: u64,
     pub title: String,
     pub url: String,
     pub favicon: String,
+    pub folder: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -168,33 +287,144 @@ pub struct HistoryPage {
 /// One row of the address-bar / home-page suggestion dropdown.
 #[derive(Clone, Serialize, PartialEq, Debug)]
 pub struct Suggestion {
-    /// "search" (a past web search — `query` holds the terms), "bookmark" or
-    /// "history".
+    /// "search" (a past web search — `query` holds the terms), "bookmark",
+    /// "history", "tab" (an open tab — `tab` holds its id) or "bang" (where
+    /// a typed `!bang` goes — `title` says so, `query` is the typed text).
     pub kind: &'static str,
     pub url: String,
     pub title: String,
     pub favicon: String,
     pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<usize>,
+    /// An open tab's group: (name, colour) — the row shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<(String, String)>,
+}
+
+/// One entry of the downloads list.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct DownloadRecord {
+    pub id: u64,
+    pub url: String,
+    /// File name shown in the list.
+    pub name: String,
+    /// Where it is (or is being) saved.
+    pub path: String,
+    /// "active" | "done" | "failed" | "cancelled"
+    pub state: String,
+    pub received: i64,
+    /// Expected size in bytes, -1 if unknown.
+    pub total: i64,
+    /// Started at (epoch seconds).
+    pub started: u64,
+    /// WebKit kept resume data: "Retry" continues where it stopped.
+    pub resumable: bool,
+    /// Started from a private tab or its pop-up: listed for the session,
+    /// never written to disk (see [`saved_downloads`]).
+    #[serde(skip)]
+    pub private: bool,
+}
+
+/// The downloads list as written to `downloads.json`: without private
+/// tabs' downloads.
+pub fn saved_downloads(list: &[DownloadRecord]) -> Vec<DownloadRecord> {
+    list.iter().filter(|d| !d.private).cloned().collect()
+}
+
+/// What the user decided for one site. `None` = never set (ask / default).
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct SiteSettings {
+    pub zoom: Option<f64>,
+    pub camera: Option<bool>,
+    pub microphone: Option<bool>,
+    pub location: Option<bool>,
+}
+
+impl SiteSettings {
+    pub fn is_empty(&self) -> bool {
+        *self == SiteSettings::default()
+    }
 }
 
 /// A tab of the last session (for "restore tabs on startup").
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct SessionTab {
     pub url: String,
     pub title: String,
     pub page: String,
+    pub pinned: bool,
+    /// Its tab group (an id of `SessionWindow::groups`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
+}
+
+/// A split-view pair of the last session: indices into
+/// `SessionWindow::tabs`, and the divider's ratio.
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct SessionSplit {
+    pub left: usize,
+    pub right: usize,
+    pub ratio: f64,
+}
+
+/// A tab group of the last session (its id is only meaningful in the file:
+/// restoring hands out fresh ones).
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct SessionGroup {
+    pub id: u64,
+    pub name: String,
+    pub color: String,
+    pub collapsed: bool,
+}
+
+/// Where a window was: outer top-left + inner size, logical px.
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Debug)]
+pub struct WindowFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// A window of the last session.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct SessionWindow {
+    pub tabs: Vec<SessionTab>,
+    pub active: usize,
+    pub frame: Option<WindowFrame>,
+    /// Split-view pairs (both tabs saved).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<SessionSplit>,
+    /// Tab groups with at least one saved tab.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<SessionGroup>,
 }
 
 #[derive(Default)]
 pub struct Store {
     pub settings: Settings,
     pub bookmarks: Vec<Bookmark>,
+    pub folders: Vec<BookmarkFolder>,
     pub history: Vec<HistoryEntry>,
-    pub session: Vec<SessionTab>,
-    pub session_active: usize,
+    /// Open windows (non-private tabs) for "restore tabs on startup", and
+    /// their frames (restored always).
+    pub session: Vec<SessionWindow>,
     /// host → favicon URL (http(s) only).
     pub favicons: HashMap<String, String>,
+    /// host → per-site settings (zoom, permissions).
+    pub sites: HashMap<String, SiteSettings>,
+    /// Recent downloads, oldest first (capped).
+    pub downloads: Vec<DownloadRecord>,
+    /// Keep no history and no favicon cache (an installed web app — see
+    /// `webapp`).
+    pub history_off: bool,
 
     // ---- in-memory indexes / bookkeeping (never serialised) ----
     /// Visit count per distinct URL, kept in step with `history` so the
@@ -225,7 +455,7 @@ impl Store {
     /// Record a page visit. Skips an immediate duplicate of the last entry so
     /// reloads/redirects don't pile up.
     pub fn record_visit(&mut self, url: &str, title: &str) {
-        if self.history.last().map(|e| e.url.as_str()) == Some(url) {
+        if self.history_off || self.history.last().map(|e| e.url.as_str()) == Some(url) {
             return;
         }
         *self.url_counts.entry(url.to_string()).or_insert(0) += 1;
@@ -283,6 +513,76 @@ impl Store {
         self.url_counts.clear();
         self.history_saved = 0;
         self.flag_rewrite();
+    }
+
+    /// Remove one visit (url + time) — History page ▸ ×.
+    pub fn remove_visit(&mut self, url: &str, ts: u64) -> bool {
+        let Some(i) = self
+            .history
+            .iter()
+            .rposition(|e| e.url == url && e.ts == ts)
+        else {
+            return false;
+        };
+        let e = self.history.remove(i);
+        Self::uncount(&mut self.url_counts, &e.url);
+        if i < self.history_saved {
+            self.history_saved -= 1;
+            self.flag_rewrite();
+        }
+        true
+    }
+
+    /// Remove every visit at or after `since` (epoch seconds) — "Clear the
+    /// last hour / today / …". Returns how many went.
+    pub fn clear_history_since(&mut self, since: u64) -> usize {
+        let keep = self.history.partition_point(|e| e.ts < since);
+        // History is in time order; anything out of order is checked too.
+        let before = self.history.len();
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(before);
+        for (i, e) in std::mem::take(&mut self.history).into_iter().enumerate() {
+            if i >= keep || e.ts >= since {
+                removed.push(e);
+            } else {
+                kept.push(e);
+            }
+        }
+        self.history = kept;
+        for e in &removed {
+            Self::uncount(&mut self.url_counts, &e.url);
+        }
+        self.history_saved = self.history_saved.min(self.history.len());
+        if !removed.is_empty() {
+            self.flag_rewrite();
+        }
+        removed.len()
+    }
+
+    /// Merge history from another browser: duplicates (same URL and time)
+    /// skipped, kept in time order, newest `HISTORY_CAP` kept. Returns how
+    /// many entries were added.
+    pub fn import_history(&mut self, entries: Vec<HistoryEntry>) -> usize {
+        let have: std::collections::HashSet<(String, u64)> =
+            self.history.iter().map(|e| (e.url.clone(), e.ts)).collect();
+        let before = self.history.len();
+        self.history.extend(
+            entries
+                .into_iter()
+                .filter(|e| !e.url.is_empty() && !have.contains(&(e.url.clone(), e.ts))),
+        );
+        let added = self.history.len() - before;
+        if added == 0 {
+            return 0;
+        }
+        self.history.sort_by_key(|e| e.ts);
+        if self.history.len() > HISTORY_CAP {
+            let excess = self.history.len() - HISTORY_CAP;
+            self.history.drain(..excess);
+        }
+        self.reindex();
+        self.flag_rewrite();
+        added
     }
 
     /// Newest-first page of history, optionally filtered by a case-insensitive
@@ -402,8 +702,9 @@ impl Store {
             return out;
         }
         let matches = |url: &str, title: &str| {
-            let (u, t) = (url.to_lowercase(), title.to_lowercase());
-            words.iter().all(|w| u.contains(w) || t.contains(w))
+            words
+                .iter()
+                .all(|w| contains_ci(url, w) || contains_ci(title, w))
         };
         // Rank: host-prefix match (2) > bare-URL prefix (1) > substring (0).
         let prefix_rank = |url: &str| -> u8 {
@@ -413,21 +714,27 @@ impl Store {
                 .unwrap_or(url);
             let bare = bare.strip_prefix("www.").unwrap_or(bare);
             let host = bare.split('/').next().unwrap_or(bare);
-            if host.to_lowercase().starts_with(&q) {
+            if starts_with_ci(host, &q) {
                 2
-            } else if bare.to_lowercase().starts_with(&q) {
+            } else if starts_with_ci(bare, &q) {
                 1
             } else {
                 0
             }
         };
-        // key: (is_bookmark, prefix_rank, visits, last_visit)
-        let mut cands: Vec<((bool, u8, usize, u64), Suggestion)> = Vec::new();
+        // Rank borrowed candidates first and build (favicon lookup, search-
+        // query parse) only the few rows that are shown: this runs on every
+        // keystroke over up to HISTORY_CAP entries while holding the store
+        // lock. key: (is_bookmark, prefix_rank, visits, last_visit)
+        type Key = (bool, u8, usize, u64);
+        let mut cands: Vec<(Key, &'static str, &str, &str)> = Vec::new();
         for b in &self.bookmarks {
             if matches(&b.url, &b.title) && seen.insert(b.url.as_str()) {
                 cands.push((
                     (true, prefix_rank(&b.url), 0, 0),
-                    self.suggestion("bookmark", &b.url, &b.title),
+                    "bookmark",
+                    &b.url,
+                    &b.title,
                 ));
             }
         }
@@ -437,13 +744,19 @@ impl Store {
                 let visits = self.url_counts.get(&e.url).copied().unwrap_or(1);
                 cands.push((
                     (false, prefix_rank(&e.url), visits, e.ts),
-                    self.suggestion("history", &e.url, &e.title),
+                    "history",
+                    &e.url,
+                    &e.title,
                 ));
             }
         }
+        // Stable sort: equal keys keep bookmark-then-newest-first order.
         cands.sort_by_key(|c| std::cmp::Reverse(c.0));
         cands.truncate(limit);
-        cands.into_iter().map(|(_, s)| s).collect()
+        cands
+            .into_iter()
+            .map(|(_, kind, url, title)| self.suggestion(kind, url, title))
+            .collect()
     }
 
     fn suggestion(&self, kind: &'static str, url: &str, title: &str) -> Suggestion {
@@ -455,6 +768,8 @@ impl Store {
                 title: query.clone(),
                 favicon,
                 query,
+                tab: None,
+                group: None,
             };
         }
         Suggestion {
@@ -463,6 +778,8 @@ impl Store {
             title: title.to_string(),
             favicon,
             query: String::new(),
+            tab: None,
+            group: None,
         }
     }
 
@@ -470,29 +787,35 @@ impl Store {
         self.bookmarks.iter().any(|b| b.url == url)
     }
 
+    /// Bookmark `url` on the bookmarks bar (unless it is bookmarked already).
     pub fn add_bookmark(&mut self, title: &str, url: &str) {
         if !self.is_bookmarked(url) {
-            self.bookmarks.push(Bookmark {
-                title: title.to_string(),
-                url: url.to_string(),
-            });
+            self.add_bookmark_in(title, url, 0);
         }
     }
 
+    /// Remove every bookmark of `url` (the ★ toggle).
     pub fn remove_bookmark(&mut self, url: &str) {
         self.bookmarks.retain(|b| b.url != url);
     }
 
-    /// Bookmarks with their cached favicons, for the chrome / settings UI.
+    /// Every bookmark with its cached favicon, for the chrome / settings UI.
     pub fn bookmarks_view(&self) -> Vec<BookmarkView> {
         self.bookmarks
             .iter()
             .map(|b| BookmarkView {
+                id: b.id,
                 title: b.title.clone(),
                 url: b.url.clone(),
                 favicon: self.favicon_for(&b.url).unwrap_or_default(),
+                folder: b.folder,
             })
             .collect()
+    }
+
+    /// Saved zoom for a page URL's site, if any.
+    pub fn site_zoom(&self, url: &str) -> Option<f64> {
+        host_of(url).and_then(|h| self.sites.get(&h)?.zoom)
     }
 
     /// Cached favicon URL for a page URL's host.
@@ -503,7 +826,10 @@ impl Store {
     /// Remember `icon` (an http(s) URL) for `page_url`'s host. Returns whether
     /// the cache changed. Data URLs and oversized values are not stored.
     pub fn set_favicon(&mut self, page_url: &str, icon: &str) -> bool {
-        if !(icon.starts_with("http://") || icon.starts_with("https://")) || icon.len() > 2048 {
+        if self.history_off
+            || !(icon.starts_with("http://") || icon.starts_with("https://"))
+            || icon.len() > 2048
+        {
             return false;
         }
         let Some(host) = host_of(page_url) else {
@@ -520,7 +846,7 @@ impl Store {
     }
 
     /// Keep icons for bookmarked hosts and the most recently visited hosts.
-    fn prune_favicons(&mut self) {
+    pub(crate) fn prune_favicons(&mut self) {
         let mut keep: std::collections::HashSet<String> = self
             .bookmarks
             .iter()
@@ -557,6 +883,7 @@ pub enum Dirty {
     Session,
     History,
     Favicons,
+    Downloads,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -564,13 +891,33 @@ pub enum Dirty {
 struct SettingsFile {
     settings: Settings,
     bookmarks: Vec<Bookmark>,
+    folders: Vec<BookmarkFolder>,
+    sites: HashMap<String, SiteSettings>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct SessionFile {
+    windows: Vec<SessionWindow>,
+    /// Single-window layout (before multiple windows), read for migration.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     tabs: Vec<SessionTab>,
+    #[serde(skip_serializing)]
     active: usize,
+}
+
+impl SessionFile {
+    fn into_windows(self) -> Vec<SessionWindow> {
+        if self.windows.is_empty() && !self.tabs.is_empty() {
+            return vec![SessionWindow {
+                tabs: self.tabs,
+                active: self.active,
+                frame: None,
+                ..Default::default()
+            }];
+        }
+        self.windows
+    }
 }
 
 /// Legacy single-file layout (pre-split), read once for migration.
@@ -585,13 +932,27 @@ struct LegacyStore {
 }
 
 struct Paths {
+    /// Where this process reads and writes its data.
     dir: PathBuf,
+    /// An installed web app (`webapp`): the browser's own folder, whose
+    /// `settings.json` is only ever *read* (theme, blocking, privacy). Every
+    /// write goes to `dir`, the app's own folder — the browser's files have
+    /// one writer, the browser.
+    browser: Option<PathBuf>,
 }
 
 impl Paths {
     fn new(app: &AppHandle) -> Option<Self> {
-        Some(Paths {
-            dir: app.path().app_data_dir().ok()?,
+        let own = app.path().app_data_dir().ok()?;
+        Some(match crate::webapp::data_dir() {
+            Some(dir) => Paths {
+                dir,
+                browser: Some(own),
+            },
+            None => Paths {
+                dir: own,
+                browser: None,
+            },
         })
     }
     fn settings(&self) -> PathBuf {
@@ -606,6 +967,9 @@ impl Paths {
     fn favicons(&self) -> PathBuf {
         self.dir.join("favicons.json")
     }
+    fn downloads(&self) -> PathBuf {
+        self.dir.join("downloads.json")
+    }
     fn legacy(&self) -> PathBuf {
         self.dir.join("store.json")
     }
@@ -615,6 +979,21 @@ impl Paths {
             self.dir.join("wallpaper.mime"),
         )
     }
+}
+
+/// The folder this process keeps its data in (the browser's app-data
+/// folder; an installed web app's own folder in app mode).
+pub fn data_dir(app: &AppHandle) -> Option<PathBuf> {
+    Paths::new(app).map(|p| p.dir)
+}
+
+/// Read a JSON file that belongs to another process (the browser's
+/// settings, from a web app): never moves or changes it, whatever it holds.
+fn read_json_ro<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 /// Read + parse a JSON file leniently: a missing file yields the default; a
@@ -689,6 +1068,11 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
     let Some(paths) = Paths::new(app) else {
         return (Store::default(), false);
     };
+    if let Some(browser) = &paths.browser {
+        let mut store = load_app_mode(&paths.dir, browser);
+        crate::webapp::adjust_settings(&mut store.settings);
+        return (store, false);
+    }
     let mut store = Store::default();
     let mut migrated = false;
 
@@ -698,8 +1082,12 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
         store.settings = old.settings;
         store.bookmarks = old.bookmarks;
         store.history = old.history;
-        store.session = old.session;
-        store.session_active = old.session_active;
+        store.session = SessionFile {
+            tabs: old.session,
+            active: old.session_active,
+            ..Default::default()
+        }
+        .into_windows();
         store.reindex();
         // Write the new layout now, then keep the old file as a backup.
         write_json(
@@ -707,13 +1095,15 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
             &SettingsFile {
                 settings: store.settings.clone(),
                 bookmarks: store.bookmarks.clone(),
+                folders: Vec::new(),
+                sites: HashMap::new(),
             },
         );
         write_json(
             &paths.session(),
             &SessionFile {
-                tabs: store.session.clone(),
-                active: store.session_active,
+                windows: store.session.clone(),
+                ..Default::default()
             },
         );
         write_atomic(&paths.history(), &history_lines(&store.history));
@@ -722,14 +1112,30 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
         let sf: SettingsFile = read_json(&paths.settings());
         store.settings = sf.settings;
         store.bookmarks = sf.bookmarks;
+        store.folders = sf.folders;
+        store.sites = sf.sites;
         let ss: SessionFile = read_json(&paths.session());
-        store.session = ss.tabs;
-        store.session_active = ss.active;
+        store.session = ss.into_windows();
         store.history = read_history(&paths.history());
         store.favicons = read_json(&paths.favicons());
+        store.downloads = read_json(&paths.downloads());
         store.reindex();
     }
 
+    // Bookmarks from before folders: give them ids (they sit on the bar).
+    if store.bookmarks.iter().any(|b| b.id == 0) {
+        let first = store.next_bookmark_id();
+        let unnumbered = store.bookmarks.iter_mut().filter(|b| b.id == 0);
+        for (id, b) in (first..).zip(unnumbered) {
+            b.id = id;
+        }
+        migrated = true;
+    }
+
+    // Vertical tabs → the sidebar layout.
+    if store.settings.migrate_layout() {
+        migrated = true;
+    }
     // Old default accent → new default (only if the user never changed it).
     if store.settings.accent.eq_ignore_ascii_case(LEGACY_ACCENT) {
         store.settings.accent = DEFAULT_ACCENT.into();
@@ -750,6 +1156,27 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
         migrated = true;
     }
     (store, migrated)
+}
+
+/// An installed web app's store: the browser's settings (read-only — a
+/// corrupt or missing file just means defaults, and is left alone), plus
+/// the app's own site permissions / zoom, window frame and downloads from
+/// its own folder `dir`. No history, no favicon cache, no bookmarks.
+fn load_app_mode(dir: &std::path::Path, browser: &std::path::Path) -> Store {
+    let own = |name: &str| dir.join(name);
+    let browser_settings: SettingsFile = read_json_ro(&browser.join("settings.json"));
+    let own_settings: SettingsFile = read_json(&own("settings.json"));
+    let session: SessionFile = read_json(&own("session.json"));
+    let mut store = Store {
+        settings: browser_settings.settings,
+        sites: own_settings.sites,
+        session: session.into_windows(),
+        downloads: read_json(&own("downloads.json")),
+        history_off: true,
+        ..Default::default()
+    };
+    store.reindex();
+    store
 }
 
 /// Lock the managed store (poison-tolerant, see `state::lock`).
@@ -825,6 +1252,7 @@ struct Pending {
     session: Option<Instant>,
     history: Option<Instant>,
     favicons: Option<Instant>,
+    downloads: Option<Instant>,
 }
 
 impl Pending {
@@ -834,6 +1262,7 @@ impl Pending {
             Dirty::Session => &mut self.session,
             Dirty::History => &mut self.history,
             Dirty::Favicons => &mut self.favicons,
+            Dirty::Downloads => &mut self.downloads,
         }
     }
 }
@@ -850,17 +1279,19 @@ fn debounce(kind: Dirty) -> Duration {
         Dirty::Session => DEBOUNCE_SESSION,
         Dirty::History => DEBOUNCE_HISTORY,
         Dirty::Favicons => DEBOUNCE_FAVICONS,
+        Dirty::Downloads => DEBOUNCE_SETTINGS,
     }
 }
 
 /// A periodic job run on the housekeeping thread: (interval, callback).
 pub type Tick = (Duration, fn(&AppHandle));
 
-const KINDS: [Dirty; 4] = [
+const KINDS: [Dirty; 5] = [
     Dirty::Settings,
     Dirty::Session,
     Dirty::History,
     Dirty::Favicons,
+    Dirty::Downloads,
 ];
 
 /// Start the housekeeping thread. Call once from `setup`. `tick` runs
@@ -991,6 +1422,23 @@ fn write_kind(app: &AppHandle, kind: Dirty, force_rewrite: bool) {
     let Some(store) = app.try_state::<Mutex<Store>>() else {
         return;
     };
+    if paths.browser.is_some() {
+        // A web app: no history or favicon cache at all, and its settings
+        // file holds only what is its own (site permissions, zoom).
+        match kind {
+            Dirty::History | Dirty::Favicons => return,
+            Dirty::Settings => {
+                let sites = store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sites
+                    .clone();
+                write_json(&paths.settings(), &serde_json::json!({ "sites": sites }));
+                return;
+            }
+            Dirty::Session | Dirty::Downloads => {}
+        }
+    }
     match kind {
         Dirty::Settings => {
             let file = {
@@ -998,6 +1446,8 @@ fn write_kind(app: &AppHandle, kind: Dirty, force_rewrite: bool) {
                 SettingsFile {
                     settings: s.settings.clone(),
                     bookmarks: s.bookmarks.clone(),
+                    folders: s.folders.clone(),
+                    sites: s.sites.clone(),
                 }
             };
             write_json(&paths.settings(), &file);
@@ -1006,11 +1456,15 @@ fn write_kind(app: &AppHandle, kind: Dirty, force_rewrite: bool) {
             let file = {
                 let s = store.lock().unwrap_or_else(|e| e.into_inner());
                 SessionFile {
-                    tabs: s.session.clone(),
-                    active: s.session_active,
+                    windows: s.session.clone(),
+                    ..Default::default()
                 }
             };
             write_json(&paths.session(), &file);
+        }
+        Dirty::Downloads => {
+            let list = saved_downloads(&store.lock().unwrap_or_else(|e| e.into_inner()).downloads);
+            write_json(&paths.downloads(), &list);
         }
         Dirty::Favicons => {
             let map = store
@@ -1070,9 +1524,49 @@ fn write_kind(app: &AppHandle, kind: Dirty, force_rewrite: bool) {
     }
 }
 
+/// Case-insensitive `haystack.contains(needle)` for an already-lowercased
+/// `needle`, without allocating for ASCII text (nearly every URL and most
+/// titles); other text falls back to a lowercased copy.
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        return h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle)
+}
+
+/// Case-insensitive `haystack.starts_with(prefix)` for a lowercased `prefix`.
+fn starts_with_ci(haystack: &str, prefix: &str) -> bool {
+    if haystack.is_ascii() && prefix.is_ascii() {
+        return haystack.len() >= prefix.len()
+            && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes());
+    }
+    haystack.to_lowercase().starts_with(prefix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_downloads_are_never_written() {
+        let mk = |id, private| DownloadRecord {
+            id,
+            url: format!("https://example.com/{id}.zip"),
+            private,
+            ..Default::default()
+        };
+        let list = vec![mk(1, false), mk(2, true), mk(3, false)];
+        let saved = saved_downloads(&list);
+        assert_eq!(saved.iter().map(|d| d.id).collect::<Vec<_>>(), vec![1, 3]);
+        // Even serialised on their own, the flag isn't in the file (so a
+        // record read back is never "private").
+        let json = serde_json::to_string(&list[1]).unwrap();
+        assert!(!json.contains("private"));
+    }
 
     fn store_with(urls: &[&str]) -> Store {
         let mut s = Store::default();
@@ -1198,5 +1692,186 @@ mod tests {
     fn wallpaper_mime_allowlist() {
         assert!(WALLPAPER_MIMES.contains(&"image/png"));
         assert!(!WALLPAPER_MIMES.contains(&"image/svg+xml"));
+    }
+
+    #[test]
+    fn case_insensitive_matching() {
+        assert!(contains_ci("https://GitHub.com/rust-lang", "github"));
+        assert!(contains_ci("Rust Programming", "prog"));
+        assert!(!contains_ci("abc", "abcd"));
+        assert!(contains_ci("anything", ""));
+        assert!(contains_ci("Ünïcode Straße", "straße")); // non-ASCII fallback
+        assert!(starts_with_ci("GitHub.com", "git"));
+        assert!(!starts_with_ci("gi", "git"));
+        assert!(starts_with_ci("Élan.fr", "él"));
+    }
+
+    #[test]
+    fn single_window_session_migrates() {
+        let old = r#"{"tabs":[{"url":"https://a.com/","title":"A","page":""}],"active":0}"#;
+        let f: SessionFile = serde_json::from_str(old).unwrap();
+        let w = f.into_windows();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].tabs[0].url, "https://a.com/");
+        assert!(w[0].frame.is_none());
+        let saved = serde_json::to_string(&SessionFile {
+            windows: w,
+            ..Default::default()
+        })
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert!(v.get("tabs").is_none(), "old layout is not written back");
+        let back: SessionFile = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back.into_windows().len(), 1);
+    }
+
+    #[test]
+    fn history_entries_and_ranges_can_be_removed() {
+        let mut s = Store::default();
+        for (i, url) in ["https://a.com/", "https://b.com/", "https://a.com/x"]
+            .iter()
+            .enumerate()
+        {
+            s.history.push(HistoryEntry {
+                url: url.to_string(),
+                title: String::new(),
+                ts: 100 + i as u64 * 100,
+            });
+        }
+        s.reindex();
+        assert!(s.remove_visit("https://b.com/", 200));
+        assert!(!s.remove_visit("https://b.com/", 200));
+        assert!(
+            s.history_rewrite_since.is_some(),
+            "on-disk lines changed → rewrite"
+        );
+        assert_eq!(s.clear_history_since(250), 1); // a.com/x at 300
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(s.url_counts.get("https://a.com/x"), None);
+        assert_eq!(s.url_counts.get("https://a.com/"), Some(&1));
+    }
+
+    #[test]
+    fn old_settings_files_get_privacy_defaults() {
+        // A settings.json from before bangs / HTTPS-first / clear-on-exit.
+        let old = r#"{"settings":{"theme":"light","search_engine":"google","startup":"restore"},"bookmarks":[]}"#;
+        let f: SettingsFile = serde_json::from_str(old).unwrap();
+        let s = f.settings;
+        assert_eq!(s.theme, "light");
+        assert_eq!(s.startup, "restore");
+        assert!(s.bangs && s.https_first && s.fingerprint_protection);
+        assert!(
+            !(s.clear_on_exit_history
+                || s.clear_on_exit_cookies
+                || s.clear_on_exit_cache
+                || s.clear_on_exit_downloads)
+        );
+        // And the new fields round-trip.
+        let s2 = Settings {
+            clear_on_exit_cache: true,
+            https_first: false,
+            ..Default::default()
+        };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
+        assert!(back == s2);
+    }
+
+    #[test]
+    fn vertical_tabs_become_the_sidebar_layout() {
+        use crate::layout::Layout;
+        // Before layouts: `vertical_tabs` only.
+        let mut s: Settings = serde_json::from_str(r#"{"vertical_tabs":true}"#).unwrap();
+        assert!(s.migrate_layout());
+        assert_eq!(s.layout, Layout::Sidebar);
+        assert!(!s.migrate_layout(), "once");
+        let written = serde_json::to_string(&s).unwrap();
+        assert!(
+            !written.contains("vertical_tabs"),
+            "the old field is never written"
+        );
+        assert!(written.contains(r#""layout":"sidebar""#));
+        // Off, or a file from before either: the standard layout and
+        // today's toolbar.
+        for old in [r#"{"vertical_tabs":false}"#, r#"{"theme":"light"}"#] {
+            let mut s: Settings = serde_json::from_str(old).unwrap();
+            assert!(!s.migrate_layout());
+            assert_eq!(s.layout, Layout::Standard);
+            assert_eq!(s.zen_from, Layout::Standard);
+            assert!(!s.sidebar_collapsed);
+            assert_eq!(s.toolbar, crate::toolbar::default_items());
+        }
+        // A layout chosen since wins over a stale flag.
+        let mut s: Settings =
+            serde_json::from_str(r#"{"layout":"compact","vertical_tabs":true}"#).unwrap();
+        s.migrate_layout();
+        assert_eq!(s.layout, Layout::Compact);
+        // Hand-edited nonsense costs only that field.
+        let s: Settings = serde_json::from_str(
+            r#"{"theme":"light","layout":"floating","zen_from":7,"toolbar":"all"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.theme, "light");
+        assert_eq!((s.layout, s.zen_from), (Layout::Standard, Layout::Standard));
+        assert_eq!(s.toolbar, crate::toolbar::default_items());
+        // Round trip.
+        let s2 = Settings {
+            layout: Layout::Zen,
+            zen_from: Layout::Sidebar,
+            sidebar_collapsed: true,
+            toolbar: vec!["home".into(), "address".into(), "print".into()],
+            ..Default::default()
+        };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
+        assert!(back == s2);
+    }
+
+    /// A web app reads the browser's settings without touching the file —
+    /// even a corrupt one stays exactly where and what it is — and keeps
+    /// its own permissions, frame and downloads, with history off.
+    #[test]
+    fn app_mode_reads_the_browser_and_keeps_its_own() {
+        let base = std::env::temp_dir().join(format!(
+            "foxlite-store-appmode-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let (browser, own) = (base.join("browser"), base.join("app"));
+        fs::create_dir_all(&browser).unwrap();
+        fs::create_dir_all(&own).unwrap();
+        let browser_file = browser.join("settings.json");
+        let text = r#"{"settings":{"theme":"light","block_ads":false},"bookmarks":[{"id":1,"title":"B","url":"https://b.com/","folder":0}],"sites":{"b.com":{"camera":true}}}"#;
+        fs::write(&browser_file, text).unwrap();
+        fs::write(
+            own.join("settings.json"),
+            r#"{"sites":{"app.example":{"zoom":1.25}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            own.join("session.json"),
+            r#"{"windows":[{"tabs":[],"active":0,"frame":{"x":1,"y":2,"w":900,"h":700}}]}"#,
+        )
+        .unwrap();
+        let mut s = load_app_mode(&own, &browser);
+        assert_eq!(s.settings.theme, "light");
+        assert!(!s.settings.block_ads);
+        assert!(s.bookmarks.is_empty(), "no bookmarks in an app");
+        assert!(s.sites.contains_key("app.example") && !s.sites.contains_key("b.com"));
+        assert_eq!(s.session[0].frame.unwrap().w, 900.0);
+        assert!(s.history_off);
+        s.record_visit("https://app.example/", "x");
+        assert!(s.history.is_empty(), "no history");
+        assert!(!s.set_favicon("https://app.example/", "https://app.example/f.ico"));
+        assert_eq!(fs::read_to_string(&browser_file).unwrap(), text);
+        // A corrupt browser file: defaults, and the file stays put.
+        fs::write(&browser_file, "{ not json").unwrap();
+        let s = load_app_mode(&own, &browser);
+        assert_eq!(s.settings.theme, Settings::default().theme);
+        assert_eq!(fs::read_to_string(&browser_file).unwrap(), "{ not json");
+        assert_eq!(
+            fs::read_dir(&browser).unwrap().count(),
+            1,
+            "nothing moved aside"
+        );
+        let _ = fs::remove_dir_all(base);
     }
 }

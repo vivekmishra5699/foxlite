@@ -4,24 +4,30 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>View Source</title>
+    <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="theme.css" />
     <link rel="stylesheet" href="pages.css" />
     <style>
       body {
         overflow: auto;
       }
+      /* Sticky bar: solid page colour with a rim (no backdrop blur — it is
+         always on screen). */
       .bar {
         position: sticky;
         top: 0;
         z-index: 1;
         display: flex;
         align-items: center;
-        gap: 12px;
-        padding: 10px 16px;
-        border-bottom: 1px solid var(--border);
-        background: var(--page-veil);
-        backdrop-filter: blur(12px);
-        font-size: 12.5px;
+        gap: var(--space-2);
+        height: 48px;
+        padding: 0 var(--space-3) 0 var(--space-4);
+        background: var(--bg);
+        box-shadow: 0 0.5px 0 var(--border-strong), 0 6px 16px -10px rgba(0, 0, 0, 0.35);
+        font-size: var(--text-md);
+      }
+      .bar b {
+        font-weight: var(--weight-strong);
       }
       .bar .url {
         flex: 1;
@@ -30,28 +36,24 @@
         text-overflow: ellipsis;
         white-space: nowrap;
         color: var(--text-dim);
+        font-feature-settings: var(--features-url);
         user-select: text;
         -webkit-user-select: text;
       }
       .bar input {
-        height: 28px;
+        height: var(--h-md);
         min-width: 180px;
-        font-size: 12px;
+        font-size: var(--text-sm);
       }
       .bar button {
-        height: 28px;
-        padding: 0 12px;
-        border: 1px solid var(--border);
-        border-radius: var(--radius-sm);
-        background: var(--card-frost);
-        color: var(--text);
-        font-size: 12px;
-        cursor: pointer;
+        height: var(--h-md);
+        padding: 0 var(--space-3);
+        font-size: var(--text-sm);
       }
       pre {
         margin: 0;
-        padding: 12px 0 60px;
-        font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        padding: var(--space-3) 0 60px;
+        font: var(--text-sm) / 1.6 var(--font-mono);
         tab-size: 2;
         user-select: text;
         -webkit-user-select: text;
@@ -63,9 +65,12 @@
         background: var(--bg-hover);
       }
       .ln .n {
+        font-variant-numeric: tabular-nums;
+      }
+      .ln .n {
         flex: none;
         width: 56px;
-        padding-right: 14px;
+        padding-right: var(--space-4);
         text-align: right;
         color: var(--text-dim);
         user-select: none;
@@ -79,18 +84,18 @@
         white-space: pre;
       }
       button.more {
-        display: block;
-        margin: 14px auto;
+        display: flex;
+        margin: var(--space-4) auto;
       }
       .empty {
-        padding: 40px;
-        color: var(--text-dim);
+        padding: var(--space-10);
         text-align: center;
+        color: var(--text-dim);
       }
       mark {
+        border-radius: 2px;
         background: color-mix(in srgb, var(--accent) 45%, transparent);
         color: inherit;
-        border-radius: 2px;
       }
     </style>
     <script type="module" src="source.js"></script>

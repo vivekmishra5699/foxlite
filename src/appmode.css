@@ -1,0 +1,124 @@
+/* App mode: the chrome as an installed web app's title bar (index.html?app=1,
+   see src-tauri/src/webapp/). Loaded only in app mode, by appmode.js.
+
+   One slim row that also carries the macOS traffic lights:
+     [traffic lights] [‹] [›] [⟳]   — page title [host] [Not Secure] —   [downloads] [☰]
+   (the host only when the page isn't on the app's own host, "Not Secure"
+   only over http). No tab strip, address field, bookmarks bar or bookmark
+   star. The find bar
+   and the downloads panel are the browser's own (styles.css).
+
+   Geometry is the tab bar's: 32 = 2 + controls 28 + 2, so the controls
+   centre on the traffic lights' line (y 16) — the browser's tab row, the
+   compact layout's row and this bar are one height. Keep --app-bar-h equal
+   to webapp::APP_CHROME_HEIGHT (the chrome measures itself and reports its
+   real height, so this only avoids a jump before the first report). The
+   layout setting doesn't apply here (chrome.js leaves the layout classes
+   and the toolbar list alone in app mode). */
+
+body.app-mode {
+  --app-bar-h: var(--tabbar-h);
+}
+
+/* Browser-only parts of the chrome. */
+body.app-mode #tabbar,
+body.app-mode #titlebar-spacer,
+body.app-mode #sidebar-toggle,
+body.app-mode #zen-edge,
+body.app-mode #bookmarks,
+body.app-mode #address-box,
+body.app-mode #star,
+body.app-mode #private-badge,
+body.app-mode #switcher {
+  display: none !important;
+}
+
+body.app-mode #toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-05);
+  height: var(--app-bar-h);
+  padding: var(--space-05) var(--space-2) var(--space-05) var(--traffic-inset, 78px);
+}
+/* Windows/Linux draw a native title bar above us: no traffic-light inset. */
+body.app-mode:not(.os-macos) #toolbar {
+  padding-left: var(--space-2);
+}
+body.app-mode #toolbar button.icon {
+  width: var(--h-md);
+  height: var(--h-md);
+}
+
+/* The page title, centred in what is left of the row; draggable like the
+   rest of the bar (its children let the drag through). */
+#app-title {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-15);
+  min-width: 0;
+  height: 100%;
+  padding: 0 var(--space-3);
+  color: var(--text);
+  font-size: var(--text-md);
+  font-weight: var(--weight-strong, 600);
+  cursor: default;
+}
+#app-title > * {
+  pointer-events: none;
+}
+#app-title .app-title-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#app-title .app-away {
+  display: none;
+  color: var(--text-dim);
+}
+/* Not on the app's own host (a sign-in flow passing through, or another
+   host of the same site — which may be somebody else's pages): the page's
+   host, dimmed, beside the title. It never gives way to a long title
+   (appmode.js shortens a very long host from the left, keeping the site). */
+#app-title .app-host {
+  display: none;
+  flex: none;
+  white-space: nowrap;
+  color: var(--text-dim);
+  font-weight: var(--weight-medium, 500);
+}
+#app-title.elsewhere .app-host {
+  display: inline;
+}
+/* On another site altogether: a globe too, and the title dimmed. */
+#app-title.foreign .app-away {
+  display: grid;
+}
+#app-title.foreign .app-title-text {
+  color: var(--text-dim);
+  font-weight: var(--weight-medium, 500);
+}
+/* Plain http: say so in words, like the browser's address bar does. */
+#app-title .app-insecure {
+  display: none;
+  flex: none;
+  align-items: center;
+  height: var(--h-xs);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong, 600);
+  white-space: nowrap;
+}
+#app-title.not-secure .app-insecure {
+  display: flex;
+}
+
+/* The toast sits inside the bar (the chrome is only as tall as the bar). */
+body.app-mode #toast {
+  top: var(--space-05);
+  height: var(--h-md);
+}

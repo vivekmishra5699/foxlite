@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Array.prototype.flatMap() - Web APIs | ExampleDocs</title></head>
+<body>
+<header><nav aria-label="Site"><a href="/">ExampleDocs</a><a href="/docs/web">Web</a><a href="/blog">Blog</a></nav>
+<form role="search"><input type="search" placeholder="Search docs"></form></header>
+<div class="page">
+<nav class="sidebar" aria-label="Sidebar">
+  <ol><li><a href="/docs/js/array/at">at()</a></li><li><a href="/docs/js/array/concat">concat()</a></li><li><a href="/docs/js/array/every">every()</a></li><li><a href="/docs/js/array/fill">fill()</a></li><li><a href="/docs/js/array/filter">filter()</a></li><li><a href="/docs/js/array/flat">flat()</a></li><li><a href="/docs/js/array/flatMap">flatMap()</a></li></ol>
+</nav>
+<main id="content">
+  <article class="main-page-content">
+    <h1>Array.prototype.flatMap()</h1>
+    <p>The <code>flatMap()</code> method of <a href="/docs/js/array">Array</a> instances returns a new array formed by applying a given callback function to each element of the array, and then flattening the result by one level.</p>
+    <h2 id="syntax">Syntax</h2>
+    <div class="code-example"><pre class="brush: js notranslate"><code class="language-js">flatMap(callbackFn)
+flatMap(callbackFn, thisArg)</code></pre></div>
+    <h3>Parameters</h3>
+    <dl>
+      <dt><code>callbackFn</code></dt><dd>A function to execute for each element in the array.</dd>
+      <dt><code>thisArg</code> <span class="badge">Optional</span></dt><dd>A value to use as <code>this</code> when executing <code>callbackFn</code>.</dd>
+    </dl>
+    <h2 id="examples">Examples</h2>
+    <pre><code class="language-js">const arr = [1, 2, 3, 4];
+arr.flatMap((x) =&gt; [x, x * 2]);
+// [1, 2, 2, 4, 3, 6, 4, 8]</code></pre>
+    <div class="notecard note"><p><strong>Note:</strong> <code>flatMap</code> only flattens one level deep.</p></div>
+    <h2 id="compat">Browser compatibility</h2>
+    <table>
+      <thead><tr><th>Browser</th><th>Version</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>Chrome</td><td>69</td><td>Full support</td></tr>
+        <tr><td>Safari</td><td>12</td><td>Full support</td></tr>
+        <tr><td>Firefox</td><td>62</td><td>Pipes | escaped</td></tr>
+      </tbody>
+    </table>
+  </article>
+  <aside class="toc" aria-label="On this page"><h2>In this article</h2><ul><li><a href="#syntax">Syntax</a></li><li><a href="#examples">Examples</a></li></ul></aside>
+</main>
+</div>
+<footer><p>Content available under a Creative Commons licence.</p><a href="/about">About ExampleDocs</a></footer>
+</body>
+</html>

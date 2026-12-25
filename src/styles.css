@@ -1,14 +1,76 @@
-/* Chrome UI (tab bar + toolbar + bookmarks/find bars). Design tokens come from
-   theme.css; this file is layout + chrome-specific styling only.
+/* Chrome UI (tab bar + toolbar + bookmarks/find bars, overlays). Tokens and
+   the design language come from theme.css; this file is layout +
+   chrome-specific styling only.
 
-   Zen-inspired chrome: the whole strip sits on the `--frame` colour (which is
-   also the native window background), and the controls — tabs, address pill,
-   icon buttons — float on top as soft, rounded surfaces. No hard divider lines:
-   strips are separated by breathing room, not borders.
+   The whole strip sits on the frosted window frame (or the opaque `--frame`),
+   and the controls float on it as tinted-glass capsules: faint for resting
+   tabs, a lifted chip for the selected one. No divider lines — strips are
+   separated by breathing room.
 
+   Geometry (horizontal tabs):
+     tab bar 32 = 2 + tab 28 + 2      toolbar 40 = 4 + controls 32 + 4
+     bookmarks bar 30 = items 28 + 2  find bar 36 = field 32 + 4
+   The macOS traffic lights (Overlay title bar, measured with AppKit) are
+   14px circles at x 9 / 32 / 55, top 9 — centre y 16, right edge 69. The
+   tabs are centred on that line (2 + 28/2 = 16) and start 9px past them (the
+   lights' own margin). Inside a capsule, round things are concentric with
+   its ends: a tab's favicon and close button share the 14px cap centre, the
+   padlock and zoom pill share the address field's 16px one.
    The chrome measures itself (#chrome) and reports its height to the backend,
-   so strip heights here are free to change; the sidebar width in vertical
-   mode (--sidebar-w) is the one value the backend owns (layout::SIDEBAR_WIDTH). */
+   so these are free to change — but keep `DEFAULT_CHROME_HEIGHT` (state.rs,
+   tab bar + toolbar = 72) in step. The sidebar width in vertical mode is the
+   one value the backend owns: `--sidebar-w` must equal layout::SIDEBAR_WIDTH. */
+
+:root {
+  --tabbar-h: 32px;
+  --toolbar-h: 40px;
+  --bmbar-h: 30px;
+  --findbar-h: 36px;
+  --tab-h: var(--h-md);
+  /* Room for the macOS traffic lights (they end 69px in) + their 9px margin. */
+  --traffic-inset: 78px;
+  /* Left padding of capsule rows (tabs, bookmarks): puts a 16px favicon on
+     the centre of the capsule's rounded end — (28 − 16) / 2. */
+  --row-pad-x: 6px;
+  /* Shared with layout.rs, which passes its own values at launch (chrome.js
+     sets them from the query); these are only the first paint's fallbacks.
+     Sidebar and rail (collapsed sidebar) widths, and the frame gap round
+     the page. */
+  --sidebar-w: 256px;
+  --rail-w: 52px;
+  --gap: 8px;
+  /* The sidebar's first row starts clear of the traffic lights (they end
+     69px in; 76 − the row's 8px padding). */
+  --lights-room: 68px;
+  /* Compact layout: one row, the tab bar's height. The address field is
+     narrow until focused; the tabs keep at least this much room. */
+  --compact-h: var(--tabbar-h);
+  --compact-address-w: clamp(140px, 26vw, 320px);
+  --compact-address-w-focus: clamp(240px, 52vw, 620px);
+  /* Standard toolbar: the address field keeps this much before buttons
+     collapse into ☰ (toolbar.js; compact keeps a fifth of the window,
+     96–240px, for its tabs). */
+  --address-min: 240px;
+  /* Revealed (floating) chrome: zen's, and the rail's sidebar. It sits over
+     the page, not the frosted window, so it gets an opaque backdrop; the
+     shadow stays inside layout::FLOAT_MARGIN (16px). */
+  --float-bg: var(--bg);
+  --float-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 8px 16px -8px rgba(0, 0, 0, 0.55);
+  --float-shadow-x: 0 0 0 0.5px rgba(255, 255, 255, 0.08), 8px 0 16px -8px rgba(0, 0, 0, 0.55);
+}
+[data-theme="light"] {
+  --float-shadow: 0 0 0 0.5px rgba(30, 25, 50, 0.1), 0 8px 16px -8px rgba(30, 25, 50, 0.22);
+  --float-shadow-x: 0 0 0 0.5px rgba(30, 25, 50, 0.1), 8px 0 16px -8px rgba(30, 25, 50, 0.22);
+}
+body.opaque {
+  --float-bg: var(--frame);
+}
+/* Native full screen: macOS hides the traffic lights, so nothing makes room
+   for them. */
+body.fullscreen {
+  --traffic-inset: var(--space-2);
+  --lights-room: 0px;
+}
 
 html,
 body {
@@ -19,38 +81,56 @@ body {
      page for dropdowns / the ⌃⇥ switcher, and that extra area must stay
      see-through. #chrome carries the strip's own backdrop. */
   background: transparent;
+  font-size: var(--text-md);
 }
 /* Transparent chrome webview reveals the window's frosted-glass vibrancy; a
    faint veil keeps controls readable over it. */
 #chrome {
   background: var(--chrome-veil);
 }
-/* Vertical-tabs-only row for the traffic lights (see body.vertical below). */
-#titlebar-spacer {
-  display: none;
-}
-/* Private tab: badge next to the address bar + a tinted address pill. */
-#private-badge {
-  display: none;
-  flex: none;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--accent-text);
-  background: var(--accent);
-}
-body.private #private-badge {
-  display: inline-block;
-}
-body.private #address {
-  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
-}
 /* "Reduce transparency": the window is an opaque frame, so paint it solid. */
 body.opaque #chrome {
   background: var(--frame);
+}
+/* Vertical-tabs-only drag strip behind the traffic-light row. */
+#titlebar-spacer {
+  display: none;
+}
+
+/* ---- Icon buttons (toolbar, find bar, strip "+"): glass circles ---- */
+button.icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--h-lg);
+  height: var(--h-lg);
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--icon);
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out),
+    transform var(--dur) var(--ease-spring);
+}
+/* Toolbar glyphs a touch larger than the 16px row icons (favicons). */
+#toolbar button.icon svg.icon {
+  width: 18px;
+  height: 18px;
+}
+button.icon:hover {
+  background: var(--ctl-hover);
+  color: var(--text);
+}
+button.icon:active {
+  background: var(--ctl-strong);
+  transform: scale(0.94);
+}
+button.icon:disabled {
+  background: transparent;
+  color: var(--icon);
+  opacity: 0.3;
+  transform: none;
 }
 
 /* ---- Tab bar (shares the title-bar row with the traffic lights) ---- */
@@ -58,53 +138,66 @@ body.opaque #chrome {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 4px;
-  height: 40px;
-  /* leave room on the left for the macOS traffic lights */
-  padding: 6px 8px 0 82px;
-  background: transparent;
+  gap: var(--space-1);
+  height: var(--tabbar-h);
+  padding: var(--space-05) var(--space-2) var(--space-05) var(--traffic-inset);
+}
+/* The strip's "+" matches the tab height. */
+#tabbar button.icon {
+  width: var(--tab-h);
+  height: var(--tab-h);
 }
 /* Windows/Linux draw a native title bar above us: no traffic-light inset. */
 body:not(.os-macos) #tabbar {
-  padding-left: 8px;
+  padding-left: var(--space-2);
+}
+/* Highlight when dragging a link onto the tab bar. */
+#tabbar.drop-target {
+  box-shadow: inset 0 0 0 2px var(--accent);
+  border-radius: var(--radius-lg);
 }
 
 #tabs {
   display: flex;
   align-items: center;
-  gap: 5px;
-  /* size to the tabs so the + button sits right after them, not far right */
+  gap: var(--space-1);
+  /* size to the tabs so the + button sits right after them */
   flex: 0 1 auto;
   min-width: 0;
-  overflow: hidden;
+  /* Many tabs: they keep a usable minimum width and the strip scrolls
+     (trackpad), the active one kept in view by chrome.js. */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
-
-/* Highlight when dragging a link onto the tab bar. */
-#tabbar.drop-target {
-  box-shadow: inset 0 0 0 2px var(--accent);
-  border-radius: var(--radius);
+#tabs::-webkit-scrollbar {
+  display: none;
 }
-
-/* Flexible draggable gap between the + button and the menu. */
+/* Flexible draggable gap between the + button and the window edge. */
 #tabbar-spacer {
   flex: 1 1 auto;
   align-self: stretch;
 }
 
+/* A tab is a capsule. Resting: faint glass, so neighbours read as separate
+   shapes without divider lines. Hover: a little more glass. Selected: the
+   lifted chip. */
 .tab {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 220px;
-  flex: 0 1 200px;
-  height: 34px;
-  padding: 0 8px 0 11px;
-  border-radius: var(--radius-sm);
-  background: transparent;
+  gap: var(--space-2);
+  flex: 0 1 216px;
+  min-width: 52px;
+  height: var(--tab-h);
+  /* favicon on the left cap's centre, close button on the right cap's */
+  padding: 0 var(--space-1) 0 var(--row-pad-x);
+  border-radius: var(--radius-pill);
+  background: var(--ctl-faint);
   color: var(--text-dim);
   cursor: default;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background-color var(--dur) var(--ease-out), color var(--dur) var(--ease-out),
+    box-shadow var(--dur) var(--ease-out), opacity var(--dur) var(--ease-out);
 }
 .tab:hover {
   background: var(--ctl);
@@ -113,18 +206,60 @@ body:not(.os-macos) #tabbar {
 .tab.active {
   background: var(--ctl-strong);
   color: var(--text);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--lift);
 }
-/* Asleep (memory saver discarded it). */
-.tab.discarded:not(.active) {
+/* A tab that just appeared grows in (chrome.js only ever adds an element for
+   a new tab, so this runs once per tab). */
+@keyframes tab-in {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+}
+.tab.entering {
+  animation: tab-in var(--dur-slow) var(--ease-spring);
+}
+/* A closed tab's fading copy (chrome.js tabGhost): drawn where the tab was
+   while the others glide over. Not a .tab — nothing counts or hits it. */
+.tab-ghost {
+  position: absolute;
+  z-index: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-1) 0 var(--row-pad-x);
+  border-radius: var(--radius-pill);
+  background: var(--ctl);
+  color: var(--text-dim);
+  pointer-events: none;
+}
+.tab-ghost.active {
+  background: var(--ctl-strong);
+  color: var(--text);
+}
+.tab-ghost .tab-close,
+.tab-ghost .tab-audio,
+.tab-ghost .tab-pin {
+  display: none;
+}
+/* Asleep (memory saver unloaded it): dimmed until clicked. */
+.tab.discarded:not(.active) .tab-fav,
+.tab.discarded:not(.active) .tab-title {
   opacity: 0.5;
 }
-/* Private tab: a faint mask-tinted stripe so it reads as separate at a glance. */
+/* Private tab: tinted with the accent so it reads as separate at a glance. */
 .tab.incognito {
-  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.tab.incognito:hover {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
 .tab.incognito.active {
-  box-shadow: var(--shadow-sm), inset 0 -2px 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 20%, var(--ctl-strong));
+  box-shadow: var(--lift), inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.tab.incognito .tab-fav {
+  color: var(--accent);
 }
 /* Drag-to-reorder feedback. */
 .tab.dragging {
@@ -139,11 +274,11 @@ body:not(.os-macos) #tabbar {
 
 .tab-fav {
   flex: none;
-  width: 16px;
-  height: 16px;
   display: grid;
   place-items: center;
-  border-radius: 4px;
+  width: var(--icon-size);
+  height: var(--icon-size);
+  border-radius: var(--radius-xs);
   overflow: hidden;
   color: var(--text-dim);
 }
@@ -151,21 +286,19 @@ body:not(.os-macos) #tabbar {
   color: var(--text);
 }
 .tab-fav img {
-  width: 16px;
-  height: 16px;
+  width: var(--icon-size);
+  height: var(--icon-size);
 }
-.tab-fav svg {
-  width: 15px;
-  height: 15px;
-}
+/* Loading: an accent arc in the favicon slot. It only turns while the page
+   loads; with "reduce motion" it is a still arc. */
 .tab-spinner {
   flex: none;
-  width: 13px;
-  height: 13px;
-  border: 2px solid var(--accent);
-  border-top-color: transparent;
+  width: var(--icon-size);
+  height: var(--icon-size);
+  border: 2px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  border-top-color: var(--accent);
   border-radius: 50%;
-  animation: spin 0.7s linear infinite;
+  animation: spin 0.8s linear infinite;
 }
 @keyframes spin {
   to {
@@ -179,221 +312,624 @@ body:not(.os-macos) #tabbar {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 13px;
+  font-size: var(--text-md);
+  line-height: var(--tab-h);
+}
+.tab.active .tab-title {
+  font-weight: var(--weight-medium);
+}
+/* A tab too narrow for a readable title shows just its icon (and close
+   button), centred — instead of one letter and an ellipsis. Pinned tabs size
+   to their content, so they are not containers. Containment zeroes a tab's
+   intrinsic width, so it is given back as the flex basis (216 − 10 padding)
+   for #tabs to size to; WebKit without contain-intrinsic-size keeps the
+   ellipsis. */
+@supports (contain-intrinsic-inline-size: 1px) {
+  .tab:not(.pinned) {
+    container-type: inline-size;
+    contain-intrinsic-inline-size: 206px;
+  }
+}
+/* (content box: ≤ 52px leaves the title under three characters) */
+@container (max-width: 52px) {
+  .tab-title {
+    display: none;
+  }
+  .tab-fav,
+  .tab-spinner {
+    margin-inline: auto;
+  }
+}
+/* The favicon, the speaker and the close button need 72px of content box
+   (16 each, the two glyph buttons' −4 overlap, three 8px gaps). Narrower,
+   one of the two buttons gives way so the × never spills out of the tab:
+   the active tab keeps its × (mute stays in its menu); a hovered tab keeps
+   its speaker — it must not turn into × under a pointer reaching to mute. */
+@container (max-width: 71px) {
+  .tab.active.has-audio .tab-audio {
+    display: none;
+  }
+  .tab.has-audio:not(.active):hover .tab-close {
+    display: none;
+  }
 }
 
+/* Tab-row glyph buttons: mute and close — small circles on the right cap. */
+.tab-audio,
 .tab-close {
   flex: none;
-  width: 19px;
-  height: 19px;
   display: grid;
   place-items: center;
-  border: none;
+  width: var(--h-xs);
+  height: var(--h-xs);
+  margin-left: calc(-1 * var(--space-1));
+  padding: 0;
+  border: 0;
   border-radius: var(--radius-pill);
   background: transparent;
   color: inherit;
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.12s, background 0.12s;
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
-.tab-close svg {
-  width: 13px;
-  height: 13px;
+.tab-audio svg.icon,
+.tab-close svg.icon {
+  width: 14px;
+  height: 14px;
 }
-.tab:hover .tab-close,
-.tab.active .tab-close {
-  opacity: 0.55;
+.tab-audio {
+  display: none;
+  color: var(--text-dim);
 }
+.tab.has-audio .tab-audio {
+  display: grid;
+}
+/* Muted: the filled speaker in the accent, so it is noticed. */
+.tab-audio.muted {
+  color: var(--accent);
+}
+.tab-close {
+  opacity: 0.65;
+}
+/* Close buttons only on the active and the hovered tab, so the others keep
+   their room for the title. */
+.tab:not(.active):not(:hover) .tab-close {
+  display: none;
+}
+.tab-audio:hover,
 .tab-close:hover {
-  background: var(--ctl-hover);
+  background: var(--bg-active);
+  color: var(--text);
   opacity: 1;
+}
+/* Pin glyph (vertical tabs only, where pinned tabs keep their title). */
+.tab-pin {
+  display: none;
+  flex: none;
+  place-items: center;
+  width: var(--h-xs);
+  height: var(--h-xs);
+  margin-left: calc(-1 * var(--space-1));
+  color: var(--text-dim);
+}
+.tab-pin svg.icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* Pinned: icon only, a short capsule, no close button (unpin from its
+   menu). A pinned tab playing sound widens to show the speaker beside the
+   icon. The pinned group keeps a little extra space from the rest. */
+.tab.pinned {
+  flex: none;
+  width: 34px;
+  min-width: 0;
+  padding: 0;
+  justify-content: center;
+}
+.tab.pinned + .tab:not(.pinned) {
+  margin-left: var(--space-1);
+}
+.tab.pinned.has-audio {
+  width: auto;
+  gap: var(--space-05);
+  padding: 0 var(--space-1) 0 var(--space-25);
+}
+.tab.pinned.has-audio .tab-audio {
+  margin-left: 0;
+}
+.tab.pinned .tab-title,
+.tab.pinned .tab-close {
+  display: none;
 }
 
 /* ---- Toolbar ---- */
 #toolbar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  height: 48px;
-  padding: 0 10px;
-  background: transparent;
+  gap: var(--space-05);
+  height: var(--toolbar-h);
+  padding: 0 var(--space-2);
 }
 
-button.icon {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border: none;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  color: var(--icon);
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-button.icon svg {
-  width: 18px;
-  height: 18px;
-}
-button.icon:hover {
-  background: var(--ctl-hover);
-  color: var(--text);
-}
-button.icon:active {
-  background: var(--ctl-strong);
-}
-button.icon:disabled {
-  color: var(--text-dim);
-  opacity: 0.3;
-  cursor: default;
-  background: transparent;
-}
-/* Bookmarked: filled gold star. */
-#star.on {
-  color: #f5b62b;
-}
+/* Bookmarked: the filled star, in gold. */
+#star.on,
 #star.on:hover {
-  color: #f5b62b;
+  color: var(--star);
+}
+/* A customisable button that is "on" (split view: the active tab is in a
+   pair): its filled icon (toolbar.js), in the accent. */
+#toolbar .tb-made.on,
+#toolbar .tb-made.on:hover {
+  color: var(--accent);
 }
 
-#address {
+/* Private tab: a quiet capsule beside the address field. */
+#private-badge {
+  display: none;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--h-sm);
+  margin: 0 var(--space-1);
+  padding: 0 var(--space-25) 0 var(--space-15);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong);
+}
+#private-badge svg.icon {
+  width: 14px;
+  height: 14px;
+}
+body.private #private-badge {
+  display: inline-flex;
+}
+
+/* Address field: a glass capsule. The padlock, text, zoom pill and progress
+   line sit inside it in a row (nothing hard-coded to text widths). Text
+   starts 36px in (6 + padlock 24 + 6) — the suggestion rows line up with
+   that, and with the padlock's centre (18). */
+#address-box {
+  position: relative;
   flex: 1;
-  height: 38px;
-  margin: 0 8px;
-  padding: 0 16px;
-  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: var(--space-15);
+  min-width: 0;
+  height: var(--h-lg);
+  margin: 0 var(--space-15);
+  padding: 0 var(--space-1) 0 var(--space-15);
   border-radius: var(--radius-pill);
   background: var(--ctl);
+  box-shadow: inset 0 0 0 0.5px var(--border);
+  transition: background-color var(--dur) var(--ease-out), box-shadow var(--dur) var(--ease-out);
+}
+#address-box:hover {
+  background: var(--ctl-hover);
+}
+#address-box:focus-within {
+  background: var(--ctl-strong);
+  box-shadow: var(--ring);
+}
+body.private #address-box:not(:focus-within) {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent);
+}
+#address {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 var(--space-2) 0 0;
+  border: 0;
+  background: transparent;
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--text-md);
+  font-feature-settings: var(--features-url);
   outline: none;
   user-select: text;
   -webkit-user-select: text;
-  transition: box-shadow 0.15s ease, background 0.15s ease,
-    border-color 0.15s ease;
 }
 #address::placeholder {
   color: var(--text-dim);
 }
-#address:hover {
-  background: var(--ctl-hover);
+
+/* Padlock / site info, first in the field: a circle on the left cap. */
+#site {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--h-sm);
+  height: var(--h-sm);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
-#address:focus {
-  background: var(--ctl-strong);
-  border-color: var(--accent);
-  box-shadow: var(--ring);
+#site svg.icon {
+  width: 15px;
+  height: 15px;
+}
+#site:hover {
+  background: var(--bg-active);
+  color: var(--text);
+}
+/* Internal page: a search glyph in the same slot, not a button. */
+#site.plain,
+#site:empty {
+  pointer-events: none;
+}
+/* Plain http: say so, in words, like other browsers — a red-tinted pill. */
+#site.insecure {
+  display: flex;
+  width: auto;
+  gap: var(--space-1);
+  padding: 0 var(--space-25) 0 var(--space-15);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+  font-weight: var(--weight-strong);
+  white-space: nowrap;
+}
+#site.insecure:hover {
+  background: color-mix(in srgb, var(--danger) 22%, transparent);
+  color: var(--danger);
+}
+#site.mixed {
+  color: var(--warning);
+}
+/* Zoom level other than 100% — click to reset. A pill on the right cap. */
+#zoom-pill {
+  flex: none;
+  display: none;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--h-sm);
+  padding: 0 var(--space-25) 0 var(--space-15);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+#zoom-pill svg.icon {
+  width: 14px;
+  height: 14px;
+}
+#zoom-pill.show {
+  display: inline-flex;
+  animation: fx-zoom var(--dur) var(--ease-spring);
+}
+#zoom-pill:hover {
+  background: var(--bg-active);
+  color: var(--text);
+}
+/* Load progress: a thin line along the bottom of the field, inside its
+   rounded ends. */
+#progress {
+  position: absolute;
+  left: var(--space-4);
+  right: var(--space-4);
+  bottom: 0;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  transform-origin: left;
+  /* --p: load progress 0…1 (chrome.js). */
+  transform: scaleX(var(--p, 0));
+  opacity: 0;
+  transition: transform var(--dur-slow) var(--ease-emph), opacity var(--dur-slow) var(--ease-out) var(--dur);
+  pointer-events: none;
+}
+#progress.on {
+  opacity: 1;
+  transition: transform var(--dur-slow) var(--ease-emph), opacity var(--dur-fast) var(--ease-out);
 }
 
-/* ---- Bookmarks bar ---- */
+/* Downloads button: a ring shows overall progress. */
+#dl {
+  display: none;
+  position: relative;
+}
+#dl.show {
+  display: grid;
+  animation: fx-zoom var(--dur-slow) var(--ease-spring);
+}
+#dl .ring {
+  position: absolute;
+  inset: 0;
+  margin: auto; /* centred in the 32 (strip) or 28 (sidebar) button */
+  width: 26px;
+  height: 26px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+#dl .ring circle {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+  transition: stroke-dashoffset var(--dur-slow) var(--ease-emph), opacity var(--dur) var(--ease-out);
+}
+
+/* ---- Floating panels (downloads; the suggestion dropdown shares the
+   look in suggest.css): rounded glass-white / glass-dark sheets with a rim
+   and a soft wide shadow, rows concentric inside (16 = 10 + 6). ---- */
+#dl-panel {
+  position: fixed;
+  z-index: 16;
+  display: none;
+  flex-direction: column;
+  width: 360px;
+  max-height: 420px;
+  padding: var(--space-15);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elev);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  user-select: none;
+  -webkit-user-select: none;
+  transform-origin: top right;
+}
+body.vertical #dl-panel {
+  transform-origin: top left;
+}
+#dl-panel.show {
+  display: flex;
+  animation: fx-pop var(--dur-slow) var(--ease-spring);
+}
+.dl-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-05);
+  height: var(--h-xl);
+  padding: 0 var(--space-1) 0 var(--space-25);
+  font-size: var(--text-md);
+  font-weight: var(--weight-strong);
+}
+.dl-head span {
+  flex: 1;
+}
+.dl-head button,
+.dl-act {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--h-md);
+  height: var(--h-md);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--icon);
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.dl-head button:hover,
+.dl-act:hover {
+  background: var(--bg-active);
+  color: var(--text);
+}
+#dl-list {
+  overflow-y: auto;
+}
+.dl-row {
+  display: grid;
+  grid-template-columns: var(--icon-size) minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--space-25);
+  row-gap: var(--space-05);
+  padding: var(--space-2) var(--space-1) var(--space-2) var(--space-25);
+  border-radius: var(--radius-md);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.dl-row:hover {
+  background: var(--bg-hover);
+}
+.dl-icon {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  display: grid;
+  color: var(--text-dim);
+}
+.dl-row.done .dl-icon {
+  color: var(--accent);
+}
+.dl-row.failed .dl-icon {
+  color: var(--danger);
+}
+.dl-name {
+  grid-column: 2;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+}
+.dl-row.done .dl-name {
+  cursor: pointer;
+}
+.dl-row.done .dl-name:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.dl-status {
+  grid-column: 2;
+  font-size: var(--text-sm);
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.dl-row.failed .dl-status {
+  color: var(--danger);
+}
+.dl-bar {
+  grid-column: 2;
+  height: 4px;
+  margin-top: var(--space-1);
+  border-radius: 2px;
+  background: var(--bg-active);
+  overflow: hidden;
+}
+.dl-bar div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width var(--dur-slow) var(--ease-emph);
+}
+.dl-acts {
+  grid-column: 3;
+  grid-row: 1 / span 2;
+  display: flex;
+  gap: var(--space-05);
+}
+.dl-empty {
+  padding: var(--space-6) var(--space-4);
+  text-align: center;
+  font-size: var(--text-md);
+  color: var(--text-dim);
+}
+
+/* ---- Bookmarks bar: capsule items, glass on hover ---- */
 #bookmarks {
   display: none;
   align-items: center;
-  gap: 2px;
-  height: 38px;
-  padding: 0 12px 6px;
-  background: transparent;
+  gap: var(--space-05);
+  height: var(--bmbar-h);
+  padding: 0 var(--space-2) var(--space-05);
   overflow: hidden;
 }
 body.show-bookmarks #bookmarks {
   display: flex;
 }
 .bm {
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
-  height: 28px;
+  gap: var(--space-15);
+  height: var(--h-md);
   max-width: 180px;
-  padding: 0 10px;
+  padding: 0 var(--space-25) 0 var(--row-pad-x);
   border-radius: var(--radius-pill);
   color: var(--text-dim);
   cursor: default;
-  transition: background 0.12s, color 0.12s;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .bm:hover {
   background: var(--ctl);
   color: var(--text);
 }
-.bm img {
-  flex: none;
-  width: 15px;
-  height: 15px;
+.bm:active {
+  background: var(--ctl-hover);
 }
-.bm span {
+.bm span:last-child {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 12px;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
 }
 .bm-empty {
+  padding: 0 var(--space-25);
   color: var(--text-dim);
-  font-size: 12px;
-  padding: 0 6px;
+  font-size: var(--text-sm);
 }
 
 /* ---- Find bar ---- */
 #findbar {
   display: none;
   align-items: center;
-  gap: 4px;
-  height: 44px;
-  padding: 0 12px 6px;
-  background: transparent;
+  gap: var(--space-05);
+  height: var(--findbar-h);
+  padding: 0 var(--space-2) var(--space-1);
 }
 body.show-find #findbar {
   display: flex;
 }
-#find-input {
-  flex: 1;
-  max-width: 300px;
-  height: 32px;
-  padding: 0 14px;
-  border: 1px solid var(--border);
+#find-box {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 320px;
+  min-width: 0;
+  height: var(--h-lg);
+  margin-right: var(--space-1);
+  padding: 0 var(--space-3) 0 var(--space-25);
   border-radius: var(--radius-pill);
   background: var(--ctl);
+  box-shadow: inset 0 0 0 0.5px var(--border);
+  color: var(--text-dim);
+  transition: background-color var(--dur) var(--ease-out), box-shadow var(--dur) var(--ease-out);
+}
+body.show-find #find-box {
+  animation: fx-pop var(--dur-slow) var(--ease-spring);
+}
+#find-box:focus-within {
+  background: var(--ctl-strong);
+  box-shadow: var(--ring);
+}
+#find-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--text);
-  font-size: 13px;
+  font-size: var(--text-md);
   outline: none;
   user-select: text;
   -webkit-user-select: text;
 }
-#find-input:focus {
-  background: var(--ctl-strong);
-  border-color: var(--accent);
-  box-shadow: var(--ring);
+#find-input::placeholder {
+  color: var(--text-dim);
+}
+#find-count {
+  flex: none;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+#find-count.none {
+  color: var(--danger);
 }
 
-/* ---- Toast (downloads) ---- */
+/* ---- Toast (downloads, "Link copied"): a capsule over the right end of
+   the toolbar, springing in. ---- */
 #toast {
   position: fixed;
-  right: 12px;
-  top: 46px;
+  right: var(--space-2);
+  top: calc(var(--tabbar-h) + (var(--toolbar-h) - var(--h-lg)) / 2);
   z-index: 10;
   display: none;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   max-width: 420px;
-  height: 34px;
-  padding: 0 6px 0 12px;
-  border: 1px solid var(--border-strong);
+  height: var(--h-lg);
+  padding: 0 var(--space-1) 0 var(--space-3);
   border-radius: var(--radius-pill);
   background: var(--bg-elev);
   color: var(--text);
-  font-size: 12.5px;
-  box-shadow: var(--shadow-sm);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  box-shadow: var(--shadow-pop);
+  transform-origin: top right;
 }
 #toast.show {
   display: flex;
+  animation: fx-pop var(--dur-slow) var(--ease-spring);
 }
 #toast .toast-icon {
   display: grid;
-  place-items: center;
   color: var(--accent);
-}
-#toast .toast-icon svg,
-#toast .toast-x svg {
-  width: 15px;
-  height: 15px;
 }
 #toast .toast-msg {
   white-space: nowrap;
@@ -402,38 +938,53 @@ body.show-find #findbar {
 }
 #toast button {
   flex: none;
-  height: 24px;
-  padding: 0 10px;
+  height: var(--h-sm);
+  padding: 0 var(--space-25);
   border: none;
   border-radius: var(--radius-pill);
   background: var(--accent);
   color: var(--accent-text);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong);
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+#toast button:hover {
+  background: var(--accent-hover);
 }
 #toast button.toast-x {
   display: grid;
   place-items: center;
-  width: 24px;
+  width: var(--h-sm);
   padding: 0;
   background: transparent;
   color: var(--text-dim);
 }
+#toast button.toast-x svg.icon {
+  width: 14px;
+  height: 14px;
+}
 #toast button.toast-x:hover {
-  background: var(--ctl-hover);
+  background: var(--bg-active);
   color: var(--text);
 }
 
 /* ---- Vertical tabs: the chrome is a sidebar down the left ----
    The backend sizes the chrome webview to exactly --sidebar-w (must match
    layout::SIDEBAR_WIDTH) × the window height and puts the page to its right.
-   Same DOM, re-flowed: traffic-light row, toolbar (nav row + address row),
-   find bar, tab list (+ "new tab"), bookmarks list. */
-:root {
-  --sidebar-w: 256px;
+   Same DOM, re-flowed. The traffic lights share the first row with the
+   navigation buttons (back / forward / reload … ☰), Arc-style, so the
+   sidebar spends no row on them; then the address row, the find bar, the
+   tab list (+ "new tab") and the bookmarks. Rows share one left edge:
+   favicons sit 16px in (8 sidebar padding + 8 = the 32px capsule's cap
+   centre). The empty parts of the first row are a drag region
+   (#titlebar-spacer lies under the toolbar, which lets clicks through). */
+body.vertical {
+  --tab-h: var(--h-lg);
+  --row-pad-x: var(--space-2);
 }
 body.vertical #chrome {
+  position: relative;
   display: flex;
   flex-direction: column;
   width: var(--sidebar-w);
@@ -442,73 +993,148 @@ body.vertical #chrome {
 }
 body.vertical #titlebar-spacer {
   display: block;
-  flex: none;
-  height: 38px;
-  order: 0;
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: var(--tabbar-h);
 }
 body.vertical #toolbar {
+  position: relative;
   order: 1;
   flex: none;
   flex-wrap: wrap;
+  column-gap: 0;
+  row-gap: var(--space-15);
   height: auto;
-  padding: 0 8px 6px;
-  gap: 3px;
+  padding: var(--space-05) var(--space-2) var(--space-2);
+  pointer-events: none;
 }
+body.vertical #toolbar > * {
+  pointer-events: auto;
+}
+/* First row: 28px circles on the traffic lights' centre line (2 + 14). */
+body.vertical #toolbar > button.icon {
+  width: var(--h-md);
+  height: var(--h-md);
+}
+/* 7px clear of the lights: the row holds the collapse button, back /
+   forward / reload, a private badge, downloads and ☰ in 248px (more
+   buttons collapse into ☰ — toolbar.js). The room is a pseudo-element, so
+   whichever button the user put first starts after it. */
+body.os-macos.vertical #toolbar::before {
+  content: "";
+  flex: 0 0 var(--lights-room);
+  height: var(--h-md);
+}
+/* The sidebar's collapse button (the rail's expand button). Zen has its
+   own way out (Toggle Toolbar). */
+#sidebar-toggle {
+  display: none;
+}
+body.vertical #sidebar-toggle {
+  display: grid;
+}
+body.zen #sidebar-toggle {
+  display: none;
+}
+/* A private tab: the badge shrinks to its mask so the row still fits. */
 body.vertical #private-badge {
   order: 1;
+  width: var(--h-sm);
+  margin: 0 0 0 var(--space-05);
+  padding: 0;
+  justify-content: center;
+  font-size: 0;
+  gap: 0;
+}
+body.vertical #dl {
+  order: 2;
 }
 body.vertical #menu {
   order: 2;
   margin-left: auto;
 }
-body.vertical #address {
+body.vertical #dl.show {
+  margin-left: auto;
+}
+body.vertical #dl.show ~ #menu {
+  margin-left: 0;
+}
+/* Its own row (with the star): too wide to share the nav row. The padlock
+   sits on the tabs' favicon column (8 + 4 + 12 = 24). */
+body.vertical #address-box {
   order: 5;
-  flex: 1 1 calc(100% - 36px);
-  height: 34px;
-  margin: 4px 0 0;
-  padding: 0 12px;
-  font-size: 13px;
+  flex: 1 1 calc(100% - var(--h-lg) - var(--space-1));
+  margin: 0;
+  padding-left: var(--space-1);
+}
+body.vertical #site.insecure span {
+  display: none;
+}
+body.vertical #site.insecure {
+  width: var(--h-sm);
+  padding: 0;
+  justify-content: center;
 }
 body.vertical #star {
   order: 6;
-  margin-top: 4px;
+  width: var(--h-lg);
+  height: var(--h-lg);
 }
 body.vertical #findbar {
   order: 2;
   flex: none;
-  flex-wrap: wrap;
   height: auto;
-  padding: 0 8px 6px;
+  padding: 0 var(--space-2) var(--space-2);
 }
-body.vertical #find-input {
-  flex: 1 1 100%;
-  max-width: none;
+body.vertical #find-box {
+  flex: 1 1 0;
+  width: auto;
+}
+body.vertical #findbar button.icon {
+  width: var(--h-md);
 }
 body.vertical #tabbar {
   order: 3;
   flex: 1 1 auto;
   flex-direction: column;
   align-items: stretch;
+  gap: var(--space-05);
   height: auto;
   min-height: 0;
-  padding: 4px 8px 6px;
-  gap: 4px;
+  padding: 0 var(--space-2) var(--space-2);
 }
 body.vertical #tabs {
   flex: 0 1 auto;
   flex-direction: column;
   align-items: stretch;
-  gap: 3px;
+  gap: var(--space-05);
+  overflow-x: hidden;
   overflow-y: auto;
-  scrollbar-width: none;
 }
-body.vertical #tabs::-webkit-scrollbar {
-  display: none;
-}
+/* In the sidebar, resting tabs need no glass of their own: rows are
+   separated by the list. */
 body.vertical .tab {
   flex: none;
   max-width: none;
-  height: 34px;
+  min-width: 0;
+  padding-right: var(--space-15);
+  background: transparent;
+}
+body.vertical .tab:hover {
+  background: var(--ctl);
+}
+body.vertical .tab.active {
+  background: var(--ctl-strong);
+}
+body.vertical .tab.incognito {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+body.vertical .tab.incognito.active {
+  background: color-mix(in srgb, var(--accent) 20%, var(--ctl-strong));
+}
+body.vertical .tab.pinned + .tab:not(.pinned) {
+  margin-left: 0;
+  margin-top: var(--space-1);
 }
 body.vertical .tab.drop-before {
   box-shadow: inset 0 2px 0 var(--accent);
@@ -516,17 +1142,35 @@ body.vertical .tab.drop-before {
 body.vertical .tab.drop-after {
   box-shadow: inset 0 -2px 0 var(--accent);
 }
-/* "+ New tab" as a full-width row under the list. */
-body.vertical #newtab {
+body.vertical .tab.pinned,
+body.vertical .tab.pinned.has-audio {
   width: auto;
-  height: 32px;
-  display: flex;
   justify-content: flex-start;
-  gap: 9px;
-  padding: 0 10px;
-  border-radius: var(--radius-sm);
+  gap: var(--space-2);
+  padding: 0 var(--space-15) 0 var(--row-pad-x);
+}
+body.vertical .tab.pinned .tab-title {
+  display: block;
+}
+body.vertical .tab.pinned .tab-pin {
+  display: grid;
+}
+body.vertical .tab.pinned.has-audio .tab-audio {
+  margin-left: calc(-1 * var(--space-1));
+}
+/* "+ New tab" as a full-width row under the list, aligned with the tabs. */
+body.vertical #newtab {
+  justify-content: flex-start;
+  gap: var(--space-2);
+  width: auto;
+  height: var(--h-lg);
+  padding: 0 var(--row-pad-x);
+  display: flex;
   color: var(--text-dim);
-  font-size: 13px;
+  font-size: var(--text-md);
+}
+body.vertical #newtab:active {
+  transform: none;
 }
 body.vertical #newtab::after {
   content: "New tab";
@@ -534,37 +1178,320 @@ body.vertical #newtab::after {
 body.vertical #tabbar-spacer {
   flex: 1 1 auto;
 }
+/* Bookmarks under the tabs: a labelled group, no rule. */
 body.vertical #bookmarks {
   order: 4;
   flex: 0 0 auto;
   flex-direction: column;
   align-items: stretch;
+  gap: var(--space-05);
   height: auto;
   max-height: 30%;
-  padding: 0 8px 10px;
+  margin: 0 var(--space-2);
+  padding: 0 0 var(--space-2);
   overflow-y: auto;
   scrollbar-width: none;
 }
+body.vertical #bookmarks::before {
+  content: "Bookmarks";
+  flex: none;
+  padding: var(--space-1) var(--row-pad-x) var(--space-1);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-strong);
+  color: var(--text-dim);
+}
+body.vertical #bookmarks::-webkit-scrollbar {
+  display: none;
+}
 body.vertical .bm {
   max-width: none;
-  height: 28px;
-  flex: none;
+  height: var(--h-lg);
+  gap: var(--space-2);
+  padding: 0 var(--space-25) 0 var(--row-pad-x);
+}
+body.vertical .bm span:last-child {
+  font-size: var(--text-md);
+  font-weight: var(--weight-regular);
 }
 body.vertical .bm-empty {
   display: none;
 }
 body.vertical #toast {
   top: auto;
-  bottom: 10px;
-  left: 8px;
-  right: 8px;
+  bottom: var(--space-25);
+  left: var(--space-2);
+  /* The sidebar's width, not the viewport's: revealed (zen / the rail) the
+     webview is wider than the panel, by the room its shadow needs. */
+  right: auto;
+  width: calc(var(--sidebar-w) - 2 * var(--space-2));
   max-width: none;
+  transform-origin: bottom center;
+}
+
+/* ---- Toolbar items (toolbar.js) ----
+   The user's buttons, in the user's order; what doesn't fit the row
+   collapses into ☰ (.overflowed). */
+#bars {
+  display: contents;
+}
+.tb-spacer {
+  flex: 1 1 0;
+  min-width: var(--space-2);
+  align-self: stretch;
+}
+.tb-group {
+  flex: none;
+  display: flex;
+  gap: var(--space-05);
+}
+#toolbar .overflowed {
+  display: none !important;
+}
+/* "Sidebar" switches to the sidebar layout; there, its own collapse button
+   does the job. */
+body.vertical #toolbar > [data-item="sidebar"] {
+  display: none;
+}
+/* The two-row toolbar: the field keeps its minimum (a flexible space only
+   gets what is left over; buttons that don't fit go into ☰ first). */
+body:not(.compact):not(.vertical):not(.app-mode) #address-box {
+  min-width: var(--address-min);
+}
+
+/* ---- Layouts (layouts.js; the geometry is layout.rs) ---- */
+
+/* Compact: one row, the tab bar's 32px — the controls centre on the traffic
+   lights' line (y 16) like the tabs do. #toolbar steps aside (display:
+   contents), so its items and the tab strip are one flex row, ordered round
+   the address field: what comes before it, the field, the tabs (scrolling in
+   whatever is left), what comes after it (toolbar.js marks those), ☰. The
+   field is narrow until it has the keyboard. */
+body.compact #bars {
+  display: flex;
+  align-items: center;
+  gap: var(--space-05);
+  height: var(--compact-h);
+  padding: 0 var(--space-2) 0 var(--traffic-inset);
+}
+body.compact #toolbar {
+  display: contents;
+}
+body.compact #toolbar > * {
+  order: 1;
+}
+body.compact #tabbar {
+  order: 2;
+  flex: 1 1 0;
+  min-width: 0;
+  height: var(--compact-h);
+  padding: 0 0 0 var(--space-1);
+}
+body.compact #toolbar > .after-address {
+  order: 3;
+}
+body.compact #toolbar > #menu {
+  order: 4;
+}
+body.compact #toolbar button.icon,
+body.compact .tb-group button.icon {
+  width: var(--h-md);
+  height: var(--h-md);
+}
+/* The field: a 28px capsule; the padlock (20) on its cap's centre (4 + 10). */
+body.compact #address-box {
+  flex: 0 0 var(--compact-address-w);
+  height: var(--h-md);
+  margin: 0 var(--space-1);
+  padding-left: var(--space-1);
+  gap: var(--space-1);
+}
+body.compact #address-box:focus-within {
+  flex-basis: var(--compact-address-w-focus);
+}
+body.compact #site:not(.insecure) {
+  width: var(--h-xs);
+  height: var(--h-xs);
+}
+body.compact #site.insecure,
+body.compact #zoom-pill {
+  height: var(--h-xs);
+}
+body.compact #private-badge {
+  height: var(--h-xs);
+  margin: 0;
+}
+body.compact .tab:not(.pinned) {
+  flex-basis: 200px;
+}
+/* The tab strip is the row's flexible part: a space is just a gap here. */
+body.compact .tb-spacer {
+  flex: 0 0 var(--space-3);
+  min-width: var(--space-3);
+}
+/* The toast sits inside the row (the chrome is only as tall as it). */
+body.compact #toast {
+  top: var(--space-05);
+  height: var(--h-md);
+}
+
+/* Revealed chrome floats over the page (zen; the rail's sidebar): an
+   opaque backdrop — the window's frosted glass is behind the page, not in
+   front of it — and a shadow inside the 16px the webview keeps round it. */
+body.tucked.shown #chrome,
+body.zen #chrome {
+  background: var(--float-bg);
+}
+
+/* Zen: the chrome hides in the frame's edge. The webview is only that 8px
+   strip (#zen-edge: progress line, drag handle, resting the pointer there
+   reveals). Revealed, the chrome slides in from that edge over the page. */
+#zen-edge {
+  display: none;
+}
+body.zen:not(.revealed):not(.zen-toast) #zen-edge {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+}
+#zen-progress {
+  position: absolute;
+  top: calc((var(--gap) - 2px) / 2);
+  left: var(--gap);
+  right: var(--gap);
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  transform-origin: left;
+  transform: scaleX(var(--p, 0));
+  opacity: 0;
+  transition: transform var(--dur-slow) var(--ease-emph), opacity var(--dur-slow) var(--ease-out) var(--dur);
+  pointer-events: none;
+}
+#zen-progress.on {
+  opacity: 1;
+  transition: transform var(--dur-slow) var(--ease-emph), opacity var(--dur-fast) var(--ease-out);
+}
+/* Zen over the sidebar: the left edge, the line runs down it. */
+body.zen.vertical #zen-progress {
+  top: var(--gap);
+  bottom: var(--gap);
+  left: calc((var(--gap) - 2px) / 2);
+  right: auto;
+  width: 2px;
+  height: auto;
+  transform-origin: top;
+  transform: scaleY(var(--p, 0));
+}
+body.zen:not(.vertical) #chrome {
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  box-shadow: var(--float-shadow);
+  transform: translateY(calc(-100% - var(--space-4)));
+  transition: transform var(--dur-slow) var(--ease-emph);
+}
+body.zen.vertical #chrome {
+  border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+  box-shadow: var(--float-shadow-x);
+  transform: translateX(calc(-100% - var(--space-4)));
+  transition: transform var(--dur-slow) var(--ease-emph);
+}
+body.zen.shown #chrome {
+  transform: none;
+}
+/* A notice while the chrome is hidden: the webview is just its box. */
+body.zen-toast:not(.revealed) #toast {
+  top: var(--space-2);
+  right: auto;
+  bottom: auto;
+  left: var(--space-2);
+  /* Its own size: it is measured inside the 8px edge strip (zen over the
+     sidebar: 8px wide), which can't lend it a width. */
+  width: max-content;
+  max-width: 420px;
+  transform-origin: top center;
+}
+
+/* The rail: the collapsed sidebar, icons only — the expand button on the
+   lights' line (they hide with the rail; layout.rs), then the tabs, then
+   "+". Resting the pointer on it brings the whole sidebar out over the
+   page (.shown); leaving puts it back at once. */
+body.collapsed:not(.shown) #chrome {
+  width: var(--rail-w);
+}
+body.collapsed:not(.shown) #toolbar {
+  justify-content: center;
+  padding: var(--space-05) 0 var(--space-2);
+}
+body.collapsed:not(.shown) #toolbar::before {
+  display: none;
+}
+body.collapsed:not(.shown) #toolbar > :not(#sidebar-toggle) {
+  display: none !important;
+}
+body.collapsed:not(.shown) #findbar,
+body.collapsed:not(.shown) #bookmarks {
+  display: none;
+}
+body.collapsed:not(.shown) .tab,
+body.collapsed:not(.shown) .tab.pinned,
+body.collapsed:not(.shown) .tab.pinned.has-audio {
+  justify-content: center;
+  width: auto;
+  padding: 0;
+  gap: 0;
+}
+body.collapsed:not(.shown) .tab .tab-title,
+body.collapsed:not(.shown) .tab .tab-close,
+body.collapsed:not(.shown) .tab .tab-audio,
+body.collapsed:not(.shown) .tab .tab-pin {
+  display: none;
+}
+body.collapsed:not(.shown) .tab.pinned + .tab:not(.pinned) {
+  margin-top: var(--space-1);
+}
+body.collapsed:not(.shown) #newtab {
+  justify-content: center;
+  padding: 0;
+}
+body.collapsed:not(.shown) #newtab::after {
+  content: none;
+}
+/* The rail's notices: a bubble at its foot (a click brings the sidebar
+   out, where the notice reads in full). */
+body.collapsed:not(.shown) #toast {
+  top: auto;
+  right: auto;
+  bottom: var(--space-25);
+  left: var(--space-2);
+  width: calc(var(--rail-w) - 2 * var(--space-2));
+  height: var(--h-lg);
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+  max-width: none;
+  transform-origin: bottom left;
+}
+body.collapsed:not(.shown) #toast > :not(.toast-icon) {
+  display: none;
+}
+/* Out of the rail: the full sidebar, floating. */
+body.collapsed.shown #chrome {
+  border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+  box-shadow: var(--float-shadow-x);
+  animation: fx-rail-out var(--dur) var(--ease-out);
+}
+@keyframes fx-rail-out {
+  from {
+    opacity: 0.6;
+    transform: translateX(-12px);
+  }
 }
 
 /* ---- ⌃⇥ tab switcher (most recently used) ----
    Shown while ⌃ is held: cards for the recent tabs, current one first,
    highlight moves with ⇥ / ⇧⇥, release ⌃ to switch, Esc / click outside
-   cancels. The chrome webview covers the whole window while it is open. */
+   cancels. The chrome webview covers the whole window while it is open; a
+   light scrim sets the panel apart from the page. */
 #switcher {
   position: fixed;
   inset: 0;
@@ -572,19 +1499,23 @@ body.vertical #toast {
   display: none;
   align-items: center;
   justify-content: center;
+  background: rgba(0, 0, 0, 0.14);
 }
 #switcher.show {
   display: flex;
+  animation: fx-fade var(--dur) var(--ease-out);
 }
 .sw-panel {
   display: flex;
-  gap: 10px;
+  gap: var(--space-2);
   max-width: calc(100vw - 40px);
-  padding: 14px;
-  border: 1px solid var(--border-strong);
-  border-radius: 18px;
+  padding: var(--space-2);
+  border-radius: var(--radius-xl);
   background: var(--bg-elev);
   box-shadow: var(--shadow);
+}
+#switcher.show .sw-panel {
+  animation: fx-zoom var(--dur-slow) var(--ease-spring);
 }
 .sw-card {
   position: relative;
@@ -592,27 +1523,31 @@ body.vertical #toast {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 9px;
+  gap: var(--space-2);
   width: 148px;
-  height: 112px;
-  padding: 10px 12px;
-  border: 2px solid transparent;
-  border-radius: 13px;
-  background: var(--ctl);
+  height: 116px;
+  padding: var(--space-25) var(--space-3);
+  border-radius: 14px;
+  background: var(--bg-hover);
   color: var(--text);
   cursor: default;
-  transition: background 0.1s ease, border-color 0.1s ease;
+  transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur) var(--ease-spring);
+}
+.sw-card:hover {
+  background: var(--bg-active);
 }
 .sw-card.sel {
-  border-color: var(--accent);
-  background: var(--ctl-strong);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 2px var(--accent);
+  transform: scale(1.03);
 }
 /* The tab you came from. */
 .sw-card.current::before {
   content: "";
   position: absolute;
-  top: 8px;
-  right: 8px;
+  top: var(--space-25);
+  right: var(--space-25);
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -621,19 +1556,25 @@ body.vertical #toast {
 .sw-fav {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
   color: var(--text-dim);
 }
-.sw-fav img,
-.sw-fav svg {
+.sw-fav img {
   width: 28px;
   height: 28px;
 }
+.sw-fav svg.icon {
+  width: var(--icon-size-lg);
+  height: var(--icon-size-lg);
+}
 .sw-title {
   max-width: 100%;
-  font-size: 12.5px;
-  line-height: 1.3;
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  line-height: 1.35;
   text-align: center;
   overflow: hidden;
   display: -webkit-box;
@@ -642,9 +1583,27 @@ body.vertical #toast {
 }
 .sw-host {
   max-width: 100%;
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-dim);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* A newer Foxlite release is out (update.rs): a small dot on ☰, whose menu
+   offers it at the top. */
+#menu.has-update {
+  position: relative;
+}
+#menu.has-update::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--bg);
+  pointer-events: none;
 }

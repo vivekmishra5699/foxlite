@@ -10,19 +10,9 @@
 // Rendering is plain DOM, rebuilt per result set (≤ `limit` rows). The
 // backend does the ranking (`suggestions` command); this file only draws.
 
+import { brand, brandKeyFor, icon, loadBrands } from "./icons.js";
 import { invoke } from "./ipc.js";
-import { GLOBE_SVG, debounce, hostOf, paintFavicon } from "./util.js";
-
-const svg = (body) =>
-  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
-const ICON = {
-  search: svg('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'),
-  go: svg('<path d="M5 12h14"/><path d="m13 6 6 6-6 6"/>'),
-  clock: svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
-  star: svg(
-    '<polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.8 5.8 21 7 14.1 2 9.3 8.9 8.3"/>'
-  ),
-};
+import { debounce, hostOf, paintFavicon } from "./util.js";
 
 /// Does the typed text look like an address rather than a search? (Display
 /// hint only — the backend decides for real in `url_util::to_url`.)
@@ -45,21 +35,37 @@ function prettyUrl(url) {
 /**
  * @param {HTMLInputElement} input
  * @param {object} opts
- * @param {(text: string) => void} opts.onNavigate  open what the user chose
- * @param {(rect: DOMRect | null) => void} [opts.onLayout]  dropdown shown /
- *        moved / hidden (the chrome uses it to grow its webview over the page)
+ * @param {(text: string, how: {newTab: boolean, typed: boolean}) => void} opts.onNavigate
+ *        open what the user chose (`newTab` for ⌘↵ / ⌥↵ / ⌘-click; `typed`
+ *        when it is text the user typed into the box — not a row, a paste
+ *        or a drop: only then does HTTPS-first take an `http://` as meant)
+ * @param {(rect: {right: number, bottom: number} | null) => void} [opts.onLayout]
+ *        area the open dropdown may cover / null when hidden (the chrome uses
+ *        it to grow its webview over the page)
  * @param {number} [opts.limit]      max rows from the backend
  * @param {number} [opts.minWidth]   dropdown is at least this wide
+ * @param {Element} [opts.anchor]    box the dropdown hangs from (default: the
+ *        input) — its left edge and width; see suggest.css for row alignment
+ * @param {string} [opts.className]  extra class on the dropdown panel
  * @param {boolean} [opts.inline]    inline host completion while typing
  * @param {boolean} [opts.showOnFocus]  open the recent list on focus (off for a
  *        box that is auto-focused on load — it then opens on click / typing)
  */
 export function attachSuggest(
   input,
-  { onNavigate, onLayout, limit = 8, minWidth = 360, inline = true, showOnFocus = true }
+  {
+    onNavigate,
+    onLayout,
+    limit = 8,
+    minWidth = 360,
+    inline = true,
+    showOnFocus = true,
+    anchor = input,
+    className = "",
+  }
 ) {
   const panel = document.createElement("div");
-  panel.className = "suggest";
+  panel.className = className ? `suggest ${className}` : "suggest";
   document.body.appendChild(panel);
 
   let open = false;
@@ -68,13 +74,33 @@ export function attachSuggest(
   let typed = ""; // what the user actually typed (restored when arrowing back)
   let original = ""; // box content when it was focused (the current URL)
   let seq = 0; // ignore stale lookups
+  let reported = ""; // last area passed to onLayout
+  // Did the user type what the box holds? `keyed` is the text as last typed
+  // (null: the box holds something else — the page URL, a row, a paste); a
+  // paste or drop taints the text until all of it is replaced.
+  let keyed = null;
+  let pasted = false;
+  const isTyped = () => keyed !== null && input.value === keyed;
 
+  // The area reported to `onLayout` is the panel's *maximum* height (its CSS
+  // max-height), not its current one: the row count changes on nearly every
+  // keystroke, and each change used to resize the chrome webview over the
+  // page — a repaint per key, felt as typing lag. Now it is sized once when
+  // the dropdown opens and once when it closes.
   function place() {
-    const r = input.getBoundingClientRect();
+    const r = anchor.getBoundingClientRect();
     panel.style.left = `${Math.max(4, r.left)}px`;
     panel.style.top = `${r.bottom + 6}px`;
     panel.style.width = `${Math.max(r.width, minWidth)}px`;
-    onLayout?.(panel.getBoundingClientRect());
+    if (!onLayout) return;
+    const p = panel.getBoundingClientRect();
+    const maxH = parseFloat(getComputedStyle(panel).maxHeight) || p.height;
+    const area = { right: p.right, bottom: p.top + Math.max(p.height, maxH) };
+    const key = `${Math.ceil(area.right)}x${Math.ceil(area.bottom)}`;
+    if (key !== reported) {
+      reported = key;
+      onLayout(area);
+    }
   }
 
   function hide() {
@@ -84,6 +110,7 @@ export function attachSuggest(
     rows = [];
     panel.classList.remove("show");
     panel.replaceChildren();
+    reported = "";
     onLayout?.(null);
   }
 
@@ -91,28 +118,72 @@ export function attachSuggest(
     const el = document.createElement("div");
     el.className = "sg-row" + (i === sel ? " sel" : "");
     el.dataset.i = i;
-    const icon = document.createElement("span");
-    icon.className = "sg-icon";
+    const glyph = document.createElement("span");
+    glyph.className = "sg-icon";
     const title = document.createElement("span");
     title.className = "sg-title";
     const sub = document.createElement("span");
     sub.className = "sg-url";
-    if (row.kind === "typed") {
+    const subText = document.createElement("span");
+    sub.append(subText);
+    let star = null;
+    if (row.kind === "typed" && row.bang) {
+      // A `!bang`: say where ↵ goes ("Search Wikipedia for rust"), with the
+      // site's brand mark when Simple Icons has one (loaded on first use).
+      el.classList.add("sg-bang");
+      const markFor = () => brand(brandKeyFor(row.bang.url));
+      const mark = markFor();
+      if (mark) glyph.innerHTML = mark;
+      else if (row.bang.favicon) paintFavicon(glyph, row.bang.favicon);
+      else {
+        glyph.innerHTML = icon("search");
+        loadBrands().then(() => {
+          const m = markFor();
+          if (m && glyph.isConnected) glyph.innerHTML = m;
+        }, () => {});
+      }
+      title.textContent = row.bang.title;
+      subText.textContent = prettyUrl(row.bang.url);
+    } else if (row.kind === "typed") {
       const url = looksLikeUrl(row.query);
-      icon.innerHTML = url ? ICON.go : ICON.search;
+      glyph.innerHTML = icon(url ? "arrow-right" : "search");
       title.textContent = row.query;
-      sub.textContent = url ? "Go to address" : "Search";
+      subText.textContent = url ? "Go to address" : "Search";
     } else if (row.kind === "search") {
-      icon.innerHTML = ICON.search;
+      glyph.innerHTML = icon("search");
       title.textContent = row.query;
-      sub.textContent = "Search again";
-    } else {
-      if (row.favicon) paintFavicon(icon, row.favicon);
-      else icon.innerHTML = row.kind === "bookmark" ? ICON.star : GLOBE_SVG;
+      subText.textContent = "Search again";
+    } else if (row.kind === "tab") {
+      if (row.favicon) paintFavicon(glyph, row.favicon);
+      else glyph.innerHTML = icon("app-window");
       title.textContent = row.title || hostOf(row.url);
-      sub.textContent = (row.kind === "bookmark" ? "★ " : "") + prettyUrl(row.url);
+      subText.textContent = "Switch to tab";
+      el.classList.add("sg-tab");
+      // An open tab in a group: "· ● Name" in the group's colour
+      // ([name, colour]).
+      if (row.group) {
+        const [name, color] = row.group;
+        const group = document.createElement("span");
+        group.className = "sg-group";
+        group.dataset.g = color;
+        const dot = document.createElement("span");
+        dot.className = "sg-gdot";
+        group.append(" · ", dot, name);
+        sub.append(group);
+      }
+    } else {
+      if (row.favicon) paintFavicon(glyph, row.favicon);
+      else glyph.innerHTML = icon(row.kind === "bookmark" ? "star" : "globe");
+      title.textContent = row.title || hostOf(row.url);
+      subText.textContent = prettyUrl(row.url);
+      if (row.kind === "bookmark") {
+        star = document.createElement("span");
+        star.className = "sg-star";
+        star.title = "Bookmark";
+        star.innerHTML = icon("star", { filled: true });
+      }
     }
-    el.append(icon, title, sub);
+    el.append(glyph, title, ...(star ? [star] : []), sub);
     return el;
   }
 
@@ -157,7 +228,10 @@ export function attachSuggest(
     // The box may have changed meanwhile; `typed` tracks the raw text.
     const now = typed.trim();
     if (now !== text.trim()) return;
-    rows = now ? [{ kind: "typed", query: now }, ...list] : list;
+    // The backend's `!bang` row (always first) becomes the typed row's label;
+    // ↵ still opens the typed text, which the backend resolves the same way.
+    const bang = list[0]?.kind === "bang" ? list.shift() : null;
+    rows = now ? [{ kind: "typed", query: now, bang }, ...list] : list;
     if (rows.length === 0) {
       hide();
       return;
@@ -184,6 +258,8 @@ export function attachSuggest(
     }
     input.value = text + s.slice(text.length);
     input.setSelectionRange(text.length, s.length);
+    // Completing what the user typed: still theirs.
+    if (keyed === text) keyed = input.value;
     // The typed row now stands for the completed address.
     if (open && rows[0]?.kind === "typed") {
       rows[0].query = input.value;
@@ -191,11 +267,20 @@ export function attachSuggest(
     }
   }, 60);
 
-  function pick(row) {
+  function pick(row, newTab = false) {
+    // An open tab: switch to it (whichever window it is in).
+    if (row.kind === "tab" && !newTab) {
+      hide();
+      input.blur();
+      invoke("select_tab", { id: row.tab });
+      return;
+    }
     // The typed row opens whatever the box holds (incl. an inline completion).
     const text = row.kind === "typed" ? input.value : rowText(row);
+    const typedText = row.kind === "typed" && isTyped();
     hide();
-    if (text.trim()) onNavigate(text);
+    keyed = null;
+    if (text.trim()) onNavigate(text, { newTab, typed: typedText });
   }
 
   function move(delta) {
@@ -211,6 +296,8 @@ export function attachSuggest(
     const r = rows[sel];
     input.value = sel < 0 ? original : r.kind === "typed" ? typed : rowText(r);
     input.setSelectionRange(input.value.length, input.value.length);
+    // Back on the typed row: the raw typed text (without its completion).
+    if (sel >= 0 && r.kind === "typed" && keyed?.startsWith(typed)) keyed = typed;
   }
 
   // ---- wiring ---------------------------------------------------------------
@@ -225,15 +312,24 @@ export function attachSuggest(
     if (!open && document.activeElement === input) query(input.value === original ? "" : input.value);
   });
   input.addEventListener("blur", hide);
+  // Replacing all of the box (the selected URL after focus, or an empty
+  // box) starts afresh.
+  input.addEventListener("beforeinput", () => {
+    if (input.selectionStart === 0 && input.selectionEnd === input.value.length) pasted = false;
+  });
   input.addEventListener("input", (e) => {
     const text = input.value;
+    // Keys (typing, deleting, an input method) keep the text the user's; a
+    // paste, drop, undo or autocorrection taints it.
+    if (!/^(insertText|insertCompositionText|insertTranspose|delete)/.test(e.inputType || "")) {
+      pasted = true;
+    }
+    keyed = pasted ? null : text;
     query(text);
-    // Only complete while typing forward at the end of the text.
-    if (
-      inline &&
-      e.inputType?.startsWith("insert") &&
-      input.selectionEnd === text.length
-    ) {
+    // Only complete while *typing* forward at the end of the text — never
+    // after a paste or drop (a pasted link must stay exactly as pasted, not
+    // grow a selected "completion" that ↵ would then open).
+    if (inline && e.inputType === "insertText" && input.selectionEnd === text.length) {
       complete(text);
     }
   });
@@ -245,11 +341,15 @@ export function attachSuggest(
     } else if (e.key === "Enter") {
       e.preventDefault();
       e.stopImmediatePropagation();
-      if (open && sel >= 0 && rows[sel]) pick(rows[sel]);
+      // ⌘↵ / ⌥↵ open in a new tab (Safari / Chrome).
+      const newTab = e.metaKey || e.altKey;
+      if (open && sel >= 0 && rows[sel]) pick(rows[sel], newTab);
       else {
         const text = input.value;
+        const typedText = isTyped();
         hide();
-        if (text.trim()) onNavigate(text);
+        keyed = null;
+        if (text.trim()) onNavigate(text, { newTab, typed: typedText });
       }
     } else if (e.key === "Escape" && open) {
       e.preventDefault();
@@ -261,7 +361,7 @@ export function attachSuggest(
   panel.addEventListener("mousedown", (e) => e.preventDefault());
   panel.addEventListener("click", (e) => {
     const el = e.target.closest(".sg-row");
-    if (el) pick(rows[parseInt(el.dataset.i, 10)]);
+    if (el) pick(rows[parseInt(el.dataset.i, 10)], e.metaKey);
   });
   panel.addEventListener("mouseover", (e) => {
     const el = e.target.closest(".sg-row");
@@ -271,5 +371,5 @@ export function attachSuggest(
   });
   window.addEventListener("resize", () => open && place());
 
-  return { hide, isOpen: () => open };
+  return { hide, isOpen: () => open, isTyped };
 }

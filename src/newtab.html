@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>New Tab</title>
+    <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="theme.css" />
     <link rel="stylesheet" href="suggest.css" />
     <style>
@@ -14,80 +15,132 @@
         background-size: cover;
         background-position: center;
       }
-      /* Readability scrim over the wallpaper. */
+      /* Readability scrim over the wallpaper: darker at the top (clock) and
+         the bottom, clear in the middle. */
       #scrim {
         position: fixed;
         inset: 0;
         z-index: 0;
         background: linear-gradient(
           to bottom,
-          rgba(0, 0, 0, 0.28),
-          rgba(0, 0, 0, 0.1) 42%,
-          rgba(0, 0, 0, 0.42)
+          rgba(0, 0, 0, 0.3),
+          rgba(0, 0, 0, 0.08) 45%,
+          rgba(0, 0, 0, 0.38)
         );
-      }
-      body.no-scrim #scrim {
-        background: none;
       }
 
       main {
         position: relative;
         z-index: 1;
-        height: 100%;
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 26px;
-        padding: 40px;
+        gap: var(--space-2);
+        height: 100%;
+        padding: var(--space-10) var(--space-6);
         color: #fff;
-        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+        text-shadow: 0 1px 12px rgba(0, 0, 0, 0.25);
       }
 
+      /* The clock: Geist at a light weight, large and tight, figures fixed
+         width so the minutes don't jiggle. */
       #clock {
-        font-size: 76px;
-        font-weight: 600;
-        letter-spacing: -2px;
+        font-size: clamp(64px, 12vw, 112px);
+        font-weight: 250;
+        font-variant-numeric: tabular-nums;
+        letter-spacing: var(--tracking-display);
         line-height: 1;
+        animation: fx-fade var(--dur-slow) var(--ease-out);
       }
       #greeting {
-        font-size: 19px;
-        opacity: 0.92;
-        margin-top: -10px;
+        margin-bottom: var(--space-6);
+        font-size: var(--text-lg);
+        font-weight: var(--weight-medium);
+        letter-spacing: -0.005em;
+        opacity: 0.88;
       }
 
+      /* Search box: a glass capsule (solid enough to read on any wallpaper —
+         no backdrop blur). Glyph centre 24px in (15 + 18/2), text 42px in
+         (15 + 18 + 9); the suggestion rows match (.suggest.home below). */
       form {
         width: min(620px, 92vw);
       }
-      #q {
-        width: 100%;
+      #q-box {
+        display: flex;
+        align-items: center;
+        gap: 9px;
         height: 52px;
-        padding: 0 22px;
-        border: none;
-        border-radius: 26px;
-        font-size: 16px;
-        color: var(--text);
-        background: var(--bg-elev);
+        padding: 0 var(--space-5) 0 15px;
+        border-radius: var(--radius-pill);
+        background: color-mix(in srgb, var(--bg-elev) 92%, transparent);
+        color: var(--text-dim);
+        text-shadow: none;
         box-shadow: var(--shadow);
+        transition: box-shadow var(--dur) var(--ease-out), background-color var(--dur) var(--ease-out);
+        animation: fx-pop var(--dur-slow) var(--ease-spring);
+      }
+      #q-box:focus-within {
+        background: var(--bg-elev);
+        box-shadow: var(--shadow), 0 0 0 1.5px var(--accent), 0 0 0 5px color-mix(in srgb, var(--accent) 30%, transparent);
+      }
+      #q-box svg.icon {
+        width: 18px;
+        height: 18px;
+      }
+      #q {
+        flex: 1;
+        min-width: 0;
+        height: 100%;
+        padding: 0;
+        border: none;
+        background: transparent;
+        color: var(--text);
+        font-size: var(--text-lg);
         outline: none;
       }
       #q::placeholder {
         color: var(--text-dim);
       }
-      #q:focus {
-        box-shadow: var(--shadow), 0 0 0 3px color-mix(in srgb, var(--accent) 55%, transparent);
+      /* Rows under this box: panel 6 + row 10 → icon centre 24, text 42. */
+      .suggest.home {
+        --sg-row-pad: var(--space-25);
       }
 
+      /* Private: a quiet glass note under the box. */
       #private {
         display: none;
-        max-width: 460px;
+        max-width: 480px;
+        margin-top: var(--space-6);
+        padding: var(--space-4) var(--space-5);
+        border-radius: var(--radius-lg);
+        background: rgba(0, 0, 0, 0.28);
+        box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.14);
         text-align: center;
-        font-size: 14px;
-        opacity: 0.9;
-        line-height: 1.5;
+        text-shadow: none;
+        font-size: var(--text-md);
+        line-height: 1.55;
+      }
+      #private .priv-head {
+        display: inline-flex;
+        align-items: center;
+        gap: var(--space-2);
+        margin-bottom: var(--space-1);
+        font-size: var(--text-base);
+        font-weight: var(--weight-strong);
+      }
+      #private .priv-head svg.icon {
+        width: 18px;
+        height: 18px;
+      }
+      #private p {
+        margin: 0;
+        opacity: 0.85;
       }
       body.incognito #private {
         display: block;
+        animation: fx-pop var(--dur-slow) var(--ease-spring);
       }
     </style>
     <script type="module" src="newtab.js"></script>
@@ -98,20 +151,25 @@
       <div id="clock">--:--</div>
       <div id="greeting"></div>
       <form id="search">
-        <input
-          id="q"
-          type="text"
-          placeholder="Search the web or type a URL"
-          spellcheck="false"
-          autocomplete="off"
-          autofocus
-        />
+        <div id="q-box">
+          <i data-icon="search"></i>
+          <input
+            id="q"
+            type="text"
+            placeholder="Search the web or type a URL"
+            spellcheck="false"
+            autocomplete="off"
+            autofocus
+          />
+        </div>
       </form>
       <div id="private">
-        🕶️ <strong>You're browsing privately.</strong><br />
-        Pages you visit in this tab won't be saved to your history. This tab has
-        its own temporary session — cookies, logins and site data are erased the
-        moment you close it, and links it opens stay private.
+        <span class="priv-head"><i data-icon="venetian-mask" data-filled></i>You're browsing privately.</span>
+        <p>
+          Pages you visit in this tab won't be saved to your history. This tab has
+          its own temporary session — cookies, logins and site data are erased the
+          moment you close it, and links it opens stay private.
+        </p>
       </div>
     </main>
   </body>

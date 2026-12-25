@@ -3,12 +3,14 @@
 // for its wallpaper/theme and drive navigation from the search box.
 
 import { applyAppearance } from "./appearance.js";
+import { paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
 import { attachSuggest } from "./suggest.js";
 import { PRESETS, wallpaperSrc } from "./util.js";
 
 const incognito = new URLSearchParams(location.search).has("incognito");
 if (incognito) document.body.classList.add("incognito");
+paintIcons(); // <i data-icon> in newtab.html
 
 function applyWallpaper(wp) {
   // Applied to <body> itself (a separate negative-z layer would hide behind the
@@ -25,9 +27,10 @@ function applyWallpaper(wp) {
 }
 
 async function loadData() {
-  const data = await invoke("get_home_data");
-  applyAppearance({ theme: data.theme, accent: data.accent });
-  applyWallpaper(data.wallpaper);
+  // Theme, colour theme, accent and wallpaper all come with the settings.
+  const s = await invoke("get_settings");
+  applyAppearance(s);
+  applyWallpaper(s.wallpaper);
 }
 
 const clockEl = document.getElementById("clock");
@@ -53,15 +56,22 @@ document.addEventListener("visibilitychange", tickClock);
 // Search box: recent pages on focus, history/bookmark matches while typing
 // (suggest.js); ↵ / click opens in this tab.
 const qEl = document.getElementById("q");
-attachSuggest(qEl, {
-  onNavigate: (text) => invoke("navigate", { input: text }),
+// `typed`: the user typed the text (not a row or a paste) — HTTPS-first
+// takes a typed `http://` as meant, in this tab only.
+const homeSuggest = attachSuggest(qEl, {
+  onNavigate: (text, { newTab, typed = false } = {}) =>
+    newTab
+      ? invoke("open_url_new_tab", { url: text, typed })
+      : invoke("navigate", { input: text, typed }),
   limit: 6,
   showOnFocus: false, // the box is auto-focused on load; open on click/typing
+  anchor: document.getElementById("q-box"),
+  className: "home",
 });
 document.getElementById("search").addEventListener("submit", (e) => {
   e.preventDefault();
   const q = qEl.value;
-  if (q.trim()) invoke("navigate", { input: q });
+  if (q.trim()) invoke("navigate", { input: q, typed: homeSuggest.isTyped() });
 });
 
 // Re-theme / re-wallpaper live when settings change elsewhere.

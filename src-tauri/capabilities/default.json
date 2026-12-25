@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Allow the chrome UI webview to use core IPC + drag the window. Scoped to the chrome webview only so external page content cannot call into the app.",
-  "webviews": ["chrome"],
+  "description": "Allow the chrome UI webview to use core IPC + drag the window. Scoped to the chrome webviews (one per window) only so external page content cannot call into the app.",
+  "webviews": ["chrome", "chrome-*"],
   "permissions": ["core:default", "core:window:allow-start-dragging"]
 }

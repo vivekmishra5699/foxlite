@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 /// Unix seconds when the outstanding ping was posted (0 = none outstanding).
 static PING_SENT: AtomicU64 = AtomicU64::new(0);
@@ -43,7 +43,8 @@ pub fn tick(app: &AppHandle) {
 
 fn report(app: &AppHandle, stalled_for: u64) {
     crate::dbg_log!("main thread unresponsive for ~{stalled_for}s; capturing sample");
-    let Ok(dir) = app.path().app_data_dir() else {
+    // The store's folder (an installed web app writes into its own).
+    let Some(dir) = crate::store::data_dir(app) else {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);

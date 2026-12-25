@@ -1,9 +1,15 @@
 // Settings page. Reads/writes persisted settings over IPC; the backend
 // broadcasts `settings-changed` so the chrome + other pages update live.
 
-import { applyAppearance } from "./appearance.js";
+import { PALETTES, applyAppearance } from "./appearance.js";
+import { brand, icon, loadBrands, paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
-import { PRESETS, hostOf, paintFavicon, wallpaperCss } from "./util.js";
+import { initLayoutSettings } from "./layout_settings.js";
+import { initPrivacySettings } from "./privacy_settings.js";
+import { initSystemSettings } from "./system.js";
+import { PRESETS, changedFields, hostOf, paintFavicon, wallpaperCss } from "./util.js";
+import { initWebAppsSettings } from "./webapps_settings.js";
+import { initAgentsSettings } from "./agents_settings.js";
 
 // Curated accent palette + a custom picker.
 const ACCENTS = [
@@ -21,12 +27,27 @@ const UA_PRESETS = {
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1",
 };
 
-const TRASH = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M10 11v6M14 11v6"/></svg>`;
+const TRASH = icon("trash-2");
 
 const $ = (id) => document.getElementById(id);
 const fmtMB = (b) => `${Math.round(b / 1048576)} MB`;
 
 let settings = null;
+// The settings as the backend has them, as far as this page knows (last
+// read, or last sent). A save sends only the fields `settings` changed
+// against it — a patch — so it can't undo what another window, the menu or
+// a shortcut changed meanwhile (README ▸ Guardrails).
+let saved = {};
+// Layout picker + toolbar editor (layout_settings.js), set up in init().
+let layoutSettings = null;
+// Agents & automation (agents_settings.js), set up in init().
+let agentsSettings = null;
+
+/// The settings just read from the backend become this page's copy.
+function adopt(s) {
+  settings = s;
+  saved = structuredClone(s);
+}
 
 // ---- toast -------------------------------------------------------------------
 let toastTimer;
@@ -39,7 +60,11 @@ function toast(msg = "Saved") {
 }
 
 async function save() {
-  await invoke("set_settings", { settings });
+  const patch = changedFields(settings, saved);
+  if (Object.keys(patch).length) {
+    await invoke("set_settings", { patch });
+    Object.assign(saved, structuredClone(patch));
+  }
   applyAppearance(settings);
   toast();
 }
@@ -53,34 +78,81 @@ function renderTheme() {
 
 function renderAccents() {
   const wrap = $("accents");
+  const current = (settings.accent || "").toLowerCase();
+  // "" = the colour theme's own accent (it has a light and a dark variant).
+  const auto = document.createElement("button");
+  auto.className = "accent-dot auto" + (current ? "" : " sel");
+  auto.title = "The colour theme's accent";
+  auto.setAttribute("aria-label", auto.title);
+  auto.addEventListener("click", () => setAccent(""));
+  const sep = document.createElement("span");
+  sep.className = "accent-sep";
   const dots = ACCENTS.map((hex) => {
     const b = document.createElement("button");
     b.className = "accent-dot";
     b.style.background = hex;
     b.title = hex;
-    if ((settings.accent || "").toLowerCase() === hex.toLowerCase()) {
+    b.setAttribute("aria-label", `Accent ${hex}`);
+    if (current === hex.toLowerCase()) {
       b.classList.add("sel");
     }
     b.addEventListener("click", () => setAccent(hex));
     return b;
   });
-  // Custom colour picker, seeded with the current accent.
-  const custom = document.createElement("input");
-  custom.type = "color";
+  // Custom colour picker (a colour wheel), seeded with the current accent.
+  const custom = document.createElement("label");
   custom.className = "accent-custom";
   custom.title = "Custom colour";
-  custom.value = settings.accent || "#d97b32";
-  custom.addEventListener("input", (e) => {
+  if (current && !ACCENTS.includes(current)) custom.classList.add("sel");
+  const input = document.createElement("input");
+  input.type = "color";
+  input.setAttribute("aria-label", "Custom accent colour");
+  input.value = /^#[0-9a-f]{6}$/i.test(settings.accent || "") ? settings.accent : "#d97b32";
+  input.addEventListener("input", (e) => {
     settings.accent = e.target.value;
     applyAppearance(settings); // live preview
   });
-  custom.addEventListener("change", (e) => setAccent(e.target.value));
-  wrap.replaceChildren(...dots, custom);
+  input.addEventListener("change", (e) => setAccent(e.target.value));
+  custom.append(input);
+  wrap.replaceChildren(auto, sep, ...dots, custom);
 }
 
 async function setAccent(hex) {
   settings.accent = hex;
   renderAccents();
+  await save();
+}
+
+// Colour themes: each card is a small live preview painted by theme.css with
+// that palette (data-palette on the card), in the current light/dark mode.
+function renderPalettes() {
+  const cur = settings.palette || "foxlite";
+  $("palettes").replaceChildren(
+    ...PALETTES.map(({ id, name }) => {
+      const b = document.createElement("button");
+      b.className = "pal" + (id === cur ? " sel" : "");
+      b.setAttribute("role", "radio");
+      b.setAttribute("aria-checked", String(id === cur));
+      b.innerHTML =
+        `<span class="pal-prev" data-palette="${id}">` +
+        '<span class="pal-strip"><span class="pal-tab"></span><span class="pal-tab dim"></span><span class="pal-dot"></span></span>' +
+        '<span class="pal-page"><span class="pal-line"></span><span class="pal-line short"></span><span class="pal-line accent"></span></span>' +
+        `<span class="pal-check">${icon("check")}</span></span><span class="pal-name"></span>`;
+      b.querySelector(".pal-name").textContent = name;
+      b.addEventListener("click", () => setPalette(id));
+      return b;
+    })
+  );
+}
+
+async function setPalette(id) {
+  settings.palette = id;
+  // A colour theme brings its own accent; a preset or custom accent would
+  // hide it (pick one again afterwards to override).
+  settings.accent = "";
+  renderPalettes();
+  renderAccents();
+  layoutSettings?.render(); // the layout previews are drawn in it
   await save();
 }
 
@@ -117,6 +189,7 @@ async function setWallpaper(kind, value) {
     return;
   }
   settings.wallpaper = wp;
+  saved.wallpaper = structuredClone(wp);
   renderSwatches();
   toast("Wallpaper updated");
 }
@@ -132,53 +205,329 @@ async function initTransparencyRow() {
 }
 
 // ---- bookmarks manager -------------------------------------------------------
-async function loadBookmarks() {
-  const list = await invoke("get_bookmarks");
-  const el = $("bmlist");
-  $("bm-count").textContent = list.length
-    ? `${list.length} bookmark${list.length === 1 ? "" : "s"}.`
-    : "Manage the pages you've starred.";
+// A tree: folders (collapsible, rename / new subfolder / delete) and
+// bookmarks (edit name + address, delete). Drag a bookmark onto a folder to
+// move it into it, or onto another bookmark to put it before that one.
+const FOLDER_SVG = icon("folder");
+const collapsed = new Set();
 
-  if (list.length === 0) {
+function countBookmarks(nodes) {
+  return nodes.reduce((n, x) => n + (x.kind === "bookmark" ? 1 : countBookmarks(x.children)), 0);
+}
+
+function miniButton(label, title, onClick, danger) {
+  const b = document.createElement("button");
+  b.className = "mini" + (danger ? " danger" : "");
+  b.textContent = label;
+  b.title = title;
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    onClick();
+  });
+  return b;
+}
+
+async function loadBookmarks() {
+  const tree = await invoke("get_bookmark_tree");
+  const n = countBookmarks(tree);
+  $("bm-count").textContent = n
+    ? `${n} bookmark${n === 1 ? "" : "s"}. Drag a bookmark onto a folder to move it; the top level is the bookmarks bar.`
+    : "No bookmarks yet — click the star in the toolbar, or import them below.";
+  const el = $("bmtree");
+  el.replaceChildren(...renderNodes(tree, 0));
+}
+
+function renderNodes(nodes, parent) {
+  return nodes.map((node) => (node.kind === "folder" ? folderEl(node) : bookmarkEl(node, parent)));
+}
+
+function folderEl(f) {
+  const wrap = document.createElement("div");
+  wrap.className = "bm-folder" + (collapsed.has(f.id) ? " collapsed" : "");
+  const head = document.createElement("div");
+  head.className = "bm-head";
+  const caret = document.createElement("span");
+  caret.className = "caret";
+  caret.innerHTML = icon("chevron-down");
+  const glyph = document.createElement("span");
+  glyph.className = "fold-icon";
+  glyph.innerHTML = FOLDER_SVG;
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = f.title || "Untitled folder";
+  const rename = miniButton("Rename", "Rename folder", async () => {
+    const input = document.createElement("input");
+    input.value = f.title;
+    name.replaceWith(input);
+    input.focus();
+    input.select();
+    const done = async (save) => {
+      if (save && input.value.trim()) {
+        await invoke("rename_bookmark_folder", { id: f.id, title: input.value.trim() });
+        toast("Folder renamed");
+      }
+      loadBookmarks();
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") done(true);
+      if (e.key === "Escape") done(false);
+    });
+    input.addEventListener("blur", () => done(true));
+  });
+  const sub = miniButton("New folder", "New folder inside", async () => {
+    await invoke("add_bookmark_folder", { title: "New folder", parent: f.id });
+    collapsed.delete(f.id);
+    loadBookmarks();
+  });
+  const del = miniButton(
+    "Delete",
+    "Delete folder and everything in it",
+    async () => {
+      const n = countBookmarks(f.children);
+      if (n && !confirm(`Delete “${f.title}” and the ${n} bookmark${n === 1 ? "" : "s"} in it?`)) return;
+      await invoke("delete_bookmark_folder", { id: f.id });
+      loadBookmarks();
+      toast("Folder deleted");
+    },
+    true
+  );
+  head.append(caret, glyph, name, rename, sub, del);
+  head.addEventListener("click", (e) => {
+    if (e.target.closest("button, input")) return;
+    collapsed.has(f.id) ? collapsed.delete(f.id) : collapsed.add(f.id);
+    wrap.classList.toggle("collapsed");
+  });
+  // Drop a bookmark here → into this folder.
+  head.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer.types.includes("text/x-foxlite-bookmark")) return;
+    e.preventDefault();
+    wrap.classList.add("drop");
+  });
+  head.addEventListener("dragleave", () => wrap.classList.remove("drop"));
+  head.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    wrap.classList.remove("drop");
+    const id = parseInt(e.dataTransfer.getData("text/x-foxlite-bookmark"), 10);
+    if (id) {
+      await invoke("move_bookmark", { id, folder: f.id, before: null });
+      loadBookmarks();
+    }
+  });
+  const kids = document.createElement("div");
+  kids.className = "bm-kids";
+  kids.append(...renderNodes(f.children, f.id));
+  wrap.append(head, kids);
+  return wrap;
+}
+
+function bookmarkEl(b, folder) {
+  const row = document.createElement("div");
+  row.className = "bm-item";
+  row.draggable = true;
+  const fav = document.createElement("span");
+  fav.className = "tab-fav";
+  paintFavicon(fav, b.favicon);
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  const t = document.createElement("div");
+  t.className = "t";
+  t.textContent = b.title || hostOf(b.url);
+  const u = document.createElement("div");
+  u.className = "u";
+  u.textContent = b.url;
+  meta.append(t, u);
+
+  const edit = miniButton("Edit", "Edit name and address", () => {
+    const form = document.createElement("div");
+    form.className = "bm-edit";
+    const title = Object.assign(document.createElement("input"), { value: b.title, placeholder: "Name" });
+    const url = Object.assign(document.createElement("input"), { value: b.url, placeholder: "Address" });
+    form.append(title, url);
+    meta.replaceWith(form);
+    edit.textContent = "Save";
+    title.focus();
+    const save = async () => {
+      if (url.value.trim()) {
+        await invoke("edit_bookmark", { id: b.id, title: title.value, url: url.value });
+        toast("Bookmark saved");
+      }
+      loadBookmarks();
+    };
+    edit.onclick = (e) => {
+      e.stopPropagation();
+      save();
+    };
+    for (const input of [title, url]) {
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") save();
+        if (e.key === "Escape") loadBookmarks();
+      });
+    }
+  });
+  const del = document.createElement("button");
+  del.className = "ghost danger";
+  del.title = "Delete bookmark";
+  del.innerHTML = TRASH;
+  del.addEventListener("click", async () => {
+    await invoke("delete_bookmark", { id: b.id });
+    loadBookmarks();
+    toast("Bookmark removed");
+  });
+
+  row.addEventListener("dragstart", (e) => {
+    e.dataTransfer.setData("text/x-foxlite-bookmark", String(b.id));
+    e.dataTransfer.effectAllowed = "move";
+  });
+  row.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer.types.includes("text/x-foxlite-bookmark")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    row.classList.add("drop");
+  });
+  row.addEventListener("dragleave", () => row.classList.remove("drop"));
+  row.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    row.classList.remove("drop");
+    const id = parseInt(e.dataTransfer.getData("text/x-foxlite-bookmark"), 10);
+    if (id && id !== b.id) {
+      await invoke("move_bookmark", { id, folder, before: b.id });
+      loadBookmarks();
+    }
+  });
+
+  row.append(fav, meta, edit, del);
+  return row;
+}
+
+async function initImport() {
+  const el = $("import-sources");
+  const status = $("import-status");
+  const sources = await invoke("import_sources").catch(() => []);
+  const run = async (id, label) => {
+    status.textContent = `Importing from ${label}…`;
+    const r = await invoke("import_browser_data", { source: id });
+    if (r.error) {
+      status.textContent = r.error === "Cancelled." ? "" : r.error;
+      return;
+    }
+    status.textContent = `Imported ${r.bookmarks} bookmark${r.bookmarks === 1 ? "" : "s"} and ${r.history} history entr${r.history === 1 ? "y" : "ies"} from ${label}.`;
+    loadBookmarks();
+  };
+  // Each browser with its brand mark (Simple Icons; a globe where there is none).
+  await loadBrands().catch(() => {});
+  const buttons = sources.map((s) => {
+    const b = document.createElement("button");
+    b.innerHTML = brand(s.id) || icon("globe");
+    b.append(s.name);
+    b.addEventListener("click", () => run(s.id, s.name));
+    return b;
+  });
+  const file = document.createElement("button");
+  file.innerHTML = icon("file");
+  file.append("Bookmarks file (HTML)…");
+  file.addEventListener("click", () => run("html", "the file"));
+  el.replaceChildren(...buttons, file);
+  if (!sources.length) status.textContent = "No other browsers found — you can still import an exported bookmarks file.";
+}
+
+// ---- brand marks beside choices --------------------------------------------------
+// A select whose options are services (search engine, translation) shows the
+// chosen one's mark inside its capsule (`<span data-brand-for="select id">`),
+// or a generic icon for a service Simple Icons doesn't carry (Bing, Yahoo,
+// Yandex). Options may arrive later (system.js fills the translation list),
+// so the mark follows option changes as well as the value.
+const BRAND_OF = {
+  engine: (v) => [v, "search"],
+  "translate-provider": (v) => [v === "google" ? "google-translate" : v, "globe"],
+};
+function initBrandMarks() {
+  for (const mark of document.querySelectorAll("[data-brand-for]")) {
+    const sel = $(mark.dataset.brandFor);
+    const of = BRAND_OF[sel?.id];
+    if (!of) continue;
+    const paint = () => {
+      const [key, fallback] = of(sel.value);
+      mark.innerHTML = (sel.value && brand(key)) || icon(fallback);
+    };
+    sel.addEventListener("change", paint);
+    new MutationObserver(paint).observe(sel, { childList: true });
+    loadBrands().then(paint, paint);
+    sel.brandPaint = paint;
+  }
+}
+
+/// About ▸ "Source on GitHub" (a new tab).
+function initAboutLinks() {
+  const src = $("about-source");
+  if (!src) return;
+  loadBrands().then(() => src.insertAdjacentHTML("afterbegin", brand("github")), () => {});
+  src.addEventListener("click", () => invoke("open_url_new_tab", { url: src.dataset.url }));
+}
+
+// ---- downloads -----------------------------------------------------------------
+function renderDownloadDir() {
+  $("dl-dir").textContent = settings.download_dir || "Your Downloads folder";
+  $("dl-default").disabled = !settings.download_dir;
+  $("dl-ask").checked = !!settings.ask_download_location;
+}
+
+// ---- site permissions -------------------------------------------------------------
+async function loadSites() {
+  const rows = await invoke("get_sites");
+  const el = $("sitelist");
+  if (!rows.length) {
     el.replaceChildren(
       Object.assign(document.createElement("div"), {
         className: "muted",
-        textContent: "No bookmarks yet — tap the ★ in the toolbar to add one.",
+        textContent: "Nothing yet — sites appear here when they ask for a permission or when you zoom them.",
       })
     );
     return;
   }
-
+  const opt = (v) => (v === true ? "allow" : v === false ? "block" : "ask");
   el.replaceChildren(
-    ...list.map((b) => {
+    ...rows.map((site) => {
       const row = document.createElement("div");
-      row.className = "bm-item";
-
-      const fav = document.createElement("span");
-      fav.className = "tab-fav";
-      paintFavicon(fav, b.favicon);
-
-      const meta = document.createElement("div");
-      meta.className = "meta";
-      const t = document.createElement("div");
-      t.className = "t";
-      t.textContent = b.title || hostOf(b.url);
-      const u = document.createElement("div");
-      u.className = "u";
-      u.textContent = b.url;
-      meta.append(t, u);
-
-      const del = document.createElement("button");
-      del.className = "bm-del";
-      del.title = "Remove bookmark";
-      del.innerHTML = TRASH;
-      del.addEventListener("click", async () => {
-        await invoke("remove_bookmark", { url: b.url });
-        loadBookmarks();
-        toast("Bookmark removed");
+      row.className = "site-row";
+      const host = document.createElement("div");
+      host.className = "host";
+      host.textContent = site.host;
+      const remove = miniButton("Remove", "Forget everything for this site", async () => {
+        await invoke("forget_site", { host: site.host });
+        loadSites();
+        toast("Site settings removed");
       });
-
-      row.append(fav, meta, del);
+      const perms = document.createElement("div");
+      perms.className = "site-perms";
+      for (const [what, label] of [
+        ["camera", "Camera"],
+        ["microphone", "Microphone"],
+        ["location", "Location"],
+      ]) {
+        const l = document.createElement("label");
+        l.textContent = label;
+        const sel = document.createElement("select");
+        for (const [v, t] of [
+          ["ask", "Ask"],
+          ["allow", "Allow"],
+          ["block", "Block"],
+        ]) {
+          sel.append(Object.assign(document.createElement("option"), { value: v, textContent: t }));
+        }
+        sel.value = opt(site[what]);
+        sel.addEventListener("change", async () => {
+          const value = sel.value === "allow" ? true : sel.value === "block" ? false : null;
+          await invoke("set_site_permission", { host: site.host, what, value });
+          toast("Saved");
+        });
+        l.append(sel);
+        perms.append(l);
+      }
+      if (site.zoom) {
+        perms.append(Object.assign(document.createElement("span"), { textContent: `Zoom ${Math.round(site.zoom * 100)}%` }));
+      }
+      row.append(host, remove, perms);
       return row;
     })
   );
@@ -288,7 +637,6 @@ function wireControls() {
   bind("engine", "change", "search_engine", (t) => t.value);
   bind("zoom", "change", "default_zoom", (t) => parseFloat(t.value));
   bind("bmbar", "change", "show_bookmarks_bar", (t) => t.checked);
-  bind("verticaltabs", "change", "vertical_tabs", (t) => t.checked);
   bind("mrutabs", "change", "mru_tab_switching", (t) => t.checked);
   bind("discard", "change", "discard_after_min", (t) => parseInt(t.value, 10));
   bind("blockads", "change", "block_ads", (t) => t.checked);
@@ -327,6 +675,31 @@ function wireControls() {
     toast("History cleared");
   });
   $("newprivate").addEventListener("click", () => invoke("new_incognito_tab"));
+  $("bm-newfolder").addEventListener("click", async () => {
+    await invoke("add_bookmark_folder", { title: "New folder", parent: 0 });
+    loadBookmarks();
+  });
+  $("bm-export").addEventListener("click", async () => {
+    const path = await invoke("export_bookmarks");
+    if (path) toast("Bookmarks exported");
+  });
+  $("dl-choose").addEventListener("click", async () => {
+    const dir = await invoke("choose_download_dir");
+    if (dir) {
+      settings.download_dir = dir;
+      await save();
+      renderDownloadDir();
+    }
+  });
+  $("dl-default").addEventListener("click", async () => {
+    settings.download_dir = "";
+    await save();
+    renderDownloadDir();
+  });
+  $("dl-ask").addEventListener("change", async () => {
+    settings.ask_download_location = $("dl-ask").checked;
+    await save();
+  });
   $("clearsite").addEventListener("click", async () => {
     if (!confirm("Clear cookies, caches and site storage for all sites? You'll be signed out everywhere.")) return;
     await invoke("clear_site_data");
@@ -365,22 +738,30 @@ function wireControls() {
 }
 
 async function init() {
+  paintIcons(); // <i data-icon> in settings.html → icons
   wireControls();
+  initBrandMarks();
+  initAboutLinks();
   // Toggles flipped from the menu (⇧⌘B / ⇧⌘S) while this page is open.
   listen("settings-changed", async () => {
     const s = await invoke("get_settings");
-    settings = s;
+    adopt(s);
     $("bmbar").checked = s.show_bookmarks_bar;
-    $("verticaltabs").checked = !!s.vertical_tabs;
+    layoutSettings?.render();
+    agentsSettings?.render();
   });
   const s = await invoke("get_settings");
-  settings = s;
+  adopt(s);
   renderTheme();
+  renderPalettes();
   renderAccents();
   $("engine").value = s.search_engine;
+  $("engine").brandPaint?.();
   $("zoom").value = String(s.default_zoom);
   $("bmbar").checked = s.show_bookmarks_bar;
-  $("verticaltabs").checked = !!s.vertical_tabs;
+  // Layout (⇧⌘S, ⇧⌘F and the View menu change it too) and toolbar.
+  layoutSettings = initLayoutSettings({ get: () => settings, save });
+  layoutSettings.render();
   $("mrutabs").checked = !!s.mru_tab_switching;
   $("discard").value = String(s.discard_after_min);
   $("blockads").checked = !!s.block_ads;
@@ -395,8 +776,19 @@ async function init() {
   renderSwatches();
   initTransparencyRow();
   loadBookmarks();
+  initImport();
+  renderDownloadDir();
+  loadSites();
   initBlocker();
   refreshMemory();
+  // Default browser, translation, shortcuts, updates (system.js).
+  initSystemSettings({ get: () => settings, save, toast });
+  // Bangs, HTTPS-first, tracking prevention, fingerprinting, clear on quit.
+  initPrivacySettings({ get: () => settings, save });
+  // Sites installed as apps (webapps_settings.js).
+  initWebAppsSettings({ toast });
+  // Agent control: switch, opt-ins, setup lines, clients, activity.
+  agentsSettings = initAgentsSettings({ get: () => settings, save, toast });
   // Cheap (a few syscalls). Background tabs are hidden by the app, so
   // `visibilityState` really is "hidden" there and this stays idle.
   setInterval(() => {

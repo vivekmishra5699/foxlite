@@ -18,11 +18,14 @@ export function convertFileSrc(path, protocol = "asset") {
   return I.convertFileSrc(path, protocol);
 }
 
-/// Listen for a backend event. Resolves to an unlisten function.
+/// Listen for a backend event meant for this webview (events the backend
+/// sends to another window's chrome are not delivered here; broadcasts are).
+/// Resolves to an unlisten function.
 export async function listen(event, handler) {
+  const label = I.metadata?.currentWebview?.label;
   const eventId = await I.invoke("plugin:event|listen", {
     event,
-    target: { kind: "Any" },
+    target: label ? { kind: "Webview", label } : { kind: "Any" },
     handler: I.transformCallback(handler),
   });
   return () => I.invoke("plugin:event|unlisten", { event, eventId });

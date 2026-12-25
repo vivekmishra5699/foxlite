@@ -1,5 +1,6 @@
 // Small helpers shared by the chrome and the bundled pages.
 
+import { icon } from "./icons.js";
 import { convertFileSrc } from "./ipc.js";
 
 /// Host part of a URL (or the input itself when it doesn't parse).
@@ -36,6 +37,16 @@ export function wallpaperCss(wp) {
   return `var(--bg-sink) url("${wallpaperSrc(wp).replace(/"/g, '\\"')}") center / cover no-repeat`;
 }
 
+/// The fields of `now` that differ from `before` (compared as JSON): what a
+/// settings save sends (`set_settings` merges only those).
+export function changedFields(now, before) {
+  const patch = {};
+  for (const [k, v] of Object.entries(now)) {
+    if (JSON.stringify(v) !== JSON.stringify(before?.[k])) patch[k] = v;
+  }
+  return patch;
+}
+
 /// Run `fn` at most once per `ms` after the last call (trailing edge).
 export function debounce(fn, ms) {
   let t;
@@ -46,8 +57,7 @@ export function debounce(fn, ms) {
 }
 
 /// Neutral "globe" glyph used wherever a favicon is unknown.
-export const GLOBE_SVG =
-  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z"/></svg>';
+const GLOBE_SVG = icon("globe");
 
 /// Fill `el` with a favicon <img> (falls back to the globe glyph on error or
 /// when there is no icon). Icons come from our own cache (what pages reported)

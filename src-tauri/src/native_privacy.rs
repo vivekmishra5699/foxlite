@@ -1,0 +1,676 @@
+//! WebKit hooks behind the privacy features (macOS; no-ops elsewhere):
+//!
+//!   - HTTPS-first: the main-frame `http:` check inside Foxlite's existing
+//!     navigation-policy hook, a `didFailProvisionalNavigation` method added
+//!     to wry's navigation delegate, an upgraded load with a short timeout and
+//!     WebKit's error-page load for the interstitial (see `https_first.rs`);
+//!   - Intelligent Tracking Prevention: read / switch on a data store's
+//!     `_resourceLoadStatisticsEnabled` (+ full third-party cookie blocking);
+//!   - fingerprinting protection: WebKit's own Advanced Fingerprinting
+//!     Protection bit on the tab's default `WKWebpagePreferences`;
+//!   - clearing website data with a completion, and an
+//!     `applicationShouldTerminate:` hook so ⌘Q waits for it.
+
+use crate::https_first::NavCheck;
+
+/// A main-frame `http:` navigation of tab or pop-up `label`: `true` =
+/// cancel it.
+pub type HttpsPolicy = Box<dyn Fn(&str, &NavCheck) -> bool>;
+/// A provisional load failed: (tab or pop-up, failing URL, error domain,
+/// code, private).
+pub type HttpsFailed = Box<dyn Fn(&str, Option<String>, &str, isize, bool)>;
+
+/// What the HTTPS-first hooks call (main thread, inside WebKit callouts).
+pub struct HttpsHooks {
+    pub policy: HttpsPolicy,
+    pub failed: HttpsFailed,
+}
+
+/// `applicationShouldTerminate:` → the app wants to quit. Return `true` to
+/// make AppKit wait, then call the given closure once the work is done (a
+/// timeout replies anyway).
+pub type QuitHook = Box<dyn Fn(Box<dyn FnOnce()>) -> bool>;
+
+/// Longest the quit waits for WebKit to clear data.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const QUIT_TIMEOUT_SECS: f64 = 8.0;
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::cell::{Cell, RefCell};
+    use std::ptr::null;
+    use std::rc::Rc;
+    use std::sync::OnceLock;
+
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, Sel};
+    use objc2::{class, define_class, msg_send, sel, MainThreadMarker};
+    use objc2_foundation::{ns_string, NSError, NSObjectProtocol, NSString, NSURL};
+    use objc2_web_kit::{WKNavigationAction, WKWebView};
+    use tauri::Webview;
+
+    use super::{HttpsHooks, QuitHook, QUIT_TIMEOUT_SECS};
+    use crate::https_first::{NavCheck, NavKind};
+    use crate::native::{is_private_view, view_label, with_view};
+
+    thread_local! {
+        static HTTPS: RefCell<Option<Rc<HttpsHooks>>> = const { RefCell::new(None) };
+        static QUIT_HOOK: RefCell<Option<QuitHook>> = const { RefCell::new(None) };
+        static QUIT_INSTALLED: Cell<bool> = const { Cell::new(false) };
+        static QUIT_WAITING: Cell<bool> = const { Cell::new(false) };
+        static QUIT_REPLIED: Cell<bool> = const { Cell::new(false) };
+        static HELPER: RefCell<Option<Retained<QuitHelper>>> = const { RefCell::new(None) };
+    }
+
+    pub fn set_https_hooks(hooks: HttpsHooks) {
+        HTTPS.with(|h| *h.borrow_mut() = Some(Rc::new(hooks)));
+    }
+
+    fn https_hooks() -> Option<Rc<HttpsHooks>> {
+        HTTPS.with(|h| h.borrow().clone())
+    }
+
+    // ---- HTTPS-first ----------------------------------------------------------
+
+    /// From `native::decide_policy`, for every navigation of every wry
+    /// webview: `true` = HTTPS-first took it over (cancel). Cheap for the
+    /// common case — subframes and anything that isn't `http:` return after
+    /// a property read or two.
+    ///
+    /// # Safety
+    /// `view` / `action` are the live objects of the policy callout.
+    pub unsafe fn https_policy(view: &WKWebView, action: &WKNavigationAction) -> bool {
+        let frame: *mut AnyObject = msg_send![action, targetFrame];
+        if frame.is_null() {
+            return false; // a new window: `on_new_window` handles it
+        }
+        let main: bool = msg_send![frame, isMainFrame];
+        if !main {
+            return false;
+        }
+        let request = action.request();
+        let Some(url) = request.URL().and_then(|u| u.absoluteString()) else {
+            return false;
+        };
+        let url = url.to_string();
+        if !url
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http:"))
+        {
+            return false;
+        }
+        let Some(hooks) = https_hooks() else {
+            return false;
+        };
+        // A tab, or a pop-up window (sign-in, payment); not the chrome.
+        let Some(label) = view_label(view) else {
+            return false;
+        };
+        let method: Option<Retained<NSString>> = msg_send![&*request, HTTPMethod];
+        let get = method.is_none_or(|m| m.to_string().eq_ignore_ascii_case("GET"));
+        let redirect = action
+            .respondsToSelector(sel!(_isRedirect))
+            .then(|| -> bool { msg_send![action, _isRedirect] });
+        let user = action
+            .respondsToSelector(sel!(_isUserInitiated))
+            .then(|| -> bool { msg_send![action, _isUserInitiated] });
+        // Who asked: the security origin of the frame that started it.
+        let source_frame: *mut AnyObject = msg_send![action, sourceFrame];
+        let source = source_frame.as_ref().and_then(|f| {
+            let origin: Option<Retained<AnyObject>> = msg_send![f, securityOrigin];
+            let host: Option<Retained<NSString>> = origin.and_then(|o| msg_send![&*o, host]);
+            host.map(|h| h.to_string()).filter(|h| !h.is_empty())
+        });
+        let nav = NavCheck {
+            url,
+            kind: NavKind::from_wk(action.navigationType().0),
+            get,
+            redirect,
+            user,
+            private: is_private_view(view),
+            source,
+        };
+        (hooks.policy)(&label, &nav)
+    }
+
+    type FailImp = unsafe extern "C-unwind" fn(
+        *mut AnyObject,
+        Sel,
+        *mut WKWebView,
+        *mut AnyObject,
+        *mut NSError,
+    );
+
+    /// `webView:didFailProvisionalNavigation:withError:` (wry has none).
+    unsafe extern "C-unwind" fn did_fail_provisional(
+        _this: *mut AnyObject,
+        _sel: Sel,
+        view: *mut WKWebView,
+        _navigation: *mut AnyObject,
+        error: *mut NSError,
+    ) {
+        let (Some(view), Some(error)) = (view.as_ref(), error.as_ref()) else {
+            return;
+        };
+        let (Some(hooks), Some(label)) = (https_hooks(), view_label(view)) else {
+            return;
+        };
+        let info: Option<Retained<AnyObject>> = msg_send![error, userInfo];
+        let failing = info.and_then(|info| {
+            let u: *mut AnyObject =
+                msg_send![&*info, objectForKey: ns_string!("NSErrorFailingURLKey")];
+            let u = u.as_ref()?;
+            let is_url: bool = msg_send![u, respondsToSelector: sel!(absoluteString)];
+            if !is_url {
+                return None;
+            }
+            let s: Option<Retained<NSString>> = msg_send![u, absoluteString];
+            s.map(|s| s.to_string())
+        });
+        let domain = error.domain().to_string();
+        (hooks.failed)(
+            &label,
+            failing,
+            &domain,
+            error.code(),
+            is_private_view(view),
+        );
+    }
+
+    /// Give wry's navigation-delegate class the failure callback. Must run
+    /// before the first tab (WebKit caches a delegate's methods when it is
+    /// set) — called from `native::install_page_hooks`.
+    ///
+    /// # Safety
+    /// `nav_class` is wry's live navigation-delegate class.
+    pub unsafe fn install_nav_methods(nav_class: *mut AnyClass) {
+        let added = objc2::ffi::class_addMethod(
+            nav_class,
+            sel!(webView:didFailProvisionalNavigation:withError:),
+            std::mem::transmute::<FailImp, Imp>(did_fail_provisional as FailImp),
+            c"v@:@@@".as_ptr(),
+        );
+        crate::dbg_log!(
+            "page hooks: provisional-failure callback {}",
+            if added.as_bool() {
+                "added"
+            } else {
+                "already there (kept)"
+            }
+        );
+    }
+
+    /// Load `url` in the tab with a request timeout (the HTTPS-first try).
+    pub fn load_url_with_timeout(webview: &Webview, url: &str, secs: f64) {
+        let url = url.to_string();
+        with_view(webview, move |v| unsafe {
+            let ns = NSString::from_str(&url);
+            let Some(u) = NSURL::URLWithString(&ns) else {
+                return;
+            };
+            // NSURLRequestUseProtocolCachePolicy = 0
+            let request: Retained<AnyObject> = msg_send![
+                class!(NSURLRequest),
+                requestWithURL: &*u,
+                cachePolicy: 0usize,
+                timeoutInterval: secs
+            ];
+            let _: *mut AnyObject = msg_send![v, loadRequest: &*request];
+        });
+    }
+
+    /// Show `html` as the page for `url` the way WebKit shows error pages:
+    /// the back/forward item and the address stay `url`, Reload retries it.
+    pub fn load_error_page(webview: &Webview, html: &str, url: &str) {
+        let (html, url) = (html.to_string(), url.to_string());
+        with_view(webview, move |v| unsafe {
+            let html = NSString::from_str(&html);
+            let Some(u) = NSURL::URLWithString(&NSString::from_str(&url)) else {
+                return;
+            };
+            if v.respondsToSelector(sel!(_loadAlternateHTMLString:baseURL:forUnreachableURL:)) {
+                let _: () = msg_send![
+                    v,
+                    _loadAlternateHTMLString: &*html,
+                    baseURL: &*u,
+                    forUnreachableURL: &*u
+                ];
+            } else {
+                let _: *mut AnyObject = msg_send![v, loadHTMLString: &*html, baseURL: &*u];
+            }
+        });
+    }
+
+    // ---- Intelligent Tracking Prevention ------------------------------------
+
+    unsafe fn store_of(v: &WKWebView) -> Option<Retained<AnyObject>> {
+        let config: Retained<AnyObject> = msg_send![v, configuration];
+        msg_send![&*config, websiteDataStore]
+    }
+
+    unsafe fn default_store() -> Option<Retained<AnyObject>> {
+        msg_send![class!(WKWebsiteDataStore), defaultDataStore]
+    }
+
+    unsafe fn itp_of(store: &AnyObject) -> Option<bool> {
+        let readable: bool =
+            msg_send![store, respondsToSelector: sel!(_resourceLoadStatisticsEnabled)];
+        readable.then(|| msg_send![store, _resourceLoadStatisticsEnabled])
+    }
+
+    /// Switch ITP (and full third-party cookie blocking) on for `store` if
+    /// WebKit has it off. Returns the state afterwards.
+    unsafe fn ensure_itp(store: &AnyObject) -> Option<bool> {
+        if itp_of(store)? {
+            return Some(true);
+        }
+        let _: () = msg_send![store, _setResourceLoadStatisticsEnabled: true];
+        let mode = sel!(_setThirdPartyCookieBlockingMode:onlyOnSitesWithoutUserInteraction:completionHandler:);
+        let can_block: bool = msg_send![store, respondsToSelector: mode];
+        if can_block {
+            let done = RcBlock::new(|| {});
+            let _: () = msg_send![
+                store,
+                _setThirdPartyCookieBlockingMode: true,
+                onlyOnSitesWithoutUserInteraction: false,
+                completionHandler: &*done
+            ];
+        }
+        crate::dbg_log!("tracking prevention was off for a data store — switched on");
+        itp_of(store)
+    }
+
+    /// ITP on the normal (persistent) session's data store, switched on if
+    /// it was off. `None`: this WebKit doesn't say.
+    pub fn ensure_tracking_prevention_default() -> Option<bool> {
+        unsafe { ensure_itp(&*default_store()?) }
+    }
+
+    /// The same for the data store of a tab (a private tab has its own).
+    pub fn ensure_tracking_prevention(webview: &Webview) {
+        with_view(webview, |v| unsafe {
+            if let Some(store) = store_of(v) {
+                ensure_itp(&store);
+            }
+        });
+    }
+
+    /// Read-only: ITP on the normal session's store.
+    pub fn tracking_prevention_default() -> Option<bool> {
+        unsafe { itp_of(&*default_store()?) }
+    }
+
+    /// Read-only: ITP on a webview's store (self-test).
+    #[cfg(debug_assertions)]
+    pub fn tracking_prevention(webview: &Webview) -> Option<bool> {
+        let out = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let o = out.clone();
+        with_view(webview, move |v| unsafe {
+            let state = store_of(v).and_then(|s| itp_of(&s));
+            o.store(
+                match state {
+                    Some(true) => 2,
+                    Some(false) => 1,
+                    None => 0,
+                },
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        });
+        match out.load(std::sync::atomic::Ordering::SeqCst) {
+            2 => Some(true),
+            1 => Some(false),
+            _ => None,
+        }
+    }
+
+    // ---- fingerprinting protection ------------------------------------------
+
+    /// `AdvancedPrivacyProtections::FingerprintingProtections` in WebKit's
+    /// `_WKWebsiteNetworkConnectionIntegrityPolicy` — what Safari uses for
+    /// Advanced Fingerprinting Protection: noise in canvas and audio
+    /// *readback* (salted per page and site; drawing and drawn images are
+    /// untouched), and `screen` reports the window size.
+    const FINGERPRINTING_PROTECTIONS: usize = 1 << 6;
+
+    fn macos_major() -> u32 {
+        static MAJOR: OnceLock<u32> = OnceLock::new();
+        *MAJOR.get_or_init(|| {
+            let mut buf = [0u8; 32];
+            let mut len = buf.len();
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    c"kern.osproductversion".as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                return 0;
+            }
+            std::str::from_utf8(&buf[..len.saturating_sub(1)])
+                .ok()
+                .and_then(|s| s.split('.').next()?.parse().ok())
+                .unwrap_or(0)
+        })
+    }
+
+    /// The WebKit switch exists here. Gated to macOS 14+ (Safari 17, where
+    /// the bit means Advanced Fingerprinting Protection) and checked at
+    /// runtime, so an older or changed WebKit leaves pages untouched.
+    pub fn fingerprint_supported() -> bool {
+        static OK: OnceLock<bool> = OnceLock::new();
+        *OK.get_or_init(|| unsafe {
+            let has: bool = msg_send![
+                class!(WKWebpagePreferences),
+                instancesRespondToSelector: sel!(_setNetworkConnectionIntegrityPolicy:)
+            ];
+            macos_major() >= 14 && has
+        })
+    }
+
+    /// Turn the protection on/off for a webview's next page loads (WebKit
+    /// reads the default webpage preferences per navigation).
+    pub fn set_fingerprint_protection(webview: &Webview, on: bool) {
+        if !fingerprint_supported() {
+            return;
+        }
+        with_view(webview, move |v| unsafe {
+            let config: Retained<AnyObject> = msg_send![v, configuration];
+            let prefs: Option<Retained<AnyObject>> = msg_send![&*config, defaultWebpagePreferences];
+            let Some(prefs) = prefs else { return };
+            let now: usize = msg_send![&*prefs, _networkConnectionIntegrityPolicy];
+            let want = if on {
+                now | FINGERPRINTING_PROTECTIONS
+            } else {
+                now & !FINGERPRINTING_PROTECTIONS
+            };
+            if want != now {
+                let _: () = msg_send![&*prefs, _setNetworkConnectionIntegrityPolicy: want];
+            }
+        });
+    }
+
+    // ---- website data -------------------------------------------------------
+
+    const CACHE_TYPES: [&str; 2] = ["WKWebsiteDataTypeDiskCache", "WKWebsiteDataTypeMemoryCache"];
+
+    /// Remove the normal session's website data: `site_data` = cookies,
+    /// storage, service workers, HSTS / alt-svc / tracking-prevention
+    /// records…; `cache` = the HTTP disk + memory caches. Saved HTTP-auth
+    /// credentials are left alone. `done` runs on the main thread when
+    /// WebKit has finished.
+    pub fn clear_website_data(site_data: bool, cache: bool, done: Box<dyn FnOnce()>) {
+        unsafe {
+            let (Some(store), true) = (default_store(), site_data || cache) else {
+                done();
+                return;
+            };
+            let types: Retained<AnyObject> = if site_data {
+                let private = sel!(_allWebsiteDataTypesIncludingPrivate);
+                let has_private: bool =
+                    msg_send![class!(WKWebsiteDataStore), respondsToSelector: private];
+                let all: Retained<AnyObject> = if has_private {
+                    msg_send![
+                        class!(WKWebsiteDataStore),
+                        _allWebsiteDataTypesIncludingPrivate
+                    ]
+                } else {
+                    msg_send![class!(WKWebsiteDataStore), allWebsiteDataTypes]
+                };
+                let types: Retained<AnyObject> = msg_send![&*all, mutableCopy];
+                let _: () =
+                    msg_send![&*types, removeObject: ns_string!("_WKWebsiteDataTypeCredentials")];
+                if !cache {
+                    for t in CACHE_TYPES {
+                        let _: () = msg_send![&*types, removeObject: &*NSString::from_str(t)];
+                    }
+                }
+                types
+            } else {
+                let types: Retained<AnyObject> = msg_send![class!(NSMutableSet), set];
+                for t in CACHE_TYPES {
+                    let _: () = msg_send![&*types, addObject: &*NSString::from_str(t)];
+                }
+                types
+            };
+            let since: Retained<AnyObject> = msg_send![class!(NSDate), distantPast];
+            let done = RefCell::new(Some(done));
+            let block = RcBlock::new(move || {
+                if let Some(done) = done.borrow_mut().take() {
+                    done();
+                }
+            });
+            let _: () = msg_send![
+                &*store,
+                removeDataOfTypes: &*types,
+                modifiedSince: &*since,
+                completionHandler: &*block
+            ];
+        }
+    }
+
+    /// Self-test: (cookies, sites with HTTP-cache records) in the normal
+    /// session.
+    #[cfg(debug_assertions)]
+    pub fn count_website_data(report: Box<dyn FnOnce(usize, Vec<String>)>) {
+        unsafe {
+            let Some(store) = default_store() else {
+                report(usize::MAX, vec!["(no data store)".into()]);
+                return;
+            };
+            let cookies: Retained<AnyObject> = msg_send![&*store, httpCookieStore];
+            let report = RefCell::new(Some(report));
+            let store2 = store.clone();
+            let on_cookies = RcBlock::new(move |list: *mut AnyObject| {
+                let n: usize = if list.is_null() {
+                    0
+                } else {
+                    msg_send![list, count]
+                };
+                let types: Retained<AnyObject> = msg_send![class!(NSMutableSet), set];
+                for t in CACHE_TYPES {
+                    let _: () = msg_send![&*types, addObject: &*NSString::from_str(t)];
+                }
+                let report = RefCell::new(report.borrow_mut().take());
+                let on_records = RcBlock::new(move |records: *mut AnyObject| {
+                    let mut sites = Vec::new();
+                    if let Some(records) =
+                        (records as *mut objc2_foundation::NSArray<AnyObject>).as_ref()
+                    {
+                        for r in records.iter() {
+                            let name: Option<Retained<NSString>> = msg_send![&*r, displayName];
+                            sites.push(name.map(|n| n.to_string()).unwrap_or_default());
+                        }
+                    }
+                    if let Some(r) = report.borrow_mut().take() {
+                        r(n, sites);
+                    }
+                });
+                let _: () = msg_send![
+                    &*store2,
+                    fetchDataRecordsOfTypes: &*types,
+                    completionHandler: &*on_records
+                ];
+            });
+            let _: () = msg_send![&*cookies, getAllCookies: &*on_cookies];
+        }
+    }
+
+    // ---- quit ------------------------------------------------------------------
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = objc2::MainThreadOnly]
+        #[name = "FoxliteQuitHelper"]
+        struct QuitHelper;
+
+        impl QuitHelper {
+            #[unsafe(method(reply))]
+            fn reply(&self) {
+                reply_terminate();
+            }
+
+            #[unsafe(method(terminate))]
+            fn terminate(&self) {
+                unsafe {
+                    let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                    let _: () = msg_send![app, terminate: null::<AnyObject>()];
+                }
+            }
+        }
+
+        unsafe impl NSObjectProtocol for QuitHelper {}
+    );
+
+    fn helper() -> Option<Retained<QuitHelper>> {
+        HELPER.with(|h| {
+            let mut h = h.borrow_mut();
+            if h.is_none() {
+                let mtm = MainThreadMarker::new()?;
+                let this = mtm.alloc::<QuitHelper>().set_ivars(());
+                *h = Some(unsafe { msg_send![super(this), init] });
+            }
+            h.clone()
+        })
+    }
+
+    /// Run a helper method on a later run-loop turn, in the common modes —
+    /// so it also fires while AppKit waits on `NSTerminateLater`, and never
+    /// from inside an event-loop callback.
+    fn perform_later(sel: Sel, delay: f64) {
+        let Some(h) = helper() else { return };
+        let modes = objc2_foundation::NSArray::from_slice(&[ns_string!("kCFRunLoopCommonModes")]);
+        unsafe {
+            let _: () = msg_send![
+                &*h,
+                performSelector: sel,
+                withObject: null::<AnyObject>(),
+                afterDelay: delay,
+                inModes: &*modes
+            ];
+        }
+    }
+
+    fn reply_terminate() {
+        if QUIT_REPLIED.with(|r| r.replace(true)) {
+            return;
+        }
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let _: () = msg_send![app, replyToApplicationShouldTerminate: true];
+        }
+    }
+
+    type ShouldTerminateImp =
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize;
+
+    unsafe extern "C-unwind" fn should_terminate(
+        _this: *mut AnyObject,
+        _sel: Sel,
+        _app: *mut AnyObject,
+    ) -> usize {
+        const NOW: usize = 1; // NSTerminateNow
+        const LATER: usize = 2; // NSTerminateLater
+        if QUIT_WAITING.get() {
+            return LATER;
+        }
+        let wait = QUIT_HOOK.with(|h| {
+            h.borrow()
+                .as_ref()
+                .is_some_and(|hook| hook(Box::new(|| perform_later(sel!(reply), 0.0))))
+        });
+        if !wait {
+            return NOW;
+        }
+        QUIT_WAITING.set(true);
+        perform_later(sel!(reply), QUIT_TIMEOUT_SECS);
+        LATER
+    }
+
+    /// Ask AppKit before quitting — every quit (⌘Q, the Dock, logout,
+    /// `app.exit` via [`request_quit`]) passes `applicationShouldTerminate:`.
+    /// tao's app delegate doesn't implement it, so it is added to its class.
+    pub fn install_quit_hook(hook: QuitHook) -> bool {
+        QUIT_HOOK.with(|h| *h.borrow_mut() = Some(hook));
+        let installed = unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let delegate: *mut AnyObject = msg_send![app, delegate];
+            match delegate.as_ref() {
+                None => false,
+                Some(d) => {
+                    let added = objc2::ffi::class_addMethod(
+                        d.class() as *const AnyClass as *mut AnyClass,
+                        sel!(applicationShouldTerminate:),
+                        std::mem::transmute::<ShouldTerminateImp, Imp>(
+                            should_terminate as ShouldTerminateImp,
+                        ),
+                        c"Q@:@".as_ptr(),
+                    );
+                    if added.as_bool() {
+                        // AppKit notes a delegate's optional methods when it
+                        // is set: set it again so the new one is seen.
+                        let _: () = msg_send![app, setDelegate: delegate];
+                    }
+                    added.as_bool()
+                }
+            }
+        };
+        crate::dbg_log!("quit hook installed: {installed}");
+        QUIT_INSTALLED.with(|q| q.set(installed));
+        installed
+    }
+
+    pub fn quit_hook_installed() -> bool {
+        QUIT_INSTALLED.with(|q| q.get())
+    }
+
+    /// Quit through AppKit (`terminate:`) on a later run-loop turn — the
+    /// path ⌘Q takes, so the quit hook runs.
+    pub fn request_quit() {
+        perform_later(sel!(terminate), 0.0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use super::{HttpsHooks, QuitHook};
+    use tauri::Webview;
+
+    pub fn set_https_hooks(_hooks: HttpsHooks) {}
+    pub fn load_url_with_timeout(_webview: &Webview, _url: &str, _secs: f64) {}
+    pub fn load_error_page(_webview: &Webview, _html: &str, _url: &str) {}
+    pub fn ensure_tracking_prevention_default() -> Option<bool> {
+        None
+    }
+    pub fn ensure_tracking_prevention(_webview: &Webview) {}
+    pub fn tracking_prevention_default() -> Option<bool> {
+        None
+    }
+    #[cfg(debug_assertions)]
+    pub fn tracking_prevention(_webview: &Webview) -> Option<bool> {
+        None
+    }
+    pub fn fingerprint_supported() -> bool {
+        false
+    }
+    pub fn set_fingerprint_protection(_webview: &Webview, _on: bool) {}
+    pub fn clear_website_data(_site_data: bool, _cache: bool, done: Box<dyn FnOnce()>) {
+        done();
+    }
+    #[cfg(debug_assertions)]
+    pub fn count_website_data(report: Box<dyn FnOnce(usize, Vec<String>)>) {
+        report(0, Vec::new());
+    }
+    pub fn install_quit_hook(_hook: QuitHook) -> bool {
+        false
+    }
+    pub fn quit_hook_installed() -> bool {
+        false
+    }
+    pub fn request_quit() {}
+}
+
+pub use imp::*;

@@ -1,0 +1,449 @@
+/* The tab strip's structure: split-view pairs and tab groups (chrome.js
+   renderTabs; the model is strip.rs). Loaded after styles.css and written
+   against its tabs, in every layout: the strip (standard / compact), the
+   sidebar, the rail.
+
+   - A split pair is two adjacent tabs drawn as one joined chip: the outer
+     ends keep the capsule's caps, the inner ends meet at a 2px seam with
+     small corners. On screen, the focused pane is the lifted chip (.active)
+     and the other half is plain glass (.shown) — the same two steps a tab
+     has between resting and selected.
+   - A group is a small chip in its colour (name, or just a dot) followed by
+     its tabs, underlined in that colour (in the sidebar: a header row and a
+     rail down the left). Collapsed, only the chip shows, with a count.
+   Colours are the --group-* tokens (theme.css), picked by data-g. */
+
+[data-g="blue"] {
+  --g: var(--group-blue);
+}
+[data-g="purple"] {
+  --g: var(--group-purple);
+}
+[data-g="pink"] {
+  --g: var(--group-pink);
+}
+[data-g="red"] {
+  --g: var(--group-red);
+}
+[data-g="orange"] {
+  --g: var(--group-orange);
+}
+[data-g="yellow"] {
+  --g: var(--group-yellow);
+}
+[data-g="green"] {
+  --g: var(--group-green);
+}
+[data-g="grey"] {
+  --g: var(--group-grey);
+}
+
+/* Room for the group line under the tabs: #tabs clips at its padding edge,
+   so it reaches 2px further down without moving anything. */
+#tabs {
+  padding-block: var(--space-05);
+  margin-block: calc(-1 * var(--space-05));
+}
+
+/* ---- split pairs ---- */
+.tab.split-l,
+.tab.split-r {
+  flex-basis: 180px;
+}
+.tab.split-l {
+  border-top-right-radius: var(--radius-xs);
+  border-bottom-right-radius: var(--radius-xs);
+}
+.tab.split-r {
+  /* A 2px seam instead of the strip's 4px gap. */
+  margin-left: calc(var(--space-05) - var(--space-1));
+  border-top-left-radius: var(--radius-xs);
+  border-bottom-left-radius: var(--radius-xs);
+}
+/* The pane on screen without the focus. */
+.tab.shown {
+  background: var(--ctl);
+  color: var(--text);
+}
+.tab.shown .tab-fav {
+  color: var(--text);
+}
+.tab.incognito.shown {
+  background: color-mix(in srgb, var(--accent) 16%, var(--ctl));
+}
+
+/* ---- group chips ---- */
+.gchip {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 168px;
+  height: var(--h-sm);
+  padding: 0 var(--space-25);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--g) 20%, transparent);
+  color: var(--g);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong);
+  line-height: var(--h-sm);
+  white-space: nowrap;
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out),
+    opacity var(--dur) var(--ease-out), transform var(--dur) var(--ease-spring);
+}
+.gchip:not(:first-child) {
+  margin-left: var(--space-1);
+}
+.gchip:hover {
+  background: color-mix(in srgb, var(--g) 30%, transparent);
+}
+.gchip:active {
+  transform: scale(0.96);
+}
+.gchip.entering {
+  animation: tab-in var(--dur-slow) var(--ease-spring);
+}
+.gchip.dragging {
+  opacity: 0.35;
+}
+.gchip-dot {
+  display: none;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--g);
+}
+.gchip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gchip-count {
+  display: none;
+  flex: none;
+  min-width: var(--space-4);
+  height: var(--space-4);
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--g) 24%, transparent);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-strong);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--space-4);
+  text-align: center;
+}
+.gchip-chev {
+  display: none;
+}
+/* No name: the chip is a dot in a circle. */
+.gchip.unnamed {
+  padding: 0 var(--space-2);
+}
+.gchip.unnamed .gchip-dot {
+  display: block;
+}
+.gchip.unnamed .gchip-label {
+  display: none;
+}
+/* Collapsed: the count beside the name (or the dot). */
+.gchip.collapsed .gchip-count {
+  display: block;
+}
+.gchip.collapsed {
+  padding-right: var(--space-1);
+}
+.gchip.unnamed.collapsed {
+  padding-left: var(--space-2);
+}
+/* Naming it, right in the chip. */
+.gchip.editing {
+  background: var(--ctl-strong);
+  box-shadow: 0 0 0 1.5px var(--g), 0 0 0 4px color-mix(in srgb, var(--g) 22%, transparent);
+}
+.gchip.editing .gchip-dot {
+  display: block;
+}
+.gchip.editing::after {
+  content: none;
+}
+.gchip-input {
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.gchip-input::placeholder {
+  color: var(--text-dim);
+  font-weight: var(--weight-medium);
+}
+.gchip.drop-into {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.gchip.drop-before {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.gchip.drop-after {
+  box-shadow: inset -2px 0 0 var(--accent);
+}
+
+/* ---- grouped tabs ---- */
+.tab.folded {
+  display: none;
+}
+/* The group's line: from the chip's middle, under every tab, to the last
+   one's cap — bridging the gaps so it reads as one stroke. */
+.gchip:not(.collapsed)::after,
+.tab.grouped::after {
+  content: "";
+  position: absolute;
+  bottom: calc(-1 * var(--space-05));
+  height: 2px;
+  background: var(--g);
+  pointer-events: none;
+}
+.gchip:not(.collapsed)::after {
+  left: 50%;
+  right: calc(-1 * var(--space-1));
+  bottom: calc((var(--h-md) - var(--h-sm)) / -2 - var(--space-05));
+  border-radius: 1px 0 0 1px;
+}
+.tab.grouped::after {
+  left: calc(-1 * var(--space-05));
+  right: calc(-1 * var(--space-05));
+}
+.tab.grouped.split-r::after {
+  left: calc(-1 * var(--space-05) - 2px);
+}
+.tab.grouped.g-last::after {
+  right: var(--space-25);
+  border-radius: 0 1px 1px 0;
+}
+/* Breathing room after a group. */
+.tab.g-last + .tab:not(.grouped) {
+  margin-left: var(--space-2);
+}
+
+/* ---- the sidebar: pairs share a row, groups are sections ----
+   #tabs wraps instead of stacking, so a pair's halves sit side by side and
+   everything else takes a whole row. */
+body.vertical #tabs {
+  flex-flow: row wrap;
+  align-content: flex-start;
+  /* Room left of the tabs for a group's rail (#tabs clips its overflow). */
+  padding: 0 0 0 var(--space-15);
+  margin: 0 0 0 calc(-1 * var(--space-15));
+}
+body.vertical .tab {
+  flex: 0 0 100%;
+}
+body.vertical .tab.split-l,
+body.vertical .tab.split-r {
+  flex: 1 1 calc(50% - var(--space-05));
+  margin-left: 0;
+}
+body.vertical .tab.split-l {
+  padding-right: var(--space-1);
+}
+/* Resting sidebar rows have no glass; a pair keeps a faint one, so its two
+   halves read as one row. */
+body.vertical .tab.split-l:not(.active):not(.shown):not(:hover):not(.incognito),
+body.vertical .tab.split-r:not(.active):not(.shown):not(:hover):not(.incognito) {
+  background: var(--ctl-faint);
+}
+body.vertical .tab.shown {
+  background: var(--ctl);
+}
+body.vertical .gchip {
+  flex: 0 0 100%;
+  max-width: none;
+  height: var(--h-md);
+  margin: 0;
+  /* The dot on the favicons' column (16px in). */
+  padding: 0 var(--space-15) 0 calc(var(--row-pad-x) + var(--space-1));
+  gap: var(--space-2);
+  background: transparent;
+  line-height: var(--h-md);
+}
+body.vertical .gchip:not(:first-child) {
+  margin-top: var(--space-1);
+}
+body.vertical .gchip:hover {
+  background: var(--ctl);
+}
+body.vertical .gchip:active {
+  transform: none;
+}
+body.vertical .gchip::after {
+  content: none;
+}
+body.vertical .gchip-dot,
+body.vertical .gchip.unnamed .gchip-label {
+  display: block;
+}
+body.vertical .gchip.unnamed .gchip-label::before {
+  content: "Unnamed group";
+  color: var(--text-dim);
+  font-weight: var(--weight-medium);
+}
+body.vertical .gchip.editing .gchip-label::before {
+  content: none;
+}
+body.vertical .gchip-chev {
+  display: grid;
+  place-items: center;
+  margin-left: auto;
+  color: var(--text-dim);
+  transition: transform var(--dur) var(--ease-out);
+}
+body.vertical .gchip-chev svg.icon {
+  width: 14px;
+  height: 14px;
+}
+body.vertical .gchip.collapsed .gchip-chev {
+  transform: rotate(-90deg);
+}
+body.vertical .gchip.collapsed .gchip-count {
+  margin-left: auto;
+}
+body.vertical .gchip.collapsed .gchip-count + .gchip-chev {
+  margin-left: 0;
+}
+body.vertical .gchip.drop-before {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+body.vertical .gchip.drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+/* The rail down the left of a group's tabs, joined across the rows. */
+body.vertical .tab.grouped::after {
+  left: calc(-1 * var(--space-1) - 1px);
+  right: auto;
+  top: -1px;
+  bottom: -1px;
+  width: 2px;
+  height: auto;
+  border-radius: 0;
+}
+body.vertical .tab.grouped.g-first::after {
+  top: var(--space-1);
+  border-radius: 1px 1px 0 0;
+}
+body.vertical .tab.grouped.g-last::after {
+  right: auto;
+  bottom: var(--space-1);
+  border-radius: 0 0 1px 1px;
+}
+body.vertical .tab.grouped.split-r::after {
+  content: none;
+}
+body.vertical .tab.g-last + .tab:not(.grouped) {
+  margin-left: 0;
+  margin-top: var(--space-1);
+}
+
+/* ---- the rail (collapsed sidebar): icons only, a pair stacks ---- */
+body.collapsed:not(.shown) #tabs {
+  padding-left: 0;
+  margin-left: 0;
+}
+body.collapsed:not(.shown) .tab.split-l,
+body.collapsed:not(.shown) .tab.split-r {
+  flex-basis: 100%;
+}
+body.collapsed:not(.shown) .tab.split-l {
+  padding-right: 0;
+  border-radius: var(--radius-lg) var(--radius-lg) var(--radius-xs) var(--radius-xs);
+}
+body.collapsed:not(.shown) .tab.split-r {
+  border-radius: var(--radius-xs) var(--radius-xs) var(--radius-lg) var(--radius-lg);
+}
+body.collapsed:not(.shown) .gchip {
+  justify-content: center;
+  padding: 0;
+  gap: 0;
+}
+body.collapsed:not(.shown) .gchip-label,
+body.collapsed:not(.shown) .gchip-chev,
+body.collapsed:not(.shown) .gchip.unnamed .gchip-label {
+  display: none;
+}
+body.collapsed:not(.shown) .gchip.collapsed .gchip-dot {
+  display: none;
+}
+body.collapsed:not(.shown) .gchip.collapsed .gchip-count {
+  margin: 0;
+  background: color-mix(in srgb, var(--g) 24%, transparent);
+}
+body.collapsed:not(.shown) .tab.grouped::after {
+  left: 1px;
+}
+/* (The pair stacks here, so its lower half keeps the group's rail.) */
+body.collapsed:not(.shown) .tab.grouped.split-r::after {
+  content: "";
+}
+
+/* ---- the ⌃⇥ switcher and tab search ---- */
+.sg-group {
+  color: var(--g);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+.sg-group .sg-gdot {
+  margin: 0 var(--space-1) 0 var(--space-05);
+}
+.sw-favs {
+  display: flex;
+  gap: var(--space-1);
+}
+.sw-gdot,
+.sg-gdot {
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-right: var(--space-15);
+  border-radius: 50%;
+  background: var(--g);
+  vertical-align: 1px;
+}
+
+/* ---- Agent tabs ------------------------------------------------------------------
+   A tab an AI agent or script opened (Settings ▸ Agents & automation): a
+   small robot over the favicon's corner — in every layout, the rail
+   included — and a dashed rim, so the owner always sees what is
+   agent-driven. Drawn by the chrome from the backend's tab state; nothing a
+   page does can show, hide or imitate it. */
+.tab-agent {
+  display: none;
+}
+.tab.agent .tab-agent {
+  position: absolute;
+  left: calc(var(--row-pad-x) + var(--icon-size) - 7px);
+  top: calc(50% - 1px);
+  display: grid;
+  place-items: center;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-text);
+  box-shadow: 0 0 0 1.5px var(--surface);
+  pointer-events: auto;
+}
+.tab.agent .tab-agent svg.icon {
+  width: 8px;
+  height: 8px;
+}
+.tab.agent {
+  outline: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -1px;
+}

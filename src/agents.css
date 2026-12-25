@@ -1,0 +1,88 @@
+/* Settings ▸ Agents & automation (agents_settings.js). Tokens from
+   theme.css; rows line up with the web-app and site rows. */
+
+.agents-status {
+  color: var(--text);
+}
+.agents-status.bad {
+  color: var(--danger);
+}
+
+/* A setup line: what it is for · the command (selectable) · Copy. */
+.setup-row {
+  display: grid;
+  grid-template-columns: 9.5em minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-15) 0;
+}
+.setup-name {
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+}
+.setup-cmd {
+  overflow: hidden;
+  padding: var(--space-1) var(--space-25);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  font: var(--text-sm) / 1.5 var(--font-mono);
+  white-space: pre;
+  text-overflow: ellipsis;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Connected clients / always-allowed programs. */
+.agent-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+.agent-row:last-child {
+  border-bottom: 0;
+}
+.agent-text {
+  min-width: 0;
+}
+.agent-name {
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium, 500);
+}
+.agent-meta {
+  overflow: hidden;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* Recent activity: time · who / what · address. */
+.agents-log {
+  max-height: 320px;
+  overflow-y: auto;
+  padding: var(--space-1) 0 var(--space-2);
+}
+.agent-log-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  gap: var(--space-3);
+  padding: var(--space-05) 0;
+  font-size: var(--text-sm);
+}
+.agent-log-time {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.agent-log-row.failed .agent-log-what {
+  color: var(--danger);
+}
+.agent-log-url {
+  overflow: hidden;
+  color: var(--text-dim);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-feature-settings: var(--features-url);
+}

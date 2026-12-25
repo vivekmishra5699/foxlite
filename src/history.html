@@ -4,86 +4,145 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>History</title>
+    <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="theme.css" />
     <link rel="stylesheet" href="pages.css" />
     <style>
       .head {
         display: flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 16px;
-        margin-bottom: 20px;
+        gap: var(--space-2);
+        margin-bottom: var(--space-4);
       }
       .head h1 {
+        flex: 1;
         margin: 0;
       }
-      #search {
-        flex: 1;
-        max-width: 320px;
-        height: 36px;
+      /* Search field: a capsule with its glyph inside. */
+      .search-box {
+        position: relative;
+        display: flex;
+        align-items: center;
+        flex: 0 1 300px;
         min-width: 0;
       }
-      .day {
-        font-size: 12px;
-        font-weight: 600;
+      .search-box svg.icon {
+        position: absolute;
+        left: var(--space-3);
         color: var(--text-dim);
-        text-transform: uppercase;
-        letter-spacing: 0.4px;
-        margin: 22px 4px 8px;
+        pointer-events: none;
       }
+      #search {
+        width: 100%;
+        min-width: 0;
+        padding-left: 36px;
+      }
+      #clear-range {
+        flex: none;
+        min-width: 0;
+      }
+      /* Day heading, aligned with the rows' favicons. */
+      .day {
+        margin: var(--space-6) var(--space-3) var(--space-1);
+        font-size: var(--text-md);
+        font-weight: var(--weight-strong);
+        color: var(--text);
+      }
+      .day:first-child {
+        margin-top: var(--space-2);
+      }
+      /* A visit: a capsule row that lights up under the pointer. */
       .item {
         display: flex;
         align-items: center;
-        gap: 12px;
-        padding: 9px 12px;
-        border-radius: var(--radius-sm);
-        cursor: pointer;
-        text-decoration: none;
+        gap: var(--space-3);
+        height: var(--h-xl);
+        padding: 0 var(--space-1) 0 var(--space-3);
+        border-radius: var(--radius-pill);
         color: inherit;
+        font-size: var(--text-md);
+        text-decoration: none;
+        cursor: default;
+        transition: background-color var(--dur-fast) var(--ease-out);
       }
       .item:hover {
         background: var(--bg-hover);
       }
+      .item:active {
+        background: var(--bg-active);
+      }
+      .item:focus-visible {
+        outline-offset: -2px;
+      }
       .item .fav {
-        width: 18px;
-        height: 18px;
         flex: none;
         display: grid;
         place-items: center;
+        width: var(--icon-size);
+        height: var(--icon-size);
+        border-radius: var(--radius-xs);
+        overflow: hidden;
         color: var(--text-dim);
       }
-      .item .fav img,
-      .item .fav svg {
-        width: 18px;
-        height: 18px;
-      }
-      .more {
-        height: 1px;
+      .item .fav img {
+        width: var(--icon-size);
+        height: var(--icon-size);
       }
       .item .t {
         flex: 1;
         min-width: 0;
-        white-space: nowrap;
         overflow: hidden;
+        white-space: nowrap;
         text-overflow: ellipsis;
+        font-weight: var(--weight-medium);
       }
       .item .u {
-        color: var(--text-dim);
-        font-size: 12px;
         max-width: 38%;
-        white-space: nowrap;
         overflow: hidden;
+        white-space: nowrap;
         text-overflow: ellipsis;
+        font-size: var(--text-sm);
+        font-feature-settings: var(--features-url);
+        color: var(--text-dim);
       }
       .item .time {
-        color: var(--text-dim);
-        font-size: 12px;
         flex: none;
+        min-width: 64px;
+        text-align: right;
+        font-size: var(--text-sm);
+        font-variant-numeric: tabular-nums;
+        color: var(--text-dim);
+      }
+      /* Remove one visit: shown on hover / keyboard focus. */
+      .item .del {
+        flex: none;
+        width: var(--h-md);
+        height: var(--h-md);
+        padding: 0;
+        border: 0;
+        border-radius: var(--radius-pill);
+        box-shadow: none;
+        background: transparent;
+        color: var(--text-dim);
+        opacity: 0;
+        transition: opacity var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+      }
+      .item:hover .del,
+      .item:focus-within .del,
+      .item .del:focus-visible {
+        opacity: 1;
+      }
+      .item .del:hover {
+        background: var(--bg-active);
+        color: var(--text);
+      }
+      .more {
+        height: 1px;
       }
       .empty {
-        color: var(--text-dim);
-        text-align: center;
         padding: 60px 0;
+        text-align: center;
+        color: var(--text-dim);
       }
     </style>
     <script type="module" src="history.js"></script>
@@ -92,8 +151,17 @@
     <div class="wrap">
       <div class="head">
         <h1>History</h1>
-        <input id="search" type="text" placeholder="Search history" autocomplete="off" />
-        <button id="clear" class="danger">Clear history</button>
+        <label class="search-box">
+          <i data-icon="search"></i>
+          <input id="search" type="text" placeholder="Search history" autocomplete="off" spellcheck="false" />
+        </label>
+        <select id="clear-range" title="Clear history">
+          <option value="" selected disabled>Clear…</option>
+          <option value="hour">The last hour</option>
+          <option value="day">The last 24 hours</option>
+          <option value="week">The last 7 days</option>
+          <option value="all">All history</option>
+        </select>
       </div>
       <div id="list"></div>
     </div>

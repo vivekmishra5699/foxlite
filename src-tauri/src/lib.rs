@@ -3,7 +3,8 @@
 //! One window hosts two kinds of webviews:
 //!   - "chrome": our HTML/CSS/JS UI (tab bar + toolbar + bookmarks bar) on top
 //!   - "tab-{id}": one per open tab. Holds either a bundled internal page
-//!     (home/settings/history) or real web content below the chrome.
+//!     (home/settings/history) or real web content below the chrome
+//!     ("agent-{id}" for an agent's tab: no IPC at all — `state::label_for`).
 //!
 //! The Rust side owns tab state and positions the webviews; the chrome talks to
 //! it over IPC commands and receives `state` / `chrome-data` events.
@@ -19,52 +20,150 @@ macro_rules! dbg_log {
 }
 pub(crate) use dbg_log;
 
+mod agent;
+mod bangs;
 mod blocklist;
+mod bookmarks;
+mod cli;
 mod commands;
+mod downloads;
+mod groups;
+mod https_first;
+mod import;
+mod incoming;
 mod layout;
 mod menu;
 mod native;
+mod native_privacy;
+mod native_split;
+mod panes;
+mod privacy;
 #[cfg(debug_assertions)]
 mod selftest;
+#[cfg(debug_assertions)]
+mod selftest_privacy;
+mod shortcuts;
+mod sites;
+mod split;
 mod state;
 mod store;
+mod strip;
 mod tabs;
+mod toolbar;
+mod translate;
+mod update;
 mod url_util;
 mod watchdog;
+mod webapp;
+mod windows;
 
 use std::sync::Mutex;
 use std::time::Duration;
 
-use tauri::{
-    webview::WebviewBuilder, AppHandle, LogicalPosition, Manager, RunEvent, WebviewUrl, Window,
-};
+use tauri::{AppHandle, Manager, RunEvent};
 
 use state::BrowserState;
 
 /// How often the memory saver checks for idle background tabs.
 const DISCARD_TICK: Duration = Duration::from_secs(30);
 
+/// The app's commands, for the chrome and the owner's tabs only
+/// (`state::may_invoke`). Tauri lets any webview on a local origin call
+/// them (capabilities gate only plugin commands here), so a webview that
+/// isn't ours to trust — an agent's tab, a pop-up — is refused here even if
+/// it ever showed one of Foxlite's pages.
+fn guarded<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if !state::may_invoke(invoke.message.webview_ref().label()) {
+            dbg_log!(
+                "refused {} from webview {}",
+                invoke.message.command(),
+                invoke.message.webview_ref().label()
+            );
+            invoke.resolver.reject("not allowed from this page");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // `foxlite mcp` / `foxlite ctl`: command-line clients of a running
+    // Foxlite's control socket (`cli/`). Handled first, before anything
+    // else — no Tauri, no window, no WebKit: the process stays a plain
+    // command-line program and exits here.
+    if let Some(code) = cli::maybe_run() {
+        std::process::exit(code);
+    }
+    // Started in the background by an agent client (`open -g -j … --args
+    // --background`): no window comes to the front.
+    if std::env::args().skip(1).any(|a| a == "--background") {
+        agent::BACKGROUND_LAUNCH.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    // Self-tests (debug builds): an unknown one, or one on the real profile,
+    // exits here — before any window, store or web app.
+    #[cfg(debug_assertions)]
+    selftest::preflight();
+    // An installed web app (`webapp`)? Then this process runs as that app —
+    // refreshed first from a changed Foxlite, which may restart it.
+    webapp::boot();
     tauri::Builder::default()
         .manage(Mutex::new(BrowserState::new()))
         .menu(menu::build)
         .on_menu_event(|app, event| menu::handle(app, event.id().as_ref()))
         .register_uri_scheme_protocol("wallpaper", wallpaper_protocol)
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(guarded(tauri::generate_handler![
             commands::navigate,
+            commands::focus_page,
+            commands::show_tab_menu,
+            commands::show_address_menu,
+            commands::paste_and_go,
+            commands::new_window,
+            commands::get_downloads,
+            commands::cancel_download,
+            commands::retry_download,
+            commands::remove_download,
+            commands::clear_downloads,
+            commands::open_download,
+            commands::reveal_download,
+            commands::open_downloads_folder,
+            commands::choose_download_dir,
+            commands::show_site_menu,
+            commands::get_sites,
+            commands::set_site_permission,
+            commands::forget_site,
+            commands::tear_off_tab,
+            commands::toggle_split,
+            commands::set_chrome_style,
+            commands::drop_tab,
+            commands::drop_group,
+            commands::tear_off_group,
+            commands::toggle_group_collapsed,
+            commands::show_group_menu,
+            commands::rename_group,
+            commands::toggle_pinned,
+            commands::toggle_muted,
             commands::suggest,
             commands::suggestions,
             commands::switcher_pick,
             commands::switcher_cancel,
             commands::set_chrome_overlay,
             commands::toggle_vertical_tabs,
+            commands::set_layout,
+            commands::toggle_toolbar,
+            commands::toggle_sidebar_collapsed,
+            commands::set_chrome_reveal,
+            commands::set_chrome_toast,
+            commands::go_home,
+            commands::menu_action,
             commands::new_tab,
             commands::new_incognito_tab,
             commands::open_url_new_tab,
             commands::close_tab,
             commands::select_tab,
-            commands::move_tab,
             commands::reopen_closed_tab,
             commands::go_back,
             commands::go_forward,
@@ -88,7 +187,6 @@ pub fn run() {
             commands::set_chrome_height,
             commands::memory_report,
             commands::free_memory,
-            commands::get_home_data,
             commands::get_settings,
             commands::set_settings,
             commands::blocker_status,
@@ -97,24 +195,80 @@ pub fn run() {
             commands::set_wallpaper,
             commands::toggle_bookmarks_bar,
             commands::add_bookmark,
-            commands::get_bookmarks,
-            commands::remove_bookmark,
+            commands::get_bookmark_tree,
+            commands::add_bookmark_folder,
+            commands::edit_bookmark,
+            commands::delete_bookmark,
+            commands::rename_bookmark_folder,
+            commands::delete_bookmark_folder,
+            commands::move_bookmark,
+            commands::move_bookmark_folder,
+            commands::show_bookmark_folder,
+            commands::show_bookmark_menu,
+            commands::export_bookmarks,
+            commands::import_sources,
+            commands::import_browser_data,
             commands::bookmark_current,
             commands::get_history,
             commands::clear_history,
-        ])
+            commands::delete_history_entry,
+            commands::clear_history_range,
+            incoming::default_browser_status,
+            incoming::make_default_browser,
+            shortcuts::get_shortcuts,
+            shortcuts::set_shortcut,
+            shortcuts::reset_shortcuts,
+            shortcuts::capture_shortcut,
+            translate::translate_info,
+            update::update_status,
+            update::check_for_updates,
+            update::download_update,
+            update::open_update_page,
+            bangs::list_bangs,
+            privacy::privacy_status,
+            webapp::install::webapp_list,
+            webapp::install::webapp_open,
+            webapp::install::webapp_uninstall,
+            agent::agent_status,
+            agent::agent_stop_all,
+            agent::agent_disconnect,
+            agent::agent_forget,
+            agent::agent_copy,
+            agent::agent_install_cli,
+        ]))
         .setup(|app| {
             let handle = app.handle().clone();
-            let (startup, session, session_active, opaque, dark) = init_services(&handle);
-            let window = build_window(&handle, opaque, dark)?;
-            add_chrome(&handle, &window, opaque, dark)?;
-            open_first_tabs(&handle, &startup, session, session_active);
+            let (startup, session, look) = init_services(&handle);
+            handle.manage(Mutex::new(look));
+            // HTTPS-first hooks, tracking prevention, the quit hook (clear on
+            // exit) — before the first page loads.
+            privacy::init(&handle);
+            if webapp::active() {
+                // An installed web app: its one window, where it was.
+                webapp::open_window(&handle, session);
+            } else {
+                windows::open_startup_windows(&handle, &startup, session);
+            }
+            // Saved shortcuts onto the menu, "Translate Page" into the page
+            // menu; then links other apps sent while we were starting.
+            shortcuts::init(&handle);
+            translate::init(&handle);
+            // View ▸ layout radio items: the menu bar was built before the
+            // settings were loaded.
+            menu::sync_layout(&handle);
+            incoming::startup_done(&handle);
             start_background_work(&handle);
-            watch_window(&handle, &window);
+            // Agent control: the socket, when the owner turned it on.
+            agent::init(&handle);
             // ⌃⇥ / ⌃⇧⇥ / Esc / ⌃-release for the MRU tab switcher, whichever
-            // webview has focus.
-            let key_handle = handle.clone();
-            native::install_key_monitor(Box::new(move |action| tabs::on_key(&key_handle, action)));
+            // webview has focus. (A web app has no tabs to switch: its page
+            // keeps those keys.)
+            if !webapp::active() {
+                let key_handle = handle.clone();
+                native::install_key_monitor(Box::new(move |action| {
+                    tabs::on_key(&key_handle, action)
+                }));
+            }
             #[cfg(debug_assertions)]
             selftest::maybe_start(&handle);
             Ok(())
@@ -122,6 +276,22 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Foxlite")
         .run(|app, event| {
+            // Links / HTML files from other apps (Foxlite as the browser).
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Opened { urls } = &event {
+                incoming::opened(app, urls.clone());
+            }
+            // "Clear when Foxlite quits" with WebKit data to clear: quit
+            // through AppKit instead, which waits for it (see `privacy.rs`).
+            if let RunEvent::ExitRequested { api, .. } = &event {
+                if privacy::exit_requested(app) {
+                    api.prevent_exit();
+                    return;
+                }
+            }
+            if matches!(event, RunEvent::Exit) {
+                privacy::on_exit(app);
+            }
             // Make sure the last few seconds of history/session hit the disk.
             if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
                 store::flush(app);
@@ -162,24 +332,30 @@ fn wallpaper_protocol(
 
 /// Load persisted data and register the managed services (store, saver +
 /// memory-saver tick, layout cache, ad blocker). Returns what the rest of
-/// setup needs: (startup mode, session, session_active, opaque?, dark?).
-fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionTab>, usize, bool, bool) {
+/// setup needs: (startup mode, last session's windows, window look).
+fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionWindow>, windows::Look) {
     let (store, migrated) = store::load(handle);
     let startup = store.settings.startup.clone();
     let session = store.session.clone();
-    let session_active = store.session_active;
     // Frosted glass is a macOS vibrancy feature; elsewhere the window is a
     // plain opaque frame (a transparent window without a blur would just show
     // the desktop through the chrome).
-    let opaque = !cfg!(target_os = "macos")
-        || store.settings.reduce_transparency
-        || native::system_reduce_transparency();
-    let dark = store.settings.theme != "light";
-    handle
-        .state::<Mutex<BrowserState>>()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .vertical_tabs = store.settings.vertical_tabs;
+    let opaque = windows::reduce_transparency(&store.settings);
+    // "system" resolved against macOS's appearance now; the chrome reports
+    // later flips (`windows::set_frame_dark`).
+    let dark = windows::theme_dark(&store.settings.theme);
+    {
+        let prefs = layout::Prefs::of(&store.settings);
+        let mut state = handle
+            .state::<Mutex<BrowserState>>()
+            .inner()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.layout = prefs;
+        if prefs.layout == layout::Layout::Compact {
+            state.strip_layout = prefs.layout;
+        }
+    }
     handle.manage(Mutex::new(store));
 
     // One housekeeping thread: debounced saves + the 30 s tick that runs the
@@ -189,6 +365,7 @@ fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionTab>, usize, 
         handle,
         Some((DISCARD_TICK, |h: &AppHandle| {
             watchdog::tick(h);
+            update::tick(h);
             let inner = h.clone();
             let _ = h.run_on_main_thread(move || tabs::discard_idle(&inner));
         })),
@@ -197,90 +374,77 @@ fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionTab>, usize, 
         store::touch(handle, store::Dirty::Settings);
     }
     layout::init(handle);
+    downloads::init(handle);
+    tabs::install_find_hook(handle);
 
     // Ad/tracker rules (EasyList & co.): loaded from WebKit's compiled-list
     // cache when this build's rule set was compiled before, otherwise
     // compiled once (async, a few seconds).
     native::blocker_init(handle, blocklist::rule_set(), tabs::on_blocker_ready);
 
-    (startup, session, session_active, opaque, dark)
+    (startup, session, windows::Look { opaque, dark })
 }
 
-/// Overlay title bar: the webview fills the whole window (no native title bar
-/// stealing height); the traffic lights float over our tab bar, Arc/Helium-
-/// style. By default the window is transparent with a macOS vibrancy
-/// material, so the chrome strip and the margins around the floating page
-/// become frosted glass (the Zen look). With "reduce transparency" (our
-/// setting or the OS accessibility preference) the window is a plain opaque
-/// frame — no continuous blur/compositing work.
-fn build_window(handle: &AppHandle, opaque: bool, dark: bool) -> tauri::Result<Window> {
-    #[allow(unused_mut)]
-    let mut b = tauri::window::WindowBuilder::new(handle, "main")
-        .title("Foxlite")
-        .inner_size(1200.0, 800.0)
-        .min_inner_size(480.0, 320.0);
-    #[cfg(target_os = "macos")]
-    {
-        b = b
-            .title_bar_style(tauri::TitleBarStyle::Overlay)
-            .hidden_title(true);
-        if !opaque {
-            use tauri::window::{Effect, EffectState, EffectsBuilder};
-            b = b.transparent(true).effects(
-                EffectsBuilder::new()
-                    .effect(Effect::HudWindow)
-                    .state(EffectState::Active)
-                    .build(),
-            );
-        }
-    }
-    if opaque {
-        b = b.background_color(tabs::frame_color(dark));
-    }
-    b.build()
-}
-
-/// Chrome UI across the top. Disable Tauri's native drag-drop handler so HTML5
-/// drop events fire in the chrome (lets you drag a link from a page onto the
-/// tab bar to open it in a new tab).
-fn add_chrome(handle: &AppHandle, window: &Window, opaque: bool, dark: bool) -> tauri::Result<()> {
-    let (w, h) = layout::window_size(window).unwrap_or((1200.0, 800.0));
-    let chrome_pos = LogicalPosition::new(0.0, 0.0);
-    let (chrome_size, _, _) = layout::frames(&state::lock(handle), w, h);
-    // The chrome learns the platform (traffic-light inset, shortcut glyphs)
-    // and whether it runs opaque from the query string.
-    let query = format!(
-        "index.html?os={}{}",
-        std::env::consts::OS,
-        if opaque { "&opaque=1" } else { "" }
+/// Wire WebKit's page-level callbacks (see `native::install_page_hooks`) to
+/// the tab controller. Both callbacks arrive inside a WebKit delegate callout,
+/// so the real work is deferred to the next run-loop turn.
+pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
+    let Some(chrome) = handle.get_webview(chrome) else {
+        return;
+    };
+    let link_app = handle.clone();
+    let close_app = handle.clone();
+    let perm_app = handle.clone();
+    let remember_app = handle.clone();
+    let closed_app = handle.clone();
+    let cancel_app = handle.clone();
+    let elsewhere_app = handle.clone();
+    let reveal_app = handle.clone();
+    let split_app = handle.clone();
+    // Split view: the divider and "a click in a pane focuses it".
+    split::install(handle, &chrome);
+    native::install_page_hooks(
+        &chrome,
+        native::PageHooks {
+            open_link: Box::new(move |label, url, foreground| {
+                let Ok(url) = url::Url::parse(&url) else {
+                    return;
+                };
+                let label = label.to_string();
+                tabs::defer_main(&link_app, move |app| {
+                    tabs::open_link_from(app, &label, url, foreground)
+                });
+            }),
+            close_window: Box::new(move |ns_window| {
+                tabs::close_popup_window(&close_app, ns_window)
+            }),
+            permission: Box::new(move |label, host, what, private| {
+                sites::saved_permission(&perm_app, label, host, what, private)
+            }),
+            remember_permission: Box::new(move |label, host, what, allowed, private| {
+                sites::remember_permission(&remember_app, label, host, what, allowed, private)
+            }),
+            close_tab: Box::new(move |label| tabs::page_closed(&closed_app, label)),
+            close_cancelled: Box::new(move |label| tabs::close_cancelled(&cancel_app, label)),
+            open_link_elsewhere: Box::new(move |label, url, private| {
+                let Ok(url) = url::Url::parse(&url) else {
+                    return;
+                };
+                let label = label.to_string();
+                tabs::defer_main(&elsewhere_app, move |app| {
+                    tabs::open_link_elsewhere(app, &label, url, private)
+                });
+            }),
+            reveal_tab: Box::new(move |label| tabs::reveal(&reveal_app, label)),
+            open_link_split: Box::new(move |label, url| {
+                let Ok(url) = url::Url::parse(&url) else {
+                    return;
+                };
+                let label = label.to_string();
+                tabs::defer_main(&split_app, move |app| split::open_link(app, &label, url));
+            }),
+        },
     );
-    let mut builder =
-        WebviewBuilder::new("chrome", WebviewUrl::App(query.into())).disable_drag_drop_handler();
-    if opaque {
-        builder = builder.background_color(tabs::frame_color(dark));
-    } else {
-        // Transparent so the window's vibrancy shows through the chrome
-        // (frosted-glass tab bar + toolbar); translucent under-page tint.
-        builder = builder.transparent(true).background_color(tabs::FRAME_TINT);
-    }
-    window.add_child(builder, chrome_pos, chrome_size)?;
-    layout::note_created(handle, "chrome", chrome_pos, chrome_size);
-    Ok(())
-}
-
-/// First tab(s): restore the last session (lazily — only the active tab
-/// loads) or open the bundled home page.
-fn open_first_tabs(
-    handle: &AppHandle,
-    startup: &str,
-    session: Vec<store::SessionTab>,
-    active: usize,
-) {
-    if startup == "restore" && !session.is_empty() {
-        tabs::open_restored(handle, session, active);
-    } else {
-        tabs::open_home(handle, false);
-    }
 }
 
 /// Platform fallbacks that need a timer. On macOS the address bar is
@@ -302,17 +466,4 @@ fn start_background_work(handle: &AppHandle) {
             .ok();
     }
     let _ = handle;
-}
-
-/// Keep the layout correct as the window resizes; drop the ⌃⇥ switcher if
-/// the window loses focus while it is open (the ⌃ release would go elsewhere).
-fn watch_window(handle: &AppHandle, window: &Window) {
-    let h = handle.clone();
-    window.on_window_event(move |event| match event {
-        tauri::WindowEvent::Resized(_) => layout::relayout(&h),
-        tauri::WindowEvent::Focused(false) => {
-            tabs::switcher_cancel(&h);
-        }
-        _ => {}
-    });
 }

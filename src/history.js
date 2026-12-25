@@ -6,10 +6,13 @@
 // from the app's own cache (what the sites themselves reported).
 
 import { applyAppearance } from "./appearance.js";
+import { icon, paintIcons } from "./icons.js";
 import { invoke } from "./ipc.js";
 import { debounce, hostOf, paintFavicon } from "./util.js";
 
 const PAGE = 150;
+const DEL_ICON = icon("x");
+paintIcons(); // the search field's glyph
 
 const listEl = document.getElementById("list");
 const searchEl = document.getElementById("search");
@@ -62,16 +65,39 @@ function row(e, favicons) {
   time.className = "time";
   time.textContent = timeFmt.format(new Date(e.ts * 1000));
 
-  a.append(fav, t, u, time);
+  // Remove this visit.
+  const del = document.createElement("button");
+  del.className = "del";
+  del.title = "Remove from history";
+  del.setAttribute("aria-label", "Remove from history");
+  del.innerHTML = DEL_ICON;
+  del.dataset.ts = e.ts;
+
+  a.append(fav, t, u, time, del);
   return a;
 }
 
 // Navigation is delegated: one listener for every row.
-listEl.addEventListener("click", (ev) => {
-  const url = ev.target.closest(".item")?.dataset.url;
+listEl.addEventListener("click", async (ev) => {
+  const item = ev.target.closest(".item");
+  const url = item?.dataset.url;
   if (!url) return;
   ev.preventDefault();
-  invoke("navigate", { input: url });
+  const del = ev.target.closest(".del");
+  if (del) {
+    await invoke("delete_history_entry", { url, ts: parseInt(del.dataset.ts, 10) });
+    // Drop the row (and its day heading if it was the last one under it).
+    const prev = item.previousElementSibling;
+    const next = item.nextElementSibling;
+    item.remove();
+    shown -= 1;
+    total -= 1;
+    if (prev?.classList.contains("day") && (!next || next.classList.contains("day"))) prev.remove();
+    return;
+  }
+  // ⌘-click: new tab, like a link.
+  if (ev.metaKey) invoke("open_url_new_tab", { url });
+  else invoke("navigate", { input: url });
 });
 
 const observer = new IntersectionObserver((entries) => {
@@ -136,8 +162,18 @@ function reset(q = "") {
 
 searchEl.addEventListener("input", debounce((e) => reset(e.target.value.trim()), 120));
 
-document.getElementById("clear").addEventListener("click", async () => {
-  await invoke("clear_history");
+const rangeEl = document.getElementById("clear-range");
+rangeEl.addEventListener("change", async () => {
+  const range = rangeEl.value;
+  rangeEl.selectedIndex = 0;
+  const what = {
+    hour: "the last hour of",
+    day: "the last 24 hours of",
+    week: "the last 7 days of",
+    all: "all",
+  }[range];
+  if (!what || !confirm(`Clear ${what} your browsing history? This can't be undone.`)) return;
+  await invoke("clear_history_range", { range });
   reset(query);
 });
 

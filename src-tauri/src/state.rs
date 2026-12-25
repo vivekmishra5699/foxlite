@@ -7,7 +7,8 @@ use std::time::Instant;
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
-/// One open tab. The page itself lives in a Tauri webview labelled `tab-{id}`;
+/// One open tab. The page itself lives in a Tauri webview labelled `tab-{id}`
+/// (`agent-{id}` for an agent's tab — see [`label_for`]);
 /// this is just the metadata the chrome UI needs to render. An empty `url`
 /// means the tab is showing an internal page (home/settings/history), in which
 /// case the address bar stays blank like a real browser.
@@ -31,13 +32,66 @@ pub struct Tab {
     /// Native back/forward availability (drives the toolbar button state).
     pub can_back: bool,
     pub can_forward: bool,
+    /// Pinned: kept at the start of the strip as an icon-only tab, restored
+    /// with the session.
+    pub pinned: bool,
+    /// Load progress 0…1 while `loading` (drives the address-bar bar).
+    pub progress: f64,
+    /// Connection: "secure" (https, all content secure), "mixed" (https with
+    /// insecure content), "insecure" (http), "" (internal page / unknown).
+    pub security: &'static str,
+    /// Playing sound right now / muted by the user.
+    pub audible: bool,
+    pub muted: bool,
     /// When this tab last stopped being the active tab (or was created). Used to
     /// decide when to discard. Not sent to the UI.
     #[serde(skip)]
     pub last_active: Option<Instant>,
+    /// The tab whose link opened this one (⌘-click), so a run of links
+    /// opened from one page lines up to its right in click order. Not sent
+    /// to the UI.
+    #[serde(skip)]
+    pub opener: Option<usize>,
+    /// The tab group (`WinState::groups`) this tab belongs to, if any.
+    pub group: Option<u64>,
+    /// Opened by an AI agent / script through agent control (`agent/`):
+    /// the strip shows a badge with its name, and it lives by the agent
+    /// rules (no history, not in the session, background only).
+    pub agent: Option<AgentMark>,
+    /// An agent's viewport size (`set_viewport`), applied while the tab is
+    /// hidden (`layout.rs`). Not sent to the UI.
+    #[serde(skip)]
+    pub viewport: Option<(f64, f64)>,
+}
+
+/// Who opened an agent tab, and how it is kept apart from the owner.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AgentMark {
+    /// The client's display name — from the system (its executable or code
+    /// signature), never from what it says.
+    pub name: String,
+    /// The client's identity key (`agent::procinfo::Identity::key`). Not
+    /// sent to the UI.
+    #[serde(skip)]
+    pub client: String,
+    /// Its own temporary data store (not the owner's cookies and logins).
+    #[serde(skip)]
+    pub own_store: bool,
 }
 
 impl Tab {
+    /// Does the page live in a temporary data store of its own (a private
+    /// tab, or an agent tab not using the owner's session)?
+    pub fn ephemeral(&self) -> bool {
+        self.incognito || self.agent.as_ref().is_some_and(|a| a.own_store)
+    }
+
+    /// Does what this tab visits belong in the owner's history, session,
+    /// favicon cache and site settings? Not for private or agent tabs.
+    pub fn owners(&self) -> bool {
+        !self.incognito && self.agent.is_none()
+    }
+
     /// Label of the webview hosting this tab's page.
     pub fn label(&self) -> String {
         label_for(self.id)
@@ -49,9 +103,50 @@ impl Tab {
     }
 }
 
-/// Webview label for a tab id.
+/// Tab ids that are agent tabs (`AgentMark`), registered before their
+/// webview is built and never removed (ids are never reused; a handful per
+/// run). Their webviews are labelled `agent-{id}`: outside every capability
+/// (`tab-*`, `chrome*`), so Tauri's ACL refuses them every plugin command,
+/// and `lib.rs`'s invoke guard refuses them the app's own — even if such a
+/// tab ever showed one of Foxlite's pages.
+static AGENT_IDS: Mutex<std::collections::BTreeSet<usize>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Make tab `id`'s webview an agent tab's (`agent-{id}`). Before it is
+/// built.
+pub fn mark_agent_id(id: usize) {
+    AGENT_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id);
+}
+
+/// Label prefix of agent tabs' webviews.
+pub const AGENT_LABEL_PREFIX: &str = "agent-";
+
+/// Webview label for a tab id: `tab-{id}`, or `agent-{id}` for an agent's.
 pub fn label_for(id: usize) -> String {
-    format!("tab-{id}")
+    let agent = AGENT_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&id);
+    if agent {
+        format!("{AGENT_LABEL_PREFIX}{id}")
+    } else {
+        format!("tab-{id}")
+    }
+}
+
+/// Is `label` a tab's webview (the owner's or an agent's)?
+pub fn is_tab_label(label: &str) -> bool {
+    label.starts_with("tab-") || label.starts_with(AGENT_LABEL_PREFIX)
+}
+
+/// May the webview `label` call the app's commands? The chrome and the
+/// owner's tabs (where only Foxlite's own pages pass Tauri's local-origin
+/// check) — never an agent's tab or a pop-up window.
+pub fn may_invoke(label: &str) -> bool {
+    label == MAIN_CHROME || label.starts_with("chrome-") || label.starts_with("tab-")
 }
 
 /// A closed tab remembered for "Reopen Closed Tab" (⌘⇧T).
@@ -59,11 +154,41 @@ pub fn label_for(id: usize) -> String {
 pub struct ClosedTab {
     pub url: String,
     pub page: String,
+    /// Its tab group: it goes back into it if the group is still open.
+    pub group: Option<u64>,
 }
 
-/// Default on-screen chrome height (tab bar 40 + toolbar 48). The chrome UI
-/// measures its real height and reports it via `set_chrome_height`.
-pub const DEFAULT_CHROME_HEIGHT: f64 = 88.0;
+/// Split view: two tabs of one window shown side by side. `left` / `right`
+/// are tab ids — adjacent in the strip, left first — and `ratio` is the
+/// left pane's share of the page area. The pair is one unit in the strip;
+/// it is on screen while either tab is the active one, and the active tab
+/// is the *focused* pane (the address bar, find, zoom, ⌘R… act on it).
+/// Pure operations and invariants: `strip.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Split {
+    pub left: usize,
+    pub right: usize,
+    pub ratio: f64,
+}
+
+/// A named, coloured tab group. Its tabs (`Tab::group`) are contiguous in
+/// the strip, after the pinned tabs (`strip.rs`). Ids are unique across
+/// windows, so a group keeps its id when it moves to another window.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Group {
+    pub id: u64,
+    pub name: String,
+    /// One of `strip::GROUP_COLORS` (a `--group-<colour>` token in theme.css).
+    pub color: String,
+    /// Collapsed to its chip: its tabs are hidden in the strip (they keep
+    /// running, and the memory saver treats them like any background tab).
+    pub collapsed: bool,
+}
+
+/// Default on-screen chrome height (tab bar 32 + toolbar 40, `--tabbar-h` +
+/// `--toolbar-h` in styles.css). The chrome UI measures its real height and
+/// reports it via `set_chrome_height`.
+pub const DEFAULT_CHROME_HEIGHT: f64 = 72.0;
 
 /// How many closed tabs to remember for reopening.
 const CLOSED_CAP: usize = 20;
@@ -88,35 +213,75 @@ impl Switcher {
 /// Largest "View Source" capture we keep in memory (bytes).
 pub const SOURCE_CAP: usize = 8 * 1024 * 1024;
 
-#[derive(Default)]
-pub struct BrowserState {
+/// One browser window: its tabs and the per-window UI state.
+#[derive(Default, Clone)]
+pub struct WinState {
+    /// Tauri window label ("main", "win-1", …).
+    pub label: String,
+    /// Label of this window's chrome webview ("chrome", "chrome-1", …).
+    pub chrome: String,
     pub tabs: Vec<Tab>,
     pub active: usize,
     /// Live chrome height in logical px, reported by the chrome UI.
     pub chrome_height: f64,
-    /// Most-recently-closed last.
-    pub recently_closed: Vec<ClosedTab>,
-    /// (url, html) captured for the next "View Source" page to display.
-    pub pending_source: Option<(String, String)>,
     /// Tab ids by most recent activation (front = current tab). Tabs that
     /// were never active (lazily restored session tabs) aren't in here.
     pub mru: Vec<usize>,
     /// Open ⌃⇥ switcher, if any.
     pub switcher: Option<Switcher>,
-    /// Tabs live in a left sidebar (mirrors `Settings::vertical_tabs`).
-    pub vertical_tabs: bool,
     /// While the chrome shows a dropdown that must reach over the page, the
     /// (width, height) the chrome webview has to grow to (logical px).
     pub dropdown_overlay: Option<(f64, f64)>,
-    next_id: usize,
+    /// Where the window is (kept current on move/resize; saved with the
+    /// session so it reopens in the same place).
+    pub frame: Option<crate::store::WindowFrame>,
+    /// An installed web app's window (`webapp`): a slim title bar over the
+    /// page, edge to edge, no tabs.
+    pub app_mode: bool,
+    /// In native macOS full screen (the traffic lights are hidden there).
+    pub fullscreen: bool,
+    /// Chrome the layout tucks away (zen, the collapsed sidebar) is shown
+    /// as a floating overlay right now (`layout::set_reveal`).
+    pub reveal: bool,
+    /// Zen's notice box (width, height) over the page while the chrome is
+    /// hidden (`layout::set_toast`).
+    pub toast: Option<(f64, f64)>,
+    /// Split-view pairs (any number; the active tab's pair is on screen).
+    pub splits: Vec<Split>,
+    /// Tab groups, in no particular order (the strip order is the tabs').
+    pub groups: Vec<Group>,
 }
+
+/// Everything about the open windows and tabs.
+#[derive(Default)]
+pub struct BrowserState {
+    /// Browser windows, in creation order.
+    pub windows: Vec<WinState>,
+    /// The browser window the user last focused — menu commands act on it.
+    pub focused: String,
+    /// Most-recently-closed last.
+    pub recently_closed: Vec<ClosedTab>,
+    /// (url, html) captured for the next "View Source" page to display.
+    pub pending_source: Option<(String, String)>,
+    /// The chrome's layout (mirrors `Settings::layout` / `zen_from` /
+    /// `sidebar_collapsed`).
+    pub layout: crate::layout::Prefs,
+    /// The strip layout (standard / compact) last used — where ⇧⌘S goes back
+    /// to from the sidebar.
+    pub strip_layout: crate::layout::Layout,
+    next_id: usize,
+    next_window: usize,
+    next_group: u64,
+}
+
+/// Label of the first window and its chrome (kept from the single-window
+/// days: capabilities and older code know them).
+pub const MAIN_WINDOW: &str = "main";
+pub const MAIN_CHROME: &str = "chrome";
 
 impl BrowserState {
     pub fn new() -> Self {
-        Self {
-            chrome_height: DEFAULT_CHROME_HEIGHT,
-            ..Default::default()
-        }
+        Self::default()
     }
 
     /// Hand out a unique, monotonically increasing tab id.
@@ -126,15 +291,128 @@ impl BrowserState {
         id
     }
 
+    /// Hand out a unique tab-group id (never 0).
+    pub fn allocate_group_id(&mut self) -> u64 {
+        self.next_group += 1;
+        self.next_group
+    }
+
+    /// Register a new (empty) window; returns (window label, chrome label).
+    pub fn add_window(&mut self) -> (String, String) {
+        let (label, chrome) = if self.windows.is_empty() && self.next_window == 0 {
+            (MAIN_WINDOW.to_string(), MAIN_CHROME.to_string())
+        } else {
+            (
+                format!("win-{}", self.next_window),
+                format!("chrome-{}", self.next_window),
+            )
+        };
+        self.next_window += 1;
+        self.windows.push(WinState {
+            label: label.clone(),
+            chrome: chrome.clone(),
+            chrome_height: DEFAULT_CHROME_HEIGHT,
+            ..Default::default()
+        });
+        if self.focused.is_empty() {
+            self.focused = label.clone();
+        }
+        (label, chrome)
+    }
+
+    pub fn win(&self, label: &str) -> Option<&WinState> {
+        self.windows.iter().find(|w| w.label == label)
+    }
+
+    pub fn win_mut(&mut self, label: &str) -> Option<&mut WinState> {
+        self.windows.iter_mut().find(|w| w.label == label)
+    }
+
+    /// The window menu commands act on (the last focused one, else the
+    /// first).
+    pub fn focused(&self) -> Option<&WinState> {
+        self.win(&self.focused).or(self.windows.first())
+    }
+
+    pub fn focused_mut(&mut self) -> Option<&mut WinState> {
+        let label = self.focused_label()?;
+        self.win_mut(&label)
+    }
+
+    pub fn focused_label(&self) -> Option<String> {
+        self.focused().map(|w| w.label.clone())
+    }
+
+    /// Label of the window holding tab `id`.
+    pub fn window_of(&self, id: usize) -> Option<String> {
+        self.windows
+            .iter()
+            .find(|w| w.index_of(id).is_some())
+            .map(|w| w.label.clone())
+    }
+
+    /// The window holding tab `id`.
+    pub fn win_of_tab_mut(&mut self, id: usize) -> Option<&mut WinState> {
+        self.windows.iter_mut().find(|w| w.index_of(id).is_some())
+    }
+
+    /// Any tab, in any window.
+    pub fn tab(&self, id: usize) -> Option<&Tab> {
+        self.windows.iter().find_map(|w| w.tab(id))
+    }
+
+    pub fn tab_mut(&mut self, id: usize) -> Option<&mut Tab> {
+        self.windows.iter_mut().find_map(|w| w.tab_mut(id))
+    }
+
+    /// Every tab of every window.
+    pub fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.windows.iter().flat_map(|w| w.tabs.iter())
+    }
+
+    /// The focused window's active tab.
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.focused().and_then(|w| w.active_tab())
+    }
+
+    /// Is tab `id` on screen — its window's active tab, or the other pane
+    /// of the active tab's split view?
+    pub fn is_shown(&self, id: usize) -> bool {
+        self.windows.iter().any(|w| w.is_visible(id))
+    }
+
+    pub fn remember_closed(&mut self, tab: &Tab) {
+        if !tab.owners() {
+            return;
+        }
+        self.recently_closed.push(ClosedTab {
+            url: tab.url.clone(),
+            page: tab.page.clone(),
+            group: tab.group,
+        });
+        if self.recently_closed.len() > CLOSED_CAP {
+            self.recently_closed.remove(0);
+        }
+    }
+}
+
+impl WinState {
     pub fn active_tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
 
     /// Mark the currently-active tab as "just deactivated" — its idle clock
-    /// (for the memory saver) starts now. Call right before changing `active`.
+    /// (for the memory saver) starts now — and the other pane of its split
+    /// view, which leaves the screen with it. Call right before changing
+    /// `active`.
     pub fn deactivate_current(&mut self) {
+        let now = Some(Instant::now());
+        let partner = self.active_tab().and_then(|t| self.partner_of(t.id));
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.last_active = Some(Instant::now());
+            tab.last_active = now;
+        }
+        if let Some(tab) = partner.and_then(|p| self.tab_mut(p)) {
+            tab.last_active = now;
         }
     }
 
@@ -157,6 +435,9 @@ impl BrowserState {
         self.deactivate_current();
         self.active = i;
         self.tabs[i].last_active = Some(Instant::now());
+        // A tab picked inside a collapsed group (⌘1…9, tab search, the
+        // switcher) opens its group.
+        self.expand_group_of(id);
         self.note_active();
         Some(i)
     }
@@ -194,7 +475,12 @@ impl BrowserState {
     /// when there is nothing to switch between.
     pub fn switcher_step(&mut self, delta: isize) -> Option<&Switcher> {
         if self.switcher.is_none() {
-            let ids: Vec<usize> = self.mru_order().into_iter().take(SWITCHER_MAX).collect();
+            // A split pair is one card (its last focused pane).
+            let ids: Vec<usize> = self
+                .switcher_order()
+                .into_iter()
+                .take(SWITCHER_MAX)
+                .collect();
             if ids.len() < 2 {
                 return None;
             }
@@ -211,56 +497,57 @@ impl BrowserState {
 
     /// Remove tab `id`, keeping `active` pointing at a sensible neighbour:
     /// closing the active tab selects its right-hand neighbour (or the new
-    /// last tab); closing another tab keeps the active one. Returns the
-    /// removed tab.
+    /// last tab) — passing over tabs folded away in a collapsed group — and
+    /// closing one pane of a split view leaves the other on screen; closing
+    /// another tab keeps the active one. A split the tab was in ends, a group
+    /// it leaves empty goes. Returns the removed tab.
     pub fn remove(&mut self, id: usize) -> Option<Tab> {
         let i = self.index_of(id)?;
+        let was_active = i == self.active;
+        let partner = self.partner_of(id);
+        self.splits.retain(|s| s.left != id && s.right != id);
         let tab = self.tabs.remove(i);
-        if i < self.active {
-            self.active -= 1;
-        }
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len().saturating_sub(1);
+        self.mru.retain(|&x| x != id);
+        match partner.filter(|_| was_active) {
+            Some(p) => self.active = self.index_of(p).unwrap_or(0),
+            None => self.reselect_after_removal(i, was_active),
         }
         let active = self.active;
         if let Some(t) = self.tabs.get_mut(active) {
             t.last_active = Some(Instant::now());
         }
-        self.mru.retain(|&x| x != id);
+        self.drop_empty_groups();
         self.note_active();
         Some(tab)
     }
 
-    /// Move tab `id` to position `to` (clamped), preserving the active tab.
-    /// Returns whether anything moved.
-    pub fn move_tab(&mut self, id: usize, to: usize) -> bool {
-        let Some(from) = self.index_of(id) else {
-            return false;
+    /// Where a tab opened from a link in `opener` goes: right of the opener
+    /// (of its split pair), after the tabs it already opened (so ⌘-clicking
+    /// down a list of links keeps them in order). The end of the strip if
+    /// the opener is gone.
+    pub fn child_insert_index(&self, opener: usize) -> usize {
+        let Some(i) = self.index_of(opener) else {
+            return self.tabs.len();
         };
-        let to = to.min(self.tabs.len().saturating_sub(1));
-        if from == to {
-            return false;
+        let mut j = match self.split_of(opener) {
+            Some(s) if s.left == opener => i + 2,
+            _ => i + 1,
+        };
+        while self.tabs.get(j).is_some_and(|t| t.opener == Some(opener)) {
+            j += 1;
         }
-        let active_id = self.active_tab().map(|t| t.id);
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        if let Some(aid) = active_id {
-            self.active = self.index_of(aid).unwrap_or(0);
-        }
-        true
+        j
     }
 
-    pub fn remember_closed(&mut self, tab: &Tab) {
-        if tab.incognito {
-            return;
+    /// Insert `tab` at `index` (clamped) without changing which tab is
+    /// active. Returns the index it landed at.
+    pub fn insert_tab(&mut self, index: usize, tab: Tab) -> usize {
+        let index = index.min(self.tabs.len());
+        if index <= self.active && !self.tabs.is_empty() {
+            self.active += 1;
         }
-        self.recently_closed.push(ClosedTab {
-            url: tab.url.clone(),
-            page: tab.page.clone(),
-        });
-        if self.recently_closed.len() > CLOSED_CAP {
-            self.recently_closed.remove(0);
-        }
+        self.tabs.insert(index, tab);
+        index
     }
 }
 
@@ -276,10 +563,18 @@ pub fn lock(app: &AppHandle) -> MutexGuard<'_, BrowserState> {
 }
 
 #[cfg(test)]
+impl Tab {
+    /// A plain web tab for unit tests (`strip.rs` / `layout.rs` too).
+    pub fn for_test(id: usize) -> Tab {
+        tests::tab(id)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn tab(id: usize) -> Tab {
+    pub(super) fn tab(id: usize) -> Tab {
         Tab {
             id,
             url: format!("https://{id}.example/"),
@@ -292,14 +587,47 @@ mod tests {
             favicon: String::new(),
             can_back: false,
             can_forward: false,
+            pinned: false,
+            progress: 0.0,
+            security: "",
+            audible: false,
+            muted: false,
             last_active: None,
+            opener: None,
+            group: None,
+            agent: None,
+            viewport: None,
         }
     }
 
-    fn state(n: usize) -> BrowserState {
-        let mut s = BrowserState::new();
-        for _ in 0..n {
-            let id = s.allocate_id();
+    #[test]
+    fn agent_tabs_live_outside_the_ipc_labels() {
+        // (An id far from the ones other tests use.)
+        let id = 987_654;
+        assert_eq!(label_for(id), "tab-987654");
+        mark_agent_id(id);
+        assert_eq!(label_for(id), "agent-987654");
+        assert!(is_tab_label(&label_for(id)) && is_tab_label("tab-3"));
+        // Only the chrome and the owner's tabs may call the app.
+        assert!(!may_invoke(&label_for(id)));
+        assert!(may_invoke("chrome") && may_invoke("chrome-2") && may_invoke("tab-3"));
+        assert!(!may_invoke("popup-1") && !may_invoke("chromex") && !may_invoke(""));
+        // The capabilities name `tab-*` and `chrome*` only.
+        for cap in [
+            include_str!("../capabilities/default.json"),
+            include_str!("../capabilities/internal-pages.json"),
+        ] {
+            let v: serde_json::Value = serde_json::from_str(cap).unwrap();
+            for w in v["webviews"].as_array().unwrap() {
+                let w = w.as_str().unwrap();
+                assert!(!w.starts_with("agent") && w != "*", "{w}");
+            }
+        }
+    }
+
+    fn state(n: usize) -> WinState {
+        let mut s = WinState::default();
+        for id in 0..n {
             s.tabs.push(tab(id));
         }
         s
@@ -323,21 +651,6 @@ mod tests {
         s.active = 2;
         s.remove(0);
         assert_eq!(s.active_tab().unwrap().id, 2);
-    }
-
-    #[test]
-    fn move_preserves_active() {
-        let mut s = state(4);
-        s.active = 3;
-        assert!(s.move_tab(3, 0));
-        assert_eq!(s.active, 0);
-        assert_eq!(
-            s.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
-            [3, 0, 1, 2]
-        );
-        assert!(!s.move_tab(3, 0));
-        assert!(s.move_tab(0, 99)); // clamped to last
-        assert_eq!(s.tabs.last().unwrap().id, 0);
     }
 
     #[test]
@@ -374,7 +687,7 @@ mod tests {
 
     #[test]
     fn closed_tabs_are_capped_and_skip_incognito() {
-        let mut s = state(0);
+        let mut s = BrowserState::new();
         let mut t = tab(1);
         t.incognito = true;
         s.remember_closed(&t);
@@ -383,5 +696,30 @@ mod tests {
             s.remember_closed(&tab(i));
         }
         assert_eq!(s.recently_closed.len(), CLOSED_CAP);
+    }
+
+    #[test]
+    fn link_tabs_line_up_right_of_their_opener() {
+        let mut s = state(3); // ids 0,1,2
+        s.active = 1;
+        // Two ⌘-clicks from tab 1 land at 2 and 3, in click order.
+        for id in [10, 11] {
+            let at = s.child_insert_index(1);
+            let mut t = tab(id);
+            t.opener = Some(1);
+            s.insert_tab(at, t);
+        }
+        let ids: Vec<usize> = s.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![0, 1, 10, 11, 2]);
+        assert_eq!(
+            s.active_tab().unwrap().id,
+            1,
+            "background inserts keep the active tab"
+        );
+        // Inserting before the active tab shifts `active` with it.
+        s.insert_tab(0, tab(20));
+        assert_eq!(s.active_tab().unwrap().id, 1);
+        // Unknown opener: end of the strip.
+        assert_eq!(s.child_insert_index(99), s.tabs.len());
     }
 }

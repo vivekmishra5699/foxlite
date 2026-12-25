@@ -1,88 +1,179 @@
-/* Shared styling for the bundled settings + history pages. These run in
-   transparent webviews, so the body + cards are frosted glass over the window's
-   vibrancy — keeping them visually consistent with the chrome. */
+/* Shared styling for the bundled internal pages (settings, history, view
+   source). They run in transparent webviews, so the body is a veil over the
+   window's frosted glass and cards are tinted glass on it — consistent with
+   the chrome. Same language as theme.css: capsule controls, rounded grouped
+   cards, soft rims instead of borders. Every control here has hover / active
+   / focus-visible / disabled states; new settings rows pick them up by using
+   these classes (.card, .row, .label, .desc, .ctl, .switch, button, select,
+   input). */
 
 body {
   overflow-y: auto;
   overflow-x: hidden;
   background: var(--page-veil);
+  line-height: 1.45;
 }
 
 .wrap {
-  max-width: 720px;
+  max-width: 760px;
   margin: 0 auto;
-  padding: 40px 24px 80px;
+  padding: var(--space-10) var(--space-6) 80px;
 }
 
 h1 {
-  font-size: 26px;
-  font-weight: 600;
-  margin: 0 0 24px;
+  margin: 0 0 var(--space-6);
+  font-size: var(--text-2xl);
+  font-weight: 650;
+  letter-spacing: var(--tracking-tight);
+  line-height: 1.15;
 }
 
+/* Grouped card: tinted glass with a half-pixel rim. */
 .card {
+  margin-bottom: var(--space-4);
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-lg);
   background: var(--card-frost);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 6px 18px;
-  margin-bottom: 18px;
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
 }
 
 .row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 16px 0;
+  gap: var(--space-4);
+  padding: var(--space-3) 0;
   border-bottom: 1px solid var(--border);
 }
 .row:last-child {
   border-bottom: none;
 }
 .row .label {
-  font-size: 14px;
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
 }
 .row .desc {
-  font-size: 12px;
+  margin-top: var(--space-05);
+  font-size: var(--text-sm);
+  line-height: 1.5;
   color: var(--text-dim);
-  margin-top: 3px;
 }
 
+/* Keyboard keys in running text: little keycaps in the system font, whose
+   ⌘ ⌥ ⇧ ⌃ glyphs all match. */
+kbd {
+  display: inline-block;
+  min-width: 18px;
+  padding: 0 var(--space-1);
+  border-radius: 5px;
+  font: 500 var(--text-xs) / 16px var(--font-system);
+  text-align: center;
+  white-space: nowrap;
+  color: var(--text);
+  background: var(--field);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong), 0 1px 0 var(--border-strong);
+}
+
+/* ---- Fields: capsules ---- */
+:root {
+  /* Popup buttons draw their own up/down chevron (WebKit's would ignore the
+     capsule's padding). */
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 14'%3E%3Cpath d='M2 5l3-3 3 3M2 9l3 3 3-3' fill='none' stroke='%23a7a2b4' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+[data-theme="light"] {
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 14'%3E%3Cpath d='M2 5l3-3 3 3M2 9l3 3 3-3' fill='none' stroke='%23625e6c' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
 select,
 input[type="text"],
-input[type="url"] {
-  height: 34px;
+input[type="url"],
+input[type="search"],
+input:not([type]) {
+  height: var(--h-lg);
   min-width: 200px;
-  padding: 0 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background-color: var(--field);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
   color: var(--text);
-  font-size: 13px;
+  font-size: var(--text-md);
   outline: none;
+  transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur) var(--ease-out);
+}
+input[type="url"] {
+  font-feature-settings: var(--features-url);
+}
+select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 30px;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 10px 14px;
+  font-weight: var(--weight-medium);
+}
+select:hover,
+input[type="text"]:hover,
+input[type="url"]:hover,
+input[type="search"]:hover,
+input:not([type]):hover {
+  background-color: var(--field-hover);
 }
 select:focus,
-input:focus {
-  border-color: var(--accent);
+input[type="text"]:focus,
+input[type="url"]:focus,
+input[type="search"]:focus,
+input:not([type]):focus {
+  background-color: var(--field-hover);
+  box-shadow: var(--ring);
+}
+select:focus-visible,
+input:focus-visible {
+  outline: none;
+}
+select:disabled,
+input:disabled {
+  opacity: 0.5;
+}
+::placeholder {
+  color: var(--text-dim);
 }
 
+/* ---- Buttons: capsules ---- */
 button {
-  height: 34px;
-  padding: 0 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-15);
+  height: var(--h-lg);
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
   color: var(--text);
-  font-size: 13px;
-  cursor: pointer;
-  transition: background 0.12s;
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out), transform var(--dur) var(--ease-spring);
 }
 button:hover {
-  background: var(--bg-hover);
+  background: var(--field-hover);
+}
+button:active {
+  background: var(--field-active);
+  transform: scale(0.97);
+}
+button:disabled {
+  opacity: 0.45;
+  pointer-events: none;
 }
 button.primary {
+  box-shadow: none;
   background: var(--accent);
-  border-color: transparent;
   color: var(--accent-text);
 }
 button.primary:hover {
@@ -91,15 +182,38 @@ button.primary:hover {
 button.danger {
   color: var(--danger);
 }
+button.danger:hover {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--danger) 45%, transparent);
+}
+/* Quiet icon-only button (row actions): a glass circle on hover. */
+button.ghost {
+  width: var(--h-md);
+  height: var(--h-md);
+  padding: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-dim);
+}
+button.ghost:hover {
+  background: var(--field-hover);
+  color: var(--text);
+}
+button.ghost.danger:hover {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  box-shadow: none;
+  color: var(--danger);
+}
 
-/* Toggle switch */
+/* ---- Toggle switch: the knob springs across ---- */
 .switch {
   position: relative;
-  width: 42px;
-  height: 24px;
   flex: none;
+  width: 38px;
+  height: 22px;
 }
 .switch input {
+  position: absolute;
   opacity: 0;
   width: 0;
   height: 0;
@@ -107,27 +221,38 @@ button.danger {
 .slider {
   position: absolute;
   inset: 0;
-  background: var(--bg-sink);
-  border: 1px solid var(--border);
-  border-radius: 24px;
-  cursor: pointer;
-  transition: background 0.15s;
+  border-radius: var(--radius-pill);
+  background: var(--field-active);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  cursor: default;
+  transition: background-color var(--dur) var(--ease-out), box-shadow var(--dur) var(--ease-out);
 }
 .slider::before {
   content: "";
   position: absolute;
+  top: 2px;
+  left: 2px;
   width: 18px;
   height: 18px;
-  left: 3px;
-  top: 2px;
   border-radius: 50%;
   background: #fff;
-  transition: transform 0.15s;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  transition: transform var(--dur-slow) var(--ease-spring);
+}
+.switch:hover .slider {
+  background: color-mix(in srgb, var(--text) 20%, transparent);
 }
 .switch input:checked + .slider {
   background: var(--accent);
-  border-color: transparent;
+  box-shadow: none;
 }
 .switch input:checked + .slider::before {
-  transform: translateX(18px);
+  transform: translateX(16px);
+}
+.switch input:focus-visible + .slider {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.switch input:disabled + .slider {
+  opacity: 0.45;
 }

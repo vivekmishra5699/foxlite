@@ -1,62 +1,80 @@
-/* Suggestion dropdown (suggest.js) — used under the address bar in the chrome
-   and under the search box on the new-tab page. Tokens from theme.css. */
+/* Suggestion dropdown (suggest.js) — under the address bar in the chrome and
+   under the search box on the new-tab page. Tokens from theme.css; the same
+   floating-panel look as the downloads panel (styles.css).
+
+   Alignment: the panel's left edge is the field's left edge, and a row's icon
+   and text land exactly under the field's own icon and text —
+     panel padding 6 + row padding 4 + icon 16 (centre 18) + gap 10 → text 36,
+   matching #address-box (padding 6 + padlock 24 (centre 18) + gap 6 → 36).
+   Rows are concentric with the panel: radius 16 = row 10 + padding 6. The
+   home page's larger box sets --sg-row-pad (see newtab.html). */
 
 .suggest {
+  --sg-row-pad: var(--space-1);
   position: fixed;
   z-index: 15;
   display: none;
   flex-direction: column;
-  padding: 6px;
+  gap: 1px;
+  padding: var(--space-15);
   max-height: 400px;
   overflow: hidden;
-  border: 1px solid var(--border-strong);
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   background: var(--bg-elev);
   color: var(--text);
   box-shadow: var(--shadow);
   text-shadow: none;
+  font-size: var(--text-md);
   user-select: none;
   -webkit-user-select: none;
+  transform-origin: top center;
+}
+/* Sidebar: the address field's padlock sits 2px further left (styles.css),
+   so do its rows. */
+body.vertical .suggest {
+  --sg-row-pad: var(--space-05);
 }
 .suggest.show {
   display: flex;
+  animation: fx-pop var(--dur-slow) var(--ease-spring);
 }
 .sg-head {
-  padding: 6px 10px 4px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  flex: none;
+  padding: var(--space-15) var(--sg-row-pad) var(--space-1) calc(var(--sg-row-pad) + var(--icon-size) + var(--space-25));
+  font-size: var(--text-xs);
+  font-weight: var(--weight-strong);
   color: var(--text-dim);
 }
 .sg-row {
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 10px;
-  height: 36px;
-  flex: none;
-  padding: 0 10px;
-  border-radius: 9px;
+  gap: var(--space-25);
+  height: var(--h-xl);
+  padding: 0 var(--space-25) 0 var(--sg-row-pad);
+  border-radius: var(--radius-md);
   cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 .sg-row.sel {
-  background: var(--accent-soft);
+  background: var(--row-sel);
 }
 .sg-icon {
   flex: none;
-  width: 16px;
-  height: 16px;
   display: grid;
   place-items: center;
+  width: var(--icon-size);
+  height: var(--icon-size);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
   color: var(--text-dim);
 }
 .sg-row.sel .sg-icon {
   color: var(--accent);
 }
-.sg-icon img,
-.sg-icon svg {
-  width: 16px;
-  height: 16px;
+.sg-icon img {
+  width: var(--icon-size);
+  height: var(--icon-size);
 }
 .sg-title {
   flex: 0 1 auto;
@@ -64,17 +82,54 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 13px;
+  font-weight: var(--weight-medium);
 }
 .sg-url {
   flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-15);
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 12px;
+  font-size: var(--text-sm);
+  font-feature-settings: var(--features-url);
   color: var(--text-dim);
 }
 .sg-url::before {
-  content: "— ";
+  content: "";
+  flex: none;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.7;
+}
+.sg-url span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Bookmarked row: a star after the title. */
+.sg-star {
+  flex: none;
+  display: grid;
+  margin-left: calc(-1 * var(--space-1));
+  color: var(--star);
+}
+.sg-star svg.icon {
+  width: 13px;
+  height: 13px;
+}
+/* "Switch to tab": an action, so in the accent colour. */
+.sg-row.sg-tab .sg-url {
+  color: var(--accent);
+  font-weight: var(--weight-medium);
+}
+/* A `!bang` row: the site's mark, in its own colour when it has one. */
+.sg-row.sg-bang .sg-icon {
+  color: var(--text);
+}
+.sg-row.sg-bang .sg-url {
+  color: var(--accent);
 }

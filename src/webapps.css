@@ -1,0 +1,45 @@
+/* Settings ▸ Web apps (webapps_settings.js). Tokens from theme.css; rows
+   line up with the site-permission rows above them. */
+
+.webapp-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+.webapp-row:last-child {
+  border-bottom: 0;
+}
+.webapp-icon {
+  display: grid;
+  place-items: center;
+  width: var(--h-lg);
+  height: var(--h-lg);
+}
+.webapp-icon img {
+  width: var(--h-lg);
+  height: var(--h-lg);
+}
+.webapp-text {
+  min-width: 0;
+}
+.webapp-name {
+  overflow: hidden;
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium, 500);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.webapp-host {
+  overflow: hidden;
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.webapp-acts {
+  display: flex;
+  gap: var(--space-15);
+}

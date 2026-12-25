@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Why Rust's borrow checker is worth it | Hacker News</title></head>
+<body><center><table id="hnmain" border="0" cellpadding="0" cellspacing="0" width="85%">
+<tr><td bgcolor="#ff6600"><table border="0" cellpadding="0" cellspacing="0" width="100%"><tr><td><a href="news">Hacker News</a> <span class="pagetop"><a href="newest">new</a> | <a href="front">past</a> | <a href="newcomments">comments</a> | <a href="ask">ask</a> | <a href="submit">submit</a></span></td><td><span class="pagetop"><a href="login">login</a></span></td></tr></table></td></tr>
+<tr><td><table class="fatitem" border="0"><tr class="athing submission" id="1"><td class="title"><span class="titleline"><a href="https://blog.example.com/borrow">Why Rust's borrow checker is worth it</a> <span class="sitebit comhead">(<a href="from?site=blog.example.com"><span class="sitestr">blog.example.com</span></a>)</span></span></td></tr>
+<tr><td class="subtext"><span class="score">312 points</span> by <a href="user?id=author" class="hnuser">author</a> | <a href="item?id=1">142 comments</a></td></tr></table><br>
+<table border="0" class="comment-tree"><tr class="athing comtr" id="c0"><td><table border="0"><tr>
+<td class="ind" indent="0"><img src="s.gif" height="1" width="0"></td>
+<td valign="top" class="votelinks"><a id="up_0" href="vote?id=0&amp;how=up"><div class="votearrow" title="upvote"></div></a></td>
+<td class="default"><div style="margin-top:2px; margin-bottom:-10px;"><span class="comhead"><a href="user?id=pg" class="hnuser">pg</a> <span class="age"><a href="item?id=0">3 hours ago</a></span> <span class="navs">| <a href="#c1">next</a> [–]</span></span></div><br>
+<div class="comment"><div class="commtext c00">The interesting part is that the compiler can prove the borrow is safe without a runtime check.</div><div class="reply"><p><font size="1"><u><a href="reply?id=0">reply</a></u></font></p></div></div></td></tr></table></td></tr><tr class="athing comtr" id="c1"><td><table border="0"><tr>
+<td class="ind" indent="1"><img src="s.gif" height="1" width="40"></td>
+<td valign="top" class="votelinks"><a id="up_1" href="vote?id=1&amp;how=up"><div class="votearrow" title="upvote"></div></a></td>
+<td class="default"><div style="margin-top:2px; margin-bottom:-10px;"><span class="comhead"><a href="user?id=dang" class="hnuser">dang</a> <span class="age"><a href="item?id=1">3 hours ago</a></span> <span class="navs">| <a href="#c2">next</a> [–]</span></span></div><br>
+<div class="comment"><div class="commtext c00">Right, and the error messages have gotten much better at explaining why a borrow conflicts.</div><div class="reply"><p><font size="1"><u><a href="reply?id=1">reply</a></u></font></p></div></div></td></tr></table></td></tr><tr class="athing comtr" id="c2"><td><table border="0"><tr>
+<td class="ind" indent="2"><img src="s.gif" height="1" width="80"></td>
+<td valign="top" class="votelinks"><a id="up_2" href="vote?id=2&amp;how=up"><div class="votearrow" title="upvote"></div></a></td>
+<td class="default"><div style="margin-top:2px; margin-bottom:-10px;"><span class="comhead"><a href="user?id=someone" class="hnuser">someone</a> <span class="age"><a href="item?id=2">3 hours ago</a></span> <span class="navs">| <a href="#c3">next</a> [–]</span></span></div><br>
+<div class="comment"><div class="commtext c00">Except when lifetimes are involved in trait objects; then it still reads like a riddle.</div><div class="reply"><p><font size="1"><u><a href="reply?id=2">reply</a></u></font></p></div></div></td></tr></table></td></tr><tr class="athing comtr" id="c3"><td><table border="0"><tr>
+<td class="ind" indent="0"><img src="s.gif" height="1" width="0"></td>
+<td valign="top" class="votelinks"><a id="up_3" href="vote?id=3&amp;how=up"><div class="votearrow" title="upvote"></div></a></td>
+<td class="default"><div style="margin-top:2px; margin-bottom:-10px;"><span class="comhead"><a href="user?id=tptacek" class="hnuser">tptacek</a> <span class="age"><a href="item?id=3">3 hours ago</a></span> <span class="navs">| <a href="#c4">next</a> [–]</span></span></div><br>
+<div class="comment"><div class="commtext c00">For what it is worth, we moved our parser to it last year and the crash reports went to zero.</div><div class="reply"><p><font size="1"><u><a href="reply?id=3">reply</a></u></font></p></div></div></td></tr></table></td></tr></table></td></tr>
+<tr><td><center><span class="yclinks"><a href="newsguidelines.html">Guidelines</a> | <a href="newsfaq.html">FAQ</a> | <a href="lists">Lists</a></span></center></td></tr>
+</table></center></body></html>

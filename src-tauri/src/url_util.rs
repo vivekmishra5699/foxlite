@@ -79,6 +79,13 @@ fn scheme_for(host: &str) -> &'static str {
     }
 }
 
+/// The results page of `engine` (a search engine id, as in the settings)
+/// for `query` — always a search, never an address.
+pub fn search_url(engine: &str, query: &str) -> Option<Url> {
+    let q: String = url::form_urlencoded::byte_serialize(query.trim().as_bytes()).collect();
+    Url::parse(&search_template(engine).replace("{q}", &q)).ok()
+}
+
 /// Parse address-bar `input` into a URL, using `engine` for searches.
 pub fn to_url(input: &str, engine: &str) -> Option<Url> {
     let s = input.trim();
@@ -105,12 +112,75 @@ pub fn to_url(input: &str, engine: &str) -> Option<Url> {
     Url::parse(&search_template(engine).replace("{q}", &query)).ok()
 }
 
+/// [`to_url`], with a `!bang` (first or last word) resolved first when
+/// `bangs` is on. An unknown bang is not special: the text is searched.
+pub fn to_url_with(input: &str, engine: &str, bangs: bool) -> Option<Url> {
+    if bangs {
+        if let Some(b) = crate::bangs::resolve(input) {
+            return Some(b.url);
+        }
+    }
+    to_url(input, engine)
+}
+
+/// What text from the address bar / home search box / ⌘↵ / Paste and Go /
+/// a bookmark or history entry opens, with the user's settings (search
+/// engine, bangs). Also tells HTTPS-first where the text came from: only an
+/// `http://` the user typed (`source`) loads without trying https first.
+pub fn from_address_bar(
+    app: &tauri::AppHandle,
+    input: &str,
+    source: crate::https_first::Source,
+) -> Option<Url> {
+    let (engine, bangs) = {
+        let s = crate::store::lock(app);
+        (s.settings.search_engine.clone(), s.settings.bangs)
+    };
+    let url = to_url_with(input, &engine, bangs)?;
+    crate::https_first::note_address(input, &url, source);
+    Some(url)
+}
+
 /// Is this URL one of our bundled internal pages rather than real web content?
 /// Internal pages are served from the app origin only (`tauri://localhost` on
 /// macOS/Linux, `http://tauri.localhost` on Windows) — an external page whose
 /// path happens to end in `settings.html` is NOT internal.
 pub fn is_internal(url: &str) -> bool {
     url.is_empty() || app_path(url).is_some()
+}
+
+/// Foxlite's own URL schemes: its pages (`tauri:`), its IPC (`ipc:`), the
+/// wallpaper (`wallpaper:`) and Tauri's asset scheme. Pages on these are
+/// "local" to Tauri — they may call into the app.
+pub const APP_SCHEMES: &[&str] = &["tauri", "ipc", "wallpaper", "asset"];
+
+pub fn is_app_scheme(scheme: &str) -> bool {
+    APP_SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
+/// How a navigation (any frame, any web view) to one of Foxlite's own
+/// schemes came about — from `native::decide_policy`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AppNav {
+    /// Asked for by a frame that is itself one of Foxlite's pages (a link
+    /// between them, a fragment, a reload).
+    pub from_app_page: bool,
+    /// Back / forward / reload: an entry the tab already had.
+    pub history: bool,
+    /// The first load of a brand-new web view, made by the app (no frame of
+    /// another view asked for it).
+    pub first_load: bool,
+    /// Foxlite itself is loading one of its pages in this tab
+    /// (`native::expect_app_load`: Home, a bookmark of a page of ours).
+    pub marked: bool,
+}
+
+/// May it go ahead? Only when Foxlite did it — never because a web page
+/// asked (a link, `location = …`, a form, a meta refresh, a redirect, an
+/// `<iframe>`): a web page must not be able to put one of Foxlite's pages,
+/// with their access to the app, in its tab or inside itself.
+pub fn app_navigation_allowed(n: &AppNav) -> bool {
+    n.from_app_page || n.history || n.first_load || n.marked
 }
 
 /// Path component of `url` if (and only if) it is on the app origin.
@@ -198,6 +268,18 @@ mod tests {
     }
 
     #[test]
+    fn search_urls_are_always_searches() {
+        assert_eq!(
+            search_url("duckduckgo", "example.com").unwrap().as_str(),
+            "https://duckduckgo.com/?q=example.com"
+        );
+        assert_eq!(
+            search_url("google", " a&b ").unwrap().as_str(),
+            "https://www.google.com/search?q=a%26b"
+        );
+    }
+
+    #[test]
     fn engines() {
         assert!(to_url("cats", "google")
             .unwrap()
@@ -207,6 +289,28 @@ mod tests {
             .unwrap()
             .as_str()
             .starts_with("https://duckduckgo.com/"));
+    }
+
+    #[test]
+    fn bangs_only_when_enabled_and_known() {
+        let with = |s: &str, on: bool| to_url_with(s, "duckduckgo", on).unwrap().to_string();
+        assert_eq!(
+            with("!w rust", true),
+            "https://en.wikipedia.org/w/index.php?search=rust"
+        );
+        // Off: the text is an ordinary search, bang and all.
+        assert_eq!(
+            with("!w rust", false),
+            "https://duckduckgo.com/?q=%21w+rust"
+        );
+        // Unknown bang: searched unchanged with the default engine.
+        assert_eq!(
+            with("!nosuch rust", true),
+            "https://duckduckgo.com/?q=%21nosuch+rust"
+        );
+        // Addresses are unaffected.
+        assert_eq!(with("example.com", true), "https://example.com/");
+        assert_eq!(with("wow!", true), "https://duckduckgo.com/?q=wow%21");
     }
 
     #[test]
@@ -226,6 +330,38 @@ mod tests {
         assert_eq!(search_query_of("https://www.google.com/maps?q=cats"), None);
         assert_eq!(search_query_of("https://duckduckgo.com/?q="), None);
         assert_eq!(search_query_of("https://example.com/?q=cats"), None);
+    }
+
+    #[test]
+    fn only_foxlite_opens_its_own_pages() {
+        for sc in ["tauri", "TAURI", "ipc", "wallpaper", "asset"] {
+            assert!(is_app_scheme(sc), "{sc}");
+        }
+        for sc in ["http", "https", "about", "data", "blob", "file", "tauri-x"] {
+            assert!(!is_app_scheme(sc), "{sc}");
+        }
+        // A web page's link, script, form, refresh, redirect or frame.
+        assert!(!app_navigation_allowed(&AppNav::default()));
+        for ok in [
+            AppNav {
+                from_app_page: true,
+                ..Default::default()
+            },
+            AppNav {
+                history: true,
+                ..Default::default()
+            },
+            AppNav {
+                first_load: true,
+                ..Default::default()
+            },
+            AppNav {
+                marked: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(app_navigation_allowed(&ok), "{ok:?}");
+        }
     }
 
     #[test]

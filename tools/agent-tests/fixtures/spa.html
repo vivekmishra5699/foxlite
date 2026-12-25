@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Tasks</title></head>
+<body>
+<div id="root"><div class="spinner">Loading…</div></div>
+<script>
+  // A small single-page app: renders after load, like React would.
+  setTimeout(() => {
+    const root = document.getElementById("root");
+    root.innerHTML = `
+      <header><nav aria-label="App"><a href="#/tasks">Tasks</a> <a href="#/settings">Settings</a></nav></header>
+      <main>
+        <h1>My tasks</h1>
+        <p>Plan the week ahead and keep track of what matters. These are the tasks currently on your list, newest first.</p>
+        <ul id="list"><li>Water the plants</li><li>Book dentist appointment</li></ul>
+        <form id="add">
+          <label for="title">New task</label>
+          <input id="title" name="title" placeholder="What needs doing?" required>
+          <label for="prio">Priority</label>
+          <select id="prio"><option value="low">Low</option><option value="high">High</option></select>
+          <label><input type="checkbox" id="urgent"> Urgent</label>
+          <button type="submit">Add task</button>
+        </form>
+        <div id="status" role="status"></div>
+        <button id="clear" onclick="if (confirm('Clear all?')) document.getElementById('list').innerHTML=''">Clear all</button>
+        <div class="card" style="cursor:pointer" id="card">Open details</div>
+        <div id="overlay" style="position:fixed;inset:0;display:none;background:rgba(0,0,0,.4)"></div>
+      </main>`;
+    let inputs = 0;
+    document.getElementById("title").addEventListener("input", () => inputs++);
+    document.getElementById("card").addEventListener("click", () => (document.getElementById("status").textContent = "Details opened"));
+    document.getElementById("add").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const t = document.getElementById("title").value;
+      const p = document.getElementById("prio").value;
+      const u = document.getElementById("urgent").checked;
+      const li = document.createElement("li");
+      li.textContent = `${t} (${p}${u ? ", urgent" : ""})`;
+      document.getElementById("list").prepend(li);
+      document.getElementById("status").textContent = `Added after ${inputs} input events`;
+    });
+  }, 700);
+</script>
+</body>
+</html>

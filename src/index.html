@@ -4,56 +4,96 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Foxlite</title>
+    <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="theme.css" />
     <link rel="stylesheet" href="suggest.css" />
     <link rel="stylesheet" href="styles.css" />
+    <!-- Split-view pairs and tab groups in the strip (after styles.css:
+         they refine its tabs in every layout). -->
+    <link rel="stylesheet" href="tabs.css" />
     <script type="module" src="chrome.js"></script>
   </head>
   <body>
     <!-- Everything that is "the chrome" lives in #chrome (it paints the frosted
          veil / frame colour); the body itself is transparent so that when the
          chrome webview is temporarily grown over the page for a dropdown or the
-         ⌃⇥ switcher, only the overlay is visible. -->
+         ⌃⇥ switcher, only the overlay is visible.
+         <i data-icon="…"> placeholders become icons (icons.js). -->
     <div id="chrome">
-    <!-- Vertical tabs: the traffic lights get their own row above the toolbar. -->
+    <!-- Vertical tabs: the drag strip behind the first sidebar row, which the
+         traffic lights share with back / forward / reload … ☰ (styles.css). -->
     <div id="titlebar-spacer" data-tauri-drag-region></div>
+    <!-- The tab bar + toolbar rows. Two rows in the standard layout, one in
+         compact (#toolbar's items and the tab bar share it), re-flowed down
+         the sidebar (layouts.js / styles.css). -->
+    <div id="bars" data-tauri-drag-region>
     <!-- Tab bar shares the title-bar row with the macOS traffic lights, so it
          is the window's drag region. -->
     <div id="tabbar" data-tauri-drag-region>
       <div id="tabs"></div>
-      <button id="newtab" class="icon" title="New tab (⌘T)"></button>
+      <button id="newtab" class="icon" title="New tab (⌘T)" aria-label="New tab"><i data-icon="plus"></i></button>
       <div id="tabbar-spacer" data-tauri-drag-region></div>
     </div>
+    <!-- Buttons in the user's order (toolbar.js; Settings ▸ Appearance ▸
+         Toolbar); the sidebar's collapse button first, ☰ always last. -->
     <div id="toolbar">
-      <button id="back" class="icon" title="Back"></button>
-      <button id="forward" class="icon" title="Forward"></button>
-      <button id="reload" class="icon" title="Reload (⌘R)"></button>
-      <input
-        id="address"
-        type="text"
-        placeholder="Search or enter address"
-        spellcheck="false"
-        autocomplete="off"
-      />
-      <span id="private-badge" title="Private tab — nothing here is saved to history, and its cookies are erased when you close it">Private</span>
-      <button id="star" class="icon" title="Bookmark this page (⌘D)"></button>
-      <button id="menu" class="icon" title="Menu"></button>
+      <button id="sidebar-toggle" class="icon" title="Collapse sidebar" aria-label="Collapse sidebar"><i data-icon="sidebar"></i></button>
+      <button id="back" class="icon" title="Back" aria-label="Back"><i data-icon="arrow-left"></i></button>
+      <button id="forward" class="icon" title="Forward" aria-label="Forward"><i data-icon="arrow-right"></i></button>
+      <button id="reload" class="icon" title="Reload (⌘R)" aria-label="Reload"></button>
+      <div id="address-box">
+        <!-- Padlock / site info: connection, certificate, permissions. -->
+        <button id="site" title="Site information"></button>
+        <input
+          id="address"
+          type="text"
+          placeholder="Search or enter address"
+          spellcheck="false"
+          autocomplete="off"
+        />
+        <!-- Page zoom when it isn't 100% (click resets). -->
+        <button id="zoom-pill" title="Reset zoom (⌘0)"></button>
+        <div id="progress"></div>
+      </div>
+      <span id="private-badge" title="Private tab — nothing here is saved to history, and its cookies are erased when you close it"><i data-icon="venetian-mask" data-filled></i>Private</span>
+      <button id="star" class="icon" title="Bookmark this page (⌘D)" aria-label="Bookmark this page"></button>
+      <!-- Downloads: shown once there are any; ring = progress. -->
+      <button id="dl" class="icon" title="Downloads" aria-label="Downloads"></button>
+      <button id="menu" class="icon" title="Menu" aria-label="Menu"><i data-icon="menu"></i></button>
+    </div>
     </div>
     <!-- Bookmarks bar (shown per settings). -->
     <div id="bookmarks"></div>
     <!-- Find-in-page bar (toggled with ⌘F). -->
     <div id="findbar">
-      <input
-        id="find-input"
-        type="text"
-        placeholder="Find in page"
-        spellcheck="false"
-        autocomplete="off"
-      />
-      <button id="find-prev" class="icon" title="Previous"></button>
-      <button id="find-next" class="icon" title="Next"></button>
-      <button id="find-close" class="icon" title="Close (Esc)"></button>
+      <div id="find-box">
+        <i data-icon="search"></i>
+        <input
+          id="find-input"
+          type="text"
+          placeholder="Find in page"
+          spellcheck="false"
+          autocomplete="off"
+        />
+        <span id="find-count"></span>
+      </div>
+      <button id="find-prev" class="icon" title="Previous (⇧↵)" aria-label="Previous match"><i data-icon="chevron-up"></i></button>
+      <button id="find-next" class="icon" title="Next (↵)" aria-label="Next match"><i data-icon="chevron-down"></i></button>
+      <button id="find-close" class="icon" title="Close (Esc)" aria-label="Close find bar"><i data-icon="x"></i></button>
     </div>
+    </div>
+    <!-- Zen: while the chrome is hidden the webview is just the frame's edge
+         (layout.rs) — this strip: the load-progress line, the window's drag
+         handle, and where resting the pointer reveals the chrome. -->
+    <div id="zen-edge" data-tauri-drag-region><div id="zen-progress"></div></div>
+    <!-- Downloads panel (over the page, like the address dropdown). -->
+    <div id="dl-panel" role="dialog" aria-label="Downloads">
+      <div class="dl-head">
+        <span>Downloads</span>
+        <button id="dl-folder" title="Open the downloads folder" aria-label="Open the downloads folder"><i data-icon="folder-open"></i></button>
+        <button id="dl-clear" title="Remove finished downloads from the list" aria-label="Clear finished downloads"><i data-icon="list-x"></i></button>
+      </div>
+      <div id="dl-list"></div>
     </div>
     <!-- Transient notice (downloads). -->
     <div id="toast" role="status"></div>

@@ -12,11 +12,11 @@
 //! meantime.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tauri::{
-    webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder},
+    webview::{NewWindowFeatures, NewWindowResponse, PageLoadEvent, WebviewBuilder},
     AppHandle, Emitter, LogicalPosition, Manager, WebviewUrl,
 };
 use url::Url;
@@ -26,7 +26,9 @@ use crate::layout;
 use crate::menu;
 use crate::native::{self, NavState};
 use crate::state::{self, label_for, Tab, SOURCE_CAP};
-use crate::store::{self, BookmarkView, Dirty, SessionTab, Settings};
+use crate::store::{
+    self, BookmarkView, Dirty, SessionGroup, SessionSplit, SessionTab, SessionWindow, Settings,
+};
 use crate::url_util;
 
 /// Under-page tint for transparent (frosted) webviews: what WebKit paints where
@@ -57,21 +59,25 @@ const FAVICON_DATA_CAP: usize = 8 * 1024;
 struct UiState {
     tabs: Vec<Tab>,
     active: usize,
+    /// Split-view pairs (the strip draws each as one joined chip).
+    splits: Vec<state::Split>,
+    /// Tab groups (their chips; `Tab::group` says who is in which).
+    groups: Vec<state::Group>,
 }
 
-/// Settings + bookmarks pushed to the chrome UI (drives theme + bookmarks bar).
+/// Settings + bookmarks pushed to the chrome UI (drives theme, the ★ and
+/// the bookmarks bar).
 #[derive(serde::Serialize, Clone)]
 struct ChromeData {
     settings: Settings,
+    /// Every bookmark (the ★ shows whether the page is one).
     bookmarks: Vec<BookmarkView>,
-}
-
-/// Download progress notification for the chrome's toast.
-#[derive(serde::Serialize, Clone)]
-struct DownloadNotice {
-    status: &'static str, // "started" | "done" | "failed"
-    name: String,
-    path: String,
+    /// What the bookmarks bar shows: its folders, then its bookmarks.
+    bar: Vec<crate::bookmarks::Node>,
+    /// Menu action id → its current shortcut ("⇧⌘T"), for tooltips.
+    keys: std::collections::BTreeMap<&'static str, String>,
+    /// Version of a newer release ("" = none): the ☰ button's dot.
+    update: String,
 }
 
 // ---- deferral / coalescing ---------------------------------------------------
@@ -101,68 +107,151 @@ pub fn emit_current(app: &AppHandle) {
     });
 }
 
-/// Push the current tab list to the chrome UI right now.
+/// Push each window's tab list to its chrome UI right now.
 pub fn emit_now(app: &AppHandle) {
-    let ui = {
+    let uis: Vec<(String, UiState)> = {
         let state = state::lock(app);
-        UiState {
-            tabs: state.tabs.clone(),
-            active: state.active,
-        }
+        state
+            .windows
+            .iter()
+            .map(|w| {
+                // Debug builds: say so if the strip's rules ever break.
+                #[cfg(debug_assertions)]
+                if let Err(e) = w.check() {
+                    crate::dbg_log!("STRIP INVARIANT BROKEN in {}: {e}", w.label);
+                }
+                (
+                    w.chrome.clone(),
+                    UiState {
+                        tabs: w.tabs.clone(),
+                        active: w.active,
+                        splits: w.splits.clone(),
+                        groups: w.groups.clone(),
+                    },
+                )
+            })
+            .collect()
     };
-    let _ = app.emit_to("chrome", "state", ui);
+    for (chrome, ui) in uis {
+        let _ = app.emit_to(chrome.as_str(), "state", ui);
+    }
     sync_session(app);
+    // View ▸ Translate Page follows the front page.
+    crate::translate::sync_menu(app);
+    // File ▸ Install Page as App… / Open in App (a web app: its title).
+    crate::webapp::sync(app);
 }
 
-/// Keep the persisted session (for "restore tabs on startup") equal to the
-/// open non-private tabs. Compares in place; only allocates when it changed.
-fn sync_session(app: &AppHandle) {
-    let state = state::lock(app);
-    let mut store = store::lock(app);
-    let live = state.tabs.iter().filter(|t| !t.incognito);
-    let mut active = 0;
-    let mut same = true;
-    let mut n = 0;
-    for (i, t) in state.tabs.iter().enumerate() {
-        if t.incognito {
-            continue;
-        }
-        if i == state.active {
-            active = n;
-        }
-        match store.session.get(n) {
-            Some(s) if s.url == t.url && s.title == t.title && s.page == t.page => {}
-            _ => same = false,
-        }
-        n += 1;
-    }
-    same &= n == store.session.len() && store.session_active == active;
-    if same {
-        return;
-    }
-    store.session = live
-        .map(|t| SessionTab {
-            url: t.url.clone(),
-            title: t.title.clone(),
-            page: t.page.clone(),
+/// The session as it should be persisted: every window with its non-private
+/// tabs and its frame.
+fn session_of(state: &state::BrowserState) -> Vec<SessionWindow> {
+    state
+        .windows
+        .iter()
+        .map(|w| {
+            let mut active = 0;
+            let mut tabs = Vec::new();
+            // Tab id → its index in the saved list (private tabs are left out).
+            let mut saved = std::collections::HashMap::new();
+            for (i, t) in w.tabs.iter().enumerate() {
+                // Private and agent tabs aren't part of the session.
+                if !t.owners() {
+                    continue;
+                }
+                if i == w.active {
+                    active = tabs.len();
+                }
+                saved.insert(t.id, tabs.len());
+                tabs.push(SessionTab {
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    page: t.page.clone(),
+                    pinned: t.pinned,
+                    group: t.group,
+                });
+            }
+            // A pair comes back only when both of its tabs do.
+            let splits = w
+                .splits
+                .iter()
+                .filter_map(|s| {
+                    Some(SessionSplit {
+                        left: *saved.get(&s.left)?,
+                        right: *saved.get(&s.right)?,
+                        ratio: s.ratio,
+                    })
+                })
+                .collect();
+            let groups = w
+                .groups
+                .iter()
+                .filter(|g| tabs.iter().any(|t| t.group == Some(g.id)))
+                .map(|g| SessionGroup {
+                    id: g.id,
+                    name: g.name.clone(),
+                    color: g.color.clone(),
+                    collapsed: g.collapsed,
+                })
+                .collect();
+            SessionWindow {
+                tabs,
+                active,
+                frame: w.frame,
+                splits,
+                groups,
+            }
         })
-        .collect();
-    store.session_active = active;
-    drop(store);
-    drop(state);
+        .collect()
+}
+
+/// Keep the persisted session (windows, tabs, frames) equal to what is open.
+pub fn sync_session(app: &AppHandle) {
+    let session = session_of(&state::lock(app));
+    {
+        let mut store = store::lock(app);
+        if store.session == session {
+            return;
+        }
+        store.session = session;
+    }
     store::touch(app, Dirty::Session);
 }
 
-/// Push settings + bookmarks to the chrome UI.
+/// Push settings + bookmarks to every window's chrome UI.
 pub fn emit_chrome_data(app: &AppHandle) {
+    let update = crate::update::available(app)
+        .map(|r| r.version)
+        .unwrap_or_default();
     let data = {
         let s = store::lock(app);
         ChromeData {
             settings: s.settings.clone(),
             bookmarks: s.bookmarks_view(),
+            bar: crate::bookmarks::bar_items(&s),
+            keys: crate::shortcuts::display_map(&s.settings.shortcuts),
+            update,
         }
     };
-    let _ = app.emit_to("chrome", "chrome-data", data);
+    for chrome in chrome_labels(app) {
+        let _ = app.emit_to(chrome.as_str(), "chrome-data", data.clone());
+    }
+}
+
+/// Labels of every window's chrome webview.
+pub fn chrome_labels(app: &AppHandle) -> Vec<String> {
+    state::lock(app)
+        .windows
+        .iter()
+        .map(|w| w.chrome.clone())
+        .collect()
+}
+
+/// The chrome webview of the focused window (menu-driven UI actions).
+pub fn focused_chrome_label(app: &AppHandle) -> String {
+    state::lock(app)
+        .focused()
+        .map(|w| w.chrome.clone())
+        .unwrap_or_else(|| state::MAIN_CHROME.to_string())
 }
 
 // ---- tab records ------------------------------------------------------------
@@ -180,46 +269,127 @@ fn new_tab_record(default_zoom: f64, id: usize, url: String, page: String, incog
         favicon: String::new(),
         can_back: false,
         can_forward: false,
+        pinned: false,
+        progress: 0.0,
+        security: "",
+        audible: false,
+        muted: false,
         last_active: Some(Instant::now()),
+        opener: None,
+        group: None,
+        agent: None,
+        viewport: None,
     }
 }
 
-/// Register a new tab in state and make it active; returns its id.
-fn register_tab(app: &AppHandle, url: String, page: String, incognito: bool) -> usize {
+/// Where a new tab goes in the strip and whether it takes over.
+#[derive(Clone, Copy)]
+struct Placement {
+    /// Strip index to insert at (`None` = the end).
+    at: Option<usize>,
+    /// The tab whose link opened it (see `Tab::opener`).
+    opener: Option<usize>,
+    /// Make it the active tab (and give it keyboard focus).
+    activate: bool,
+    /// Join this tab's group (when it has one) without being its link —
+    /// "New Tab in Group", a reopened tab going back into its group.
+    group_of: Option<usize>,
+}
+
+impl Placement {
+    /// End of the strip, in front — new tab, bookmark, reopened tab…
+    const FRONT: Placement = Placement {
+        at: None,
+        opener: None,
+        activate: true,
+        group_of: None,
+    };
+}
+
+/// Register a new tab at the end of window `win` and make it active.
+fn register_tab(
+    app: &AppHandle,
+    win: &str,
+    url: String,
+    page: String,
+    incognito: bool,
+) -> Option<usize> {
+    register_tab_with(app, win, url, page, incognito, Placement::FRONT)
+}
+
+/// Register a new tab in window `win` at `place`; returns its id (None if
+/// the window is gone).
+fn register_tab_with(
+    app: &AppHandle,
+    win: &str,
+    url: String,
+    page: String,
+    incognito: bool,
+    place: Placement,
+) -> Option<usize> {
     let default_zoom = store::lock(app).settings.default_zoom;
+    let zoom = crate::sites::zoom_for(app, &url, incognito).unwrap_or(default_zoom);
+    let record = !url.is_empty() && !incognito;
+    let mut state = state::lock(app);
+    let id = state.allocate_id();
+    let w = state.win_mut(win)?;
+    let mut tab = new_tab_record(zoom, id, url, page, incognito);
+    tab.opener = place.opener;
+    if place.activate {
+        w.deactivate_current(); // the tab being backgrounded starts its idle clock
+    }
+    // After the pinned tabs, never between split panes; into its opener's
+    // group (`strip.rs`).
+    let (at, group) = w.new_tab_slot(place.at, place.opener.or(place.group_of));
+    tab.group = group;
+    let url_for_history = tab.url.clone();
+    let index = w.insert_tab(at, tab);
+    if place.activate {
+        w.active = index;
+        w.expand_group_of(id);
+        w.note_active();
+    }
+    drop(state);
     // A tab opened straight on a URL (link in new tab, bookmark middle-click,
     // reopen, dropped link) is a visit too — `apply_url` only records URL
     // *changes*, so record the starting page here.
-    if !url.is_empty() && !incognito {
-        store::lock(app).record_visit(&url, "");
+    if record {
+        store::lock(app).record_visit(&url_for_history, "");
         store::touch(app, Dirty::History);
     }
-    let mut state = state::lock(app);
-    state.deactivate_current(); // the tab being backgrounded starts its idle clock
-    let id = state.allocate_id();
-    state
-        .tabs
-        .push(new_tab_record(default_zoom, id, url, page, incognito));
-    state.active = state.tabs.len() - 1;
-    state.note_active();
-    id
+    Some(id)
 }
 
 /// Drop a tab record whose webview could not be built, and re-select a
 /// sensible neighbour.
 fn unregister_failed(app: &AppHandle, id: usize) {
     crate::dbg_log!("could not create webview for tab {id}");
-    let now_empty = {
+    let empty_win = {
         let mut state = state::lock(app);
-        state.remove(id);
-        state.tabs.is_empty()
+        let win = state.window_of(id);
+        match win.as_deref().and_then(|w| state.win_mut(w)) {
+            Some(w) => {
+                w.remove(id);
+                w.tabs.is_empty().then(|| w.label.clone())
+            }
+            None => None,
+        }
     };
-    if now_empty {
+    if let Some(win) = empty_win {
         // Nothing left to show; try the home page once more (if that also
         // fails we still emit so the chrome shows an empty tab bar).
-        let id = register_tab(app, String::new(), url_util::NEW_TAB_PAGE.into(), false);
-        if !build_tab(app, id) {
-            state::lock(app).remove(id);
+        if let Some(id) = register_tab(
+            app,
+            &win,
+            String::new(),
+            url_util::NEW_TAB_PAGE.into(),
+            false,
+        ) {
+            if !build_tab(app, id) {
+                if let Some(w) = state::lock(app).win_mut(&win) {
+                    w.remove(id);
+                }
+            }
         }
     }
     layout::relayout(app);
@@ -251,81 +421,68 @@ fn target_for(url: &str, page: &str, incognito: bool) -> WebviewUrl {
 /// Internal pages other than the home page render frosted (transparent
 /// webview) to match the chrome; the wallpapered home page and web content
 /// stay opaque.
-fn is_frosted_page(url: &str, page: &str) -> bool {
+pub(crate) fn is_frosted_page(url: &str, page: &str) -> bool {
     url.is_empty() && !page.is_empty() && page != url_util::NEW_TAB_PAGE
 }
 
 // ---- webview construction ---------------------------------------------------
-
-/// Turn a wry download event into the chrome's toast notice.
-fn download_notice(event: DownloadEvent<'_>) -> Option<DownloadNotice> {
-    match event {
-        DownloadEvent::Requested { url, destination } => Some(DownloadNotice {
-            status: "started",
-            name: destination
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| url.to_string()),
-            path: destination.to_string_lossy().to_string(),
-        }),
-        DownloadEvent::Finished { url, path, success } => Some(DownloadNotice {
-            status: if success { "done" } else { "failed" },
-            name: url
-                .path_segments()
-                .and_then(|mut s| s.next_back())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| url.to_string()),
-            path: path
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default(),
-        }),
-        _ => None,
-    }
-}
 
 /// Build the webview for a registered tab (reading its URL/page/private flag
 /// from state), wiring up navigation / title / loading / new-window / download
 /// callbacks, and position it. Returns `false` if the webview could not be
 /// created (the tab record is left to the caller to roll back).
 fn build_tab(app: &AppHandle, id: usize) -> bool {
-    let Some(window) = app.get_window("main") else {
+    let Some(win_label) = state::lock(app).window_of(id) else {
+        return false;
+    };
+    let Some(window) = app.get_window(&win_label) else {
         return false;
     };
     let Some((w, h)) = layout::window_size(&window) else {
         return false;
     };
-    let (pos, size, target, incognito, transparent) = {
+    let (pos, size, target, incognito, transparent, agent) = {
         let state = state::lock(app);
-        let Some(tab) = state.tab(id) else {
+        let (Some(tab), Some(win)) = (state.tab(id), state.win(&win_label)) else {
             return false;
         };
-        let (_, pos, size) = layout::frames(&state, w, h);
+        let page = layout::geometry(state.layout, win, w, h).page;
+        // A split pane is built at its pane's frame (no resize right after).
+        let frame = crate::panes::tab_frame(win, page, id);
+        let (pos, size) = (frame.pos(), frame.size());
+        // An agent tab starts blank: its capture scripts must be in place
+        // before its first document (`agent::prepare_view`), then it loads.
+        let agent = tab.agent.is_some();
+        let target = if agent {
+            WebviewUrl::External("about:blank".parse().expect("about:blank parses"))
+        } else {
+            target_for(&tab.url, &tab.page, tab.incognito)
+        };
         (
             pos,
             size,
-            target_for(&tab.url, &tab.page, tab.incognito),
-            tab.incognito,
+            target,
+            // A temporary data store: a private tab, or an agent's own.
+            tab.ephemeral(),
             is_frosted_page(&tab.url, &tab.page),
+            agent.then(|| tab.url.clone()),
         )
     };
-    let (devtools, user_agent, reduce_transparency, dark) = {
+    let (devtools, user_agent, reduce_transparency) = {
         let s = store::lock(app);
         (
             s.settings.devtools,
             s.settings.user_agent.clone(),
-            !cfg!(target_os = "macos")
-                || s.settings.reduce_transparency
-                || native::system_reduce_transparency(),
-            s.settings.theme != "light",
+            crate::windows::reduce_transparency(&s.settings),
         )
     };
+    let dark = crate::windows::look_dark(app);
     let label = label_for(id);
 
     let title_app = app.clone();
     let load_app = app.clone();
     let nw_app = app.clone();
-    let dl_app = app.clone();
+    let agent_tab = agent.is_some();
 
     // NB: no `on_navigation` hook — wry fires it for *every* frame (ad/embed
     // iframes included), so it can't tell us the page URL. Main-frame URL
@@ -337,24 +494,39 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
             let finished = matches!(payload.event(), PageLoadEvent::Finished);
             on_page_loaded(&load_app, id, finished, payload.url().to_string());
         })
-        // `target="_blank"` links and `window.open` open a new tab (never a
-        // new OS window). Deny the popup; the tab loads the URL on its own —
-        // on the next run-loop turn, not from inside WebKit's callout.
-        .on_new_window(move |url, _features| {
+        // A script asking for a *sized* window (`window.open(url, name,
+        // "width=…,height=…")`) wants a pop-up — "Sign in with Google /
+        // Apple / GitHub", payment and OAuth windows — which only works if
+        // it keeps its `window.opener` link back to the page. That gets a
+        // real pop-up window sharing this tab's session. Everything else
+        // (`target="_blank"` links, plain `window.open`) opens a new tab:
+        // deny the request and load the URL on the next run-loop turn, not
+        // from inside WebKit's callout.
+        .on_new_window(move |url, features| {
+            // An agent tab's page opening a window or tab: another tab of
+            // that agent, in the background (never a window on screen).
+            if agent_tab {
+                if matches!(url.scheme(), "http" | "https") {
+                    defer_main(&nw_app, move |app| crate::agent::page_opened(app, id, url));
+                }
+                return NewWindowResponse::Deny;
+            }
+            if features.size().is_some() && matches!(url.scheme(), "http" | "https" | "about") {
+                return match open_popup(&nw_app, &url, features, incognito, id) {
+                    Some(window) => NewWindowResponse::Create { window },
+                    None => NewWindowResponse::Deny,
+                };
+            }
             if matches!(url.scheme(), "http" | "https") {
                 // A private tab's pop-ups/links stay private.
-                defer_main(&nw_app, move |app| open_external_as(app, url, incognito));
+                defer_main(&nw_app, move |app| open_from_tab(app, id, url, incognito));
             }
             NewWindowResponse::Deny
         })
-        // Downloads go to ~/Downloads (wry picks a non-clobbering name); the
-        // chrome shows a toast on start/finish.
-        .on_download(move |_webview, event| {
-            if let Some(notice) = download_notice(event) {
-                let _ = dl_app.emit_to("chrome", "download", notice);
-            }
-            true
-        })
+        // Downloads: wry turns responses it can't show into downloads only
+        // when a handler is set; the downloads themselves are taken over by
+        // our manager (`downloads.rs` / `native.rs`), so this never runs.
+        .on_download(|_webview, _event| true)
         .devtools(devtools);
     if incognito {
         builder = builder.incognito(true);
@@ -382,9 +554,22 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         // Ad/tracker/malware blocking (whatever has compiled so far) + pop-up
         // blocking and fraud warnings, per the user's settings.
         apply_protections(app, &view);
+        // Two-finger swipe back/forward + pinch to zoom.
+        native::enable_page_gestures(&view);
+        // A docked Web Inspector stays inside the page area.
+        native::install_inspector_dock(&view);
         // Zero-polling URL / back-forward tracking (macOS).
         let kvo_app = app.clone();
         native::observe_nav(&view, Box::new(move |nav| on_nav_state(&kvo_app, id, nav)));
+        // Agent tab: capture scripts, message handlers, then its page.
+        if let Some(url) = &agent {
+            crate::agent::prepare_view(app, &view, id);
+            if let Ok(u) = Url::parse(url) {
+                if matches!(u.scheme(), "http" | "https") {
+                    let _ = view.navigate(u);
+                }
+            }
+        }
     }
 
     layout::relayout(app);
@@ -392,14 +577,314 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
     true
 }
 
-/// Register + build a brand-new tab; rolls back on failure. Returns the id.
+/// Label of the focused browser window (where menu commands and new tabs go).
+pub fn focused_win(app: &AppHandle) -> String {
+    state::lock(app)
+        .focused_label()
+        .unwrap_or_else(|| state::MAIN_WINDOW.to_string())
+}
+
+/// Saved zoom for `url`'s site, if the user zoomed it before.
+fn site_zoom(app: &AppHandle, url: &str) -> Option<f64> {
+    store::lock(app).site_zoom(url)
+}
+
+/// Register + build a brand-new tab at the end of the focused window's strip
+/// and bring it to the front; rolls back on failure. Returns the id.
 fn open_new(app: &AppHandle, url: String, page: String, incognito: bool) -> Option<usize> {
-    let id = register_tab(app, url, page, incognito);
+    let win = focused_win(app);
+    open_new_with(app, &win, url, page, incognito, Placement::FRONT)
+}
+
+/// Register + build a brand-new tab in window `win` at `place`; rolls back
+/// on failure.
+fn open_new_with(
+    app: &AppHandle,
+    win: &str,
+    url: String,
+    page: String,
+    incognito: bool,
+    place: Placement,
+) -> Option<usize> {
+    // An installed web app keeps its one page: other tabs' links are routed
+    // (its own site into the window, the rest to Foxlite).
+    if crate::webapp::intercept_new_tab(app, win, &url) {
+        return None;
+    }
+    let id = register_tab_with(app, win, url, page, incognito, place)?;
+    if build_tab(app, id) {
+        // A child webview never takes keyboard focus by itself: without this,
+        // typing (or ⌘V) right after ⌘T went to the previous — now hidden —
+        // tab instead of the new page's search box.
+        if place.activate {
+            focus_tab(app, id);
+        }
+        Some(id)
+    } else {
+        unregister_failed(app, id);
+        None
+    }
+}
+
+/// A link in tab `opener_label` was ⌘-/middle-clicked: open it in a new tab
+/// right of its opener — in the background unless `foreground` (⇧⌘-click).
+/// Private tabs' links stay private.
+pub fn open_link_from(app: &AppHandle, opener_label: &str, url: Url, foreground: bool) {
+    let found = {
+        let state = state::lock(app);
+        state.windows.iter().find_map(|w| {
+            let tab = w.tabs.iter().find(|t| t.label() == opener_label)?;
+            Some((
+                w.label.clone(),
+                tab.id,
+                tab.incognito,
+                w.child_insert_index(tab.id),
+            ))
+        })
+    };
+    let Some((win, opener, incognito, at)) = found else {
+        return;
+    };
+    // Backstop: one real click is a "user gesture" for the whole click
+    // handler, so a page could dispatch ⌘-clicks in a loop inside it.
+    if !LINK_BURST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow(Instant::now())
+    {
+        crate::dbg_log!("⌘-click: too many new tabs at once — dropped {url}");
+        return;
+    }
+    let place = Placement {
+        at: Some(at),
+        opener: Some(opener),
+        activate: foreground,
+        group_of: None,
+    };
+    if let Some(id) = open_new_with(app, &win, url.to_string(), String::new(), incognito, place) {
+        crate::https_first::inherit(opener_label, &label_for(id));
+    }
+}
+
+/// At most `max` events within `window` (a sliding window): a backstop
+/// against pages turning one user action into a flood of new tabs or
+/// launched apps.
+pub(crate) struct Burst {
+    max: usize,
+    window: Duration,
+    times: Vec<Instant>,
+}
+
+impl Burst {
+    pub(crate) const fn new(max: usize, window: Duration) -> Self {
+        Burst {
+            max,
+            window,
+            times: Vec::new(),
+        }
+    }
+
+    /// Count an event at `now`; false = over the limit (not counted).
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        let window = self.window;
+        self.times
+            .retain(|t| now.saturating_duration_since(*t) < window);
+        if self.times.len() >= self.max {
+            return false;
+        }
+        self.times.push(now);
+        true
+    }
+}
+
+/// ⌘-/middle-clicked links opened as tabs: no person clicks faster.
+static LINK_BURST: std::sync::Mutex<Burst> =
+    std::sync::Mutex::new(Burst::new(8, Duration::from_secs(2)));
+
+/// Open a new tab as the right pane of a split with tab `of` (in `of`'s
+/// window, right of it, in its group; private when `of` is). `focus` makes
+/// it the focused pane, else `of` keeps the focus. Returns its id.
+pub fn open_split_pane(
+    app: &AppHandle,
+    of: usize,
+    url: String,
+    page: String,
+    focus: bool,
+) -> Option<usize> {
+    let (win, incognito, at) = {
+        let state = state::lock(app);
+        let w = state.windows.iter().find(|w| w.index_of(of).is_some())?;
+        let unit = w.unit_of(of);
+        let last = w.index_of(*unit.last()?)?;
+        (w.label.clone(), w.tab(of)?.incognito, last + 1)
+    };
+    let place = Placement {
+        at: Some(at),
+        opener: None,
+        activate: focus,
+        group_of: Some(of),
+    };
+    let id = register_tab_with(app, &win, url, page, incognito, place)?;
+    // Paired before the webview is built, so it is made at its pane's frame.
+    {
+        let mut state = state::lock(app);
+        if let Some(w) = state.win_mut(&win) {
+            w.split_with(of, id);
+            if !focus {
+                w.activate(of);
+            }
+        }
+    }
+    if build_tab(app, id) {
+        // Its partner may have been asleep (a background tab split).
+        wake(app, of);
+        focus_tab(app, if focus { id } else { of });
+        Some(id)
+    } else {
+        unregister_failed(app, id);
+        None
+    }
+}
+
+/// Open a tab for an AI agent (`agent::exec`): in the background of the
+/// focused window, at the end of that agent's tab group (made the first
+/// time — named after the agent), on `url` once its capture scripts are in
+/// (`build_tab`). Never takes focus or changes the tab in front. Returns
+/// its id.
+pub fn open_agent_tab(app: &AppHandle, mark: state::AgentMark, url: &Url) -> Option<usize> {
+    let win = focused_win(app);
+    let (gid, last) = {
+        let state = state::lock(app);
+        let w = state.win(&win)?;
+        if w.app_mode {
+            return None;
+        }
+        // This agent's group in this window: the one it made, if the owner
+        // hasn't ungrouped it.
+        let gid = crate::agent::group_of(&mark.client, &win).filter(|g| w.group(*g).is_some());
+        let last = gid.and_then(|g| w.group_members(g).last().copied());
+        (gid, last)
+    };
+    let place = Placement {
+        at: last.and_then(|l| {
+            state::lock(app)
+                .win(&win)
+                .and_then(|w| w.index_of(l))
+                .map(|i| i + 1)
+        }),
+        opener: None,
+        activate: false,
+        group_of: last,
+    };
+    // Registered blank (no history entry, default zoom), then marked — its
+    // webview label becomes `agent-{id}` before the webview exists.
+    let id = register_tab_with(app, &win, String::new(), String::new(), false, place)?;
+    state::mark_agent_id(id);
+    {
+        let mut state = state::lock(app);
+        let gid_new = gid.is_none().then(|| state.allocate_group_id());
+        let w = state.win_mut(&win)?;
+        if let Some(t) = w.tab_mut(id) {
+            t.url = url.to_string();
+            t.zoom = 1.0;
+            t.loading = true;
+            t.agent = Some(mark.clone());
+        }
+        if let Some(g) = gid_new {
+            let color = w.next_group_color();
+            if w.create_group(g, id, &mark.name, color) {
+                crate::agent::set_group(&mark.client, &win, g);
+            }
+        }
+    }
     if build_tab(app, id) {
         Some(id)
     } else {
         unregister_failed(app, id);
         None
+    }
+}
+
+/// Wake an asleep tab without selecting it or moving focus (an agent
+/// working in its background tab). Returns whether it has a live page.
+pub fn wake_in_background(app: &AppHandle, id: usize) -> bool {
+    revive_tab(app, id);
+    layout::relayout(app);
+    emit_current(app);
+    state::lock(app).tab(id).is_some_and(|t| !t.discarded)
+}
+
+/// Open a new tab right after tab `of` (after its split pair), in `of`'s
+/// group and window — "New Tab in Group". Returns its id.
+pub fn open_after(
+    app: &AppHandle,
+    of: usize,
+    url: String,
+    page: String,
+    activate: bool,
+) -> Option<usize> {
+    let (win, at) = {
+        let state = state::lock(app);
+        let w = state.windows.iter().find(|w| w.index_of(of).is_some())?;
+        let last = w.index_of(*w.unit_of(of).last()?)?;
+        (w.label.clone(), last + 1)
+    };
+    let place = Placement {
+        at: Some(at),
+        opener: None,
+        activate,
+        group_of: Some(of),
+    };
+    open_new_with(app, &win, url, page, false, place)
+}
+
+/// A page asked for a new tab (`target="_blank"`, `window.open`): open it in
+/// front, in the same window as `opener`, right of it.
+fn open_from_tab(app: &AppHandle, opener: usize, url: Url, incognito: bool) {
+    let found = {
+        let state = state::lock(app);
+        state.windows.iter().find_map(|w| {
+            w.index_of(opener)?;
+            Some((w.label.clone(), w.child_insert_index(opener)))
+        })
+    };
+    let (win, at) = found.unwrap_or_else(|| (focused_win(app), usize::MAX));
+    let place = Placement {
+        at: Some(at),
+        opener: Some(opener),
+        activate: true,
+        group_of: None,
+    };
+    if let Some(id) = open_new_with(app, &win, url.to_string(), String::new(), incognito, place) {
+        crate::https_first::inherit(&label_for(opener), &label_for(id));
+    }
+}
+
+/// Give keyboard focus to tab `id`'s page.
+fn focus_tab(app: &AppHandle, id: usize) {
+    if let Some(view) = app.get_webview(&label_for(id)) {
+        let _ = view.set_focus();
+    }
+}
+
+/// Give keyboard focus to the focused window's active page (after the
+/// address bar is done with it: ↵, Esc, a toolbar click…).
+pub fn focus_page(app: &AppHandle) {
+    let id = state::lock(app)
+        .active_tab()
+        .filter(|t| !t.discarded)
+        .map(|t| t.id);
+    if let Some(id) = id {
+        focus_tab(app, id);
+    }
+}
+
+/// Give keyboard focus to the focused window's chrome UI (before it focuses
+/// the address bar or the find field — a DOM `focus()` alone leaves the keys
+/// going to the page).
+pub fn focus_chrome(app: &AppHandle) {
+    if let Some(chrome) = app.get_webview(&focused_chrome_label(app)) {
+        let _ = chrome.set_focus();
     }
 }
 
@@ -413,12 +898,23 @@ pub fn open_home(app: &AppHandle, incognito: bool) {
     );
 }
 
+/// Open a home tab in window `win` (a new window's first tab).
+pub fn open_home_in(app: &AppHandle, win: &str, incognito: bool) {
+    open_new_with(
+        app,
+        win,
+        String::new(),
+        url_util::NEW_TAB_PAGE.to_string(),
+        incognito,
+        Placement::FRONT,
+    );
+}
+
 /// Open a new tab on a bundled internal page (e.g. settings.html, history.html).
-/// If that page is already open in a tab, switch to it instead.
+/// If that page is already open in a tab (in any window), switch to it.
 pub fn open_internal(app: &AppHandle, page: &str) {
     let existing = state::lock(app)
-        .tabs
-        .iter()
+        .all_tabs()
         .find(|t| t.is_internal() && t.page == page && !t.incognito)
         .map(|t| t.id);
     match existing {
@@ -429,9 +925,57 @@ pub fn open_internal(app: &AppHandle, page: &str) {
     }
 }
 
+/// Open `url` in a new front tab of window `win`.
+pub fn open_url_in(app: &AppHandle, win: &str, url: Url, incognito: bool) {
+    open_new_with(
+        app,
+        win,
+        url.to_string(),
+        String::new(),
+        incognito,
+        Placement::FRONT,
+    );
+}
+
 /// Open a new tab on an external URL and make it active.
 pub fn open_external(app: &AppHandle, url: Url) {
     open_external_as(app, url, false);
+}
+
+/// Is a tab that an action opens private? An action taken from a private
+/// tab opens a private tab (its links, its searches, its address bar):
+/// `page` — the action came from a tab's own page (its home page's search
+/// box, an internal page's link): that tab; `aimed` — from the chrome, at a
+/// particular tab (a link dropped on it): that tab; otherwise the chrome's
+/// own controls (⌘↵ in the address bar, a bookmark middle-clicked or opened
+/// from its menu) act for the tab in front of their window: `active`.
+pub fn opens_private(page: Option<bool>, aimed: Option<bool>, active: Option<bool>) -> bool {
+    page.or(aimed).or(active).unwrap_or(false)
+}
+
+/// `opens_private` for an action from webview `caller` (a chrome or a tab),
+/// aimed at tab `aimed` if any.
+pub fn private_for(app: &AppHandle, caller: &str, aimed: Option<usize>) -> bool {
+    let state = state::lock(app);
+    let page = state
+        .all_tabs()
+        .find(|t| t.label() == caller)
+        .map(|t| t.incognito);
+    let aimed = aimed.and_then(|id| state.tab(id)).map(|t| t.incognito);
+    let active = state
+        .windows
+        .iter()
+        .find(|w| w.chrome == caller)
+        .or_else(|| state.focused())
+        .and_then(|w| w.active_tab())
+        .map(|t| t.incognito);
+    opens_private(page, aimed, active)
+}
+
+/// Whether the focused window's tab in front is private (chrome-level
+/// actions from menus: they act for it).
+pub fn active_private(app: &AppHandle) -> bool {
+    state::lock(app).active_tab().is_some_and(|t| t.incognito)
 }
 
 /// Open a new (optionally private) tab on an external URL and make it active.
@@ -439,34 +983,98 @@ pub fn open_external_as(app: &AppHandle, url: Url, incognito: bool) {
     open_new(app, url.to_string(), String::new(), incognito);
 }
 
-/// Recreate the last session's tabs. Only the active one is actually loaded;
-/// the rest are created *discarded* (title only, no webview/process) and load
-/// on first click — so restoring 30 tabs costs the memory of one.
-pub fn open_restored(app: &AppHandle, session: Vec<SessionTab>, active: usize) {
-    if session.is_empty() {
-        open_home(app, false);
+/// Recreate a window of the last session in window `win`. Only the active
+/// tab is actually loaded; the rest are created *discarded* (title only, no
+/// webview/process) and load on first click — so restoring 30 tabs costs the
+/// memory of one.
+pub fn open_restored(app: &AppHandle, win: &str, session: SessionWindow) {
+    if session.tabs.is_empty() {
+        open_home_in(app, win, false);
         return;
     }
-    let active = active.min(session.len() - 1);
+    let active = session.active.min(session.tabs.len() - 1);
     let default_zoom = store::lock(app).settings.default_zoom;
-    let active_id = {
+    let zooms: Vec<f64> = session
+        .tabs
+        .iter()
+        .map(|t| site_zoom(app, &t.url).unwrap_or(default_zoom))
+        .collect();
+    let (active_id, partner) = {
         let mut state = state::lock(app);
+        // Saved group ids → fresh ones (ids are unique across windows).
+        let groups: Vec<(u64, state::Group)> = session
+            .groups
+            .iter()
+            .map(|g| {
+                (
+                    g.id,
+                    state::Group {
+                        id: state.allocate_group_id(),
+                        name: g.name.clone(),
+                        color: g.color.clone(),
+                        collapsed: g.collapsed,
+                    },
+                )
+            })
+            .collect();
+        let mut tabs = Vec::new();
         let mut active_id = 0;
-        for (i, s) in session.into_iter().enumerate() {
+        for (i, s) in session.tabs.into_iter().enumerate() {
             let id = state.allocate_id();
-            let mut tab = new_tab_record(default_zoom, id, s.url, s.page, false);
+            let mut tab = new_tab_record(zooms[i], id, s.url, s.page, false);
             tab.title = s.title;
+            tab.pinned = s.pinned;
             tab.discarded = i != active;
+            tab.group = s
+                .group
+                .and_then(|g| groups.iter().find(|(old, _)| *old == g))
+                .map(|(_, new)| new.id);
             if i == active {
                 active_id = id;
             }
-            state.tabs.push(tab);
+            tabs.push(tab);
         }
-        state.active = state.index_of(active_id).unwrap_or(0);
-        state.note_active();
-        active_id
+        // Saved indices → the new ids (before pinned tabs are moved first).
+        let splits: Vec<state::Split> = session
+            .splits
+            .iter()
+            .filter_map(|s| {
+                Some(state::Split {
+                    left: tabs.get(s.left)?.id,
+                    right: tabs.get(s.right)?.id,
+                    ratio: s.ratio,
+                })
+            })
+            .collect();
+        let Some(w) = state.win_mut(win) else {
+            return;
+        };
+        // Pinned first, keeping their order.
+        tabs.sort_by_key(|t| !t.pinned);
+        w.tabs = tabs;
+        w.groups = groups.into_iter().map(|(_, g)| g).collect();
+        w.splits = splits;
+        w.active = w.index_of(active_id).unwrap_or(0);
+        // Whatever a hand-edited or older file says, the strip is sound.
+        w.normalize();
+        w.note_active();
+        // The other pane of a split on screen is on screen too: it loads.
+        let partner = w.partner_of(active_id);
+        if let Some(t) = partner.and_then(|p| w.tab_mut(p)) {
+            t.discarded = false;
+        }
+        (active_id, partner)
     };
-    if !build_tab(app, active_id) {
+    if let Some(p) = partner {
+        if !build_tab(app, p) {
+            if let Some(t) = state::lock(app).tab_mut(p) {
+                t.discarded = true;
+            }
+        }
+    }
+    if build_tab(app, active_id) {
+        focus_tab(app, active_id);
+    } else {
         // Leave it asleep; it will be rebuilt on click.
         if let Some(t) = state::lock(app).tab_mut(active_id) {
             t.discarded = true;
@@ -483,6 +1091,11 @@ pub fn open_restored(app: &AppHandle, session: Vec<SessionTab>, active: usize) {
 /// incognito). Returns whether the tab's URL changed.
 fn apply_url(app: &AppHandle, id: usize, url: &str) -> bool {
     let internal = url_util::is_internal(url);
+    // The site's zoom for a normal tab and for a private one (which may
+    // have its own, kept in memory — `sites::zoom_for`).
+    let default_zoom = store::lock(app).settings.default_zoom;
+    let site_zoom = crate::sites::zoom_for(app, url, false).unwrap_or(default_zoom);
+    let private_zoom = crate::sites::zoom_for(app, url, true).unwrap_or(default_zoom);
     // Ignore non-web URLs (about:blank, data:, blob:) so they never clobber the
     // real page URL in the address bar.
     if !(internal || url.starts_with("http") || url.starts_with("file")) {
@@ -507,10 +1120,19 @@ fn apply_url(app: &AppHandle, id: usize, url: &str) -> bool {
         } else if tab.url != url {
             if store::host_of(&tab.url) != store::host_of(url) {
                 tab.favicon.clear();
+                // Another site: its own zoom (applied when the load
+                // finishes). An agent's tab stays at 100 %.
+                tab.zoom = if tab.agent.is_some() {
+                    1.0
+                } else if tab.incognito {
+                    private_zoom
+                } else {
+                    site_zoom
+                };
             }
             tab.url = url.to_string();
             tab.page.clear();
-            if !tab.incognito {
+            if tab.owners() {
                 visit = Some(tab.url.clone());
             }
             true
@@ -536,7 +1158,7 @@ fn on_title(app: &AppHandle, id: usize, title: String) {
             return;
         }
         tab.title = title.clone();
-        if !tab.url.is_empty() && !tab.incognito {
+        if !tab.url.is_empty() && tab.owners() {
             visit = Some(tab.url.clone());
         }
     }
@@ -555,22 +1177,50 @@ fn on_nav_state(app: &AppHandle, id: usize, nav: NavState) {
     let mut changed = {
         let mut state = state::lock(app);
         match state.tab_mut(id) {
-            Some(tab)
-                if !tab.discarded
-                    && (tab.can_back != nav.can_back || tab.can_forward != nav.can_forward) =>
-            {
+            Some(tab) if !tab.discarded => {
+                // Progress in 5 % steps: smooth enough for a 2 px bar,
+                // without a state push per network event.
+                let progress = (nav.progress * 20.0).round() / 20.0;
+                let security = security_of(&nav.url, nav.secure_content);
+                let changed = tab.can_back != nav.can_back
+                    || tab.can_forward != nav.can_forward
+                    || (tab.progress - progress).abs() > f64::EPSILON
+                    || tab.security != security
+                    || tab.audible != nav.audible;
                 tab.can_back = nav.can_back;
                 tab.can_forward = nav.can_forward;
-                true
+                tab.progress = progress;
+                tab.security = security;
+                tab.audible = nav.audible;
+                changed
             }
             _ => false,
         }
     };
     if !nav.url.is_empty() {
-        changed |= apply_url(app, id, &nav.url);
+        let url_changed = apply_url(app, id, &nav.url);
+        if url_changed {
+            crate::agent::on_url_changed(id);
+        }
+        changed |= url_changed;
     }
     if changed {
         emit_current(app);
+    }
+}
+
+/// What the address bar's padlock shows for a page.
+fn security_of(url: &str, secure_content: bool) -> &'static str {
+    if url.starts_with("https://") {
+        if secure_content {
+            "secure"
+        } else {
+            "mixed"
+        }
+    } else if url.starts_with("http://") {
+        "insecure"
+    } else {
+        ""
     }
 }
 
@@ -598,6 +1248,7 @@ pub fn poll_active_url(app: &AppHandle) {
                     url,
                     can_back: true,
                     can_forward: true,
+                    ..Default::default()
                 },
             );
         }
@@ -609,8 +1260,14 @@ pub fn poll_active_url(app: &AppHandle) {
 const FAVICON_JS: &str = r#"(function(){try{var l=document.querySelector('link[rel~="icon"]')||document.querySelector('link[rel="apple-touch-icon"]');return l&&l.href?l.href:(location.origin+'/favicon.ico')}catch(e){return ''}})()"#;
 
 fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
+    if !finished {
+        // Committed: an HTTPS-first upgrade of this tab is over.
+        crate::https_first::committed(&label_for(id), &url);
+    }
     // Main-frame URL (provisional on start, committed on finish).
     apply_url(app, id, &url);
+    // An agent waiting for this tab to load.
+    crate::agent::on_load_event(id, finished, &url);
     let mut apply_zoom: Option<(String, f64)> = None;
     let mut fetch_favicon: Option<String> = None;
     {
@@ -625,9 +1282,10 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
         if finished && !tab.url.is_empty() {
             fetch_favicon = Some(tab.label());
         }
-        // Re-apply this tab's zoom on every finished load so the default
-        // zoom (and any manual ⌘± the user set) survives navigations.
-        if finished && (tab.zoom - 1.0).abs() > f64::EPSILON {
+        // Re-apply this tab's zoom on every finished load: the site's zoom
+        // (or the default) — WebKit's page zoom otherwise carries over from
+        // the previous site.
+        if finished {
             apply_zoom = Some((tab.label(), tab.zoom));
         }
     }
@@ -659,9 +1317,14 @@ fn set_favicon(app: &AppHandle, id: usize, href: String) {
     let changed = {
         let mut state = state::lock(app);
         match state.tab_mut(id) {
+            // A private tab's remote icon would be fetched by the chrome —
+            // the normal session's data store (its cookies, its disk
+            // cache). Only an inline `data:` icon is shown; else the
+            // generic one.
+            Some(tab) if tab.ephemeral() && !is_data => false,
             Some(tab) if !tab.discarded && tab.favicon != href => {
                 tab.favicon = href.clone();
-                if !tab.incognito {
+                if tab.owners() {
                     remember = Some(tab.url.clone());
                 }
                 true
@@ -688,14 +1351,309 @@ fn set_favicon(app: &AppHandle, id: usize, href: String) {
 /// (`right`, `y`) in window logical coordinates — i.e. right-aligned under the
 /// button, so it stays inside the window. Native menus cost no webview/process
 /// and support keyboard navigation for free.
-pub fn show_menu(app: &AppHandle, right: f64, y: f64) {
-    let Some(window) = app.get_window("main") else {
+pub fn show_menu(app: &AppHandle, right: f64, y: f64, overflow: &[crate::toolbar::Overflow]) {
+    let Some(window) = app.get_window(&focused_win(app)) else {
         return;
     };
     let x = (right - menu::POPUP_WIDTH).max(4.0);
-    if let Ok(menu) = menu::build_popup(app) {
+    if let Ok(menu) = menu::build_popup(app, overflow) {
         let _ = window.popup_menu_at(&menu, LogicalPosition::new(x, y));
     }
+}
+
+/// Right-click on a tab: its context menu at (`x`, `y`) (window logical px).
+pub fn show_tab_menu(app: &AppHandle, id: usize, x: f64, y: f64) {
+    let info = {
+        let state = state::lock(app);
+        state.windows.iter().find_map(|w| {
+            let i = w.index_of(id)?;
+            let t = &w.tabs[i];
+            let unit = w.unit_of(id);
+            let last = unit.last().and_then(|u| w.index_of(*u)).unwrap_or(i);
+            let active_pinned = w.active_tab().is_some_and(|a| a.pinned && a.id != id);
+            Some((
+                w.label.clone(),
+                menu::TabMenuInfo {
+                    has_right: last + 1 < w.tabs.len(),
+                    has_others: w.tabs.len() > unit.len(),
+                    has_url: !t.url.is_empty(),
+                    pinned: t.pinned,
+                    muted: t.muted,
+                    split: w.split_of(id).is_some(),
+                    can_split: !w.app_mode && !t.pinned && !active_pinned,
+                    grouped: t.group.is_some(),
+                    groups: w
+                        .groups
+                        .iter()
+                        .filter(|g| Some(g.id) != t.group && !t.pinned)
+                        .map(|g| (g.id, g.name.clone(), g.color.clone()))
+                        .collect(),
+                    can_group: !w.app_mode && !t.pinned,
+                },
+            ))
+        })
+    };
+    let Some((win, info)) = info else {
+        return;
+    };
+    let Some(window) = app.get_window(&win) else {
+        return;
+    };
+    if let Ok(menu) = menu::build_tab_menu(app, id, &info) {
+        let _ = window.popup_menu_at(&menu, LogicalPosition::new(x, y));
+    }
+}
+
+/// Right-click in the address bar: Cut / Copy / Paste / Paste and Go / …
+/// The chrome takes keyboard focus first so the standard edit items act on
+/// the address field rather than on the page.
+pub fn show_address_menu(app: &AppHandle, x: f64, y: f64) {
+    let Some(window) = app.get_window(&focused_win(app)) else {
+        return;
+    };
+    focus_chrome(app);
+    let has_url = active_url_title(app).is_some();
+    if let Ok(menu) = menu::build_address_menu(app, has_url) {
+        let _ = window.popup_menu_at(&menu, LogicalPosition::new(x, y));
+    }
+}
+
+/// Short notice in the chrome's toast ("Link copied").
+pub fn notice(app: &AppHandle, text: &str) {
+    let _ = app.emit_to(focused_chrome_label(app).as_str(), "notice", text);
+}
+
+/// Copy the URL of tab `id` (or of the active tab) to the clipboard.
+pub fn copy_link(app: &AppHandle, id: Option<usize>) {
+    let url = {
+        let state = state::lock(app);
+        match id {
+            Some(id) => state.tab(id).map(|t| t.url.clone()),
+            None => state.active_tab().map(|t| t.url.clone()),
+        }
+    };
+    let Some(url) = url.filter(|u| !u.is_empty()) else {
+        return;
+    };
+    if native::set_clipboard_text(&url) {
+        notice(app, "Link copied");
+    }
+}
+
+/// "Paste and Go": open the clipboard text (an address or a search) in the
+/// active tab. Line breaks are dropped first — a long link pasted from an
+/// email or a chat often arrives wrapped.
+pub fn paste_and_go(app: &AppHandle) {
+    let Some(text) = native::clipboard_text() else {
+        return;
+    };
+    let text = text.replace(['\r', '\n'], "");
+    // Pasted, not typed: an `http://` in it is no choice of plain http.
+    if let Some(url) = url_util::from_address_bar(app, &text, crate::https_first::Source::Other) {
+        navigate_active(app, url);
+        focus_page(app);
+    }
+}
+
+/// Reload tab `id` (tab context menu). An asleep tab has nothing to reload —
+/// it loads fresh when selected anyway.
+pub fn reload_tab(app: &AppHandle, id: usize) {
+    if let Some(view) = app.get_webview(&label_for(id)) {
+        let _ = view.reload();
+    }
+}
+
+/// Open a copy of tab `id` right next to it, in front.
+pub fn duplicate_tab(app: &AppHandle, id: usize) {
+    let found = {
+        let state = state::lock(app);
+        state.windows.iter().find_map(|w| {
+            let i = w.index_of(id)?;
+            let t = &w.tabs[i];
+            Some((
+                w.label.clone(),
+                t.url.clone(),
+                t.page.clone(),
+                t.incognito,
+                i + 1,
+            ))
+        })
+    };
+    let Some((win, url, mut page, incognito, at)) = found else {
+        return;
+    };
+    if url.is_empty() && page.is_empty() {
+        page = url_util::NEW_TAB_PAGE.to_string();
+    }
+    // Next to it (after its split pair), in its group.
+    let place = Placement {
+        at: Some(at),
+        opener: None,
+        activate: true,
+        group_of: Some(id),
+    };
+    open_new_with(app, &win, url, page, incognito, place);
+}
+
+/// Close every tab of `keep`'s window except `keep` (which becomes the
+/// active one) — and the other pane of its split. Pinned tabs stay, as in
+/// every browser.
+pub fn close_other_tabs(app: &AppHandle, keep: usize) {
+    let ids: Vec<usize> = {
+        let mut state = state::lock(app);
+        state
+            .win_of_tab_mut(keep)
+            .map(|w| {
+                let unit = w.unit_of(keep);
+                w.tabs
+                    .iter()
+                    .filter(|t| !unit.contains(&t.id) && !t.pinned)
+                    .map(|t| t.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if ids.is_empty() {
+        return;
+    }
+    select_tab(app, keep);
+    for id in ids {
+        close_tab(app, id);
+    }
+}
+
+/// Close the tabs right of `of` — of its split pair — (keeping `of` active
+/// if one of them was).
+pub fn close_tabs_right(app: &AppHandle, of: usize) {
+    let (ids, active_closes) = {
+        let mut state = state::lock(app);
+        let Some(w) = state.win_of_tab_mut(of) else {
+            return;
+        };
+        let Some(i) = w.unit_of(of).last().and_then(|u| w.index_of(*u)) else {
+            return;
+        };
+        let ids: Vec<usize> = w.tabs[i + 1..]
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        (ids, w.active > i)
+    };
+    if ids.is_empty() {
+        return;
+    }
+    if active_closes {
+        select_tab(app, of);
+    }
+    for id in ids {
+        close_tab(app, id);
+    }
+}
+
+// ---- pop-up windows ---------------------------------------------------------
+
+/// Label prefix of pop-up windows. Capabilities only name "chrome" and
+/// "tab-*", so pages in a pop-up get no IPC access.
+const POPUP_PREFIX: &str = "popup-";
+
+static POPUP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Build the pop-up window WebKit asked for (see `build_tab`'s new-window
+/// hook). It reuses the opener's WebKit configuration — same cookies and
+/// session (private stays private), same content blocker — which is what
+/// keeps `window.opener` working. WebKit then loads the request into it.
+fn open_popup(
+    app: &AppHandle,
+    url: &Url,
+    features: NewWindowFeatures,
+    incognito: bool,
+    opener: usize,
+) -> Option<tauri::WebviewWindow> {
+    let label = format!(
+        "{POPUP_PREFIX}{}",
+        POPUP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let user_agent = store::lock(app).settings.user_agent.clone();
+    let link_app = app.clone();
+    let commit_label = label.clone();
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        &label,
+        WebviewUrl::External("about:blank".parse().ok()?),
+    )
+    .title(url.host_str().unwrap_or("Pop-up"))
+    .center()
+    .window_features(features)
+    .on_document_title_changed(|window, title| {
+        let _ = window.set_title(&title);
+    })
+    // HTTPS-first works in pop-ups too: it needs to know what committed.
+    .on_page_load(move |_window, payload| {
+        if matches!(payload.event(), PageLoadEvent::Started) {
+            crate::https_first::committed(&commit_label, payload.url().as_str());
+        }
+    })
+    // Links a pop-up opens in turn become tabs in the main window.
+    .on_new_window(move |url, _features| {
+        if matches!(url.scheme(), "http" | "https") {
+            defer_main(&link_app, move |app| open_external_as(app, url, incognito));
+        }
+        NewWindowResponse::Deny
+    });
+    if !user_agent.is_empty() {
+        builder = builder.user_agent(&user_agent);
+    }
+    match builder.build() {
+        Ok(window) => {
+            crate::dbg_log!("opened pop-up {label} for {url}");
+            // Hooks that work per web view (HTTPS-first, permissions) know
+            // it by its label from now on — before WebKit loads the request
+            // into it. It keeps its opener's typed `http://` choices.
+            native::register_popup(window.as_ref(), &label);
+            crate::https_first::inherit(&label_for(opener), &label);
+            // Closed, its page is closed in WebKit too (wry leaks it).
+            crate::windows::watch_popup(app, &window);
+            let gone = label.clone();
+            window.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    crate::https_first::forget(&gone);
+                }
+            });
+            Some(window)
+        }
+        Err(e) => {
+            crate::dbg_log!("could not open pop-up for {url}: {e}");
+            None
+        }
+    }
+}
+
+/// ⌘W while a pop-up is the front window closes the pop-up, not a tab.
+pub fn close_focused_popup(app: &AppHandle) -> bool {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with(POPUP_PREFIX) && window.is_focused().unwrap_or(false) {
+            let _ = window.close();
+            return true;
+        }
+    }
+    false
+}
+
+/// A pop-up's page called `window.close()` — `ns_window` is the address of
+/// its NSWindow. Only pop-ups are ever closed this way, never the browser.
+pub fn close_popup_window(app: &AppHandle, ns_window: usize) {
+    defer_main(app, move |app| {
+        for (label, window) in app.webview_windows() {
+            #[cfg(target_os = "macos")]
+            let same = window.ns_window().is_ok_and(|p| p as usize == ns_window);
+            #[cfg(not(target_os = "macos"))]
+            let same = false;
+            if label.starts_with(POPUP_PREFIX) && same {
+                let _ = window.close();
+            }
+        }
+    });
 }
 
 // ---- tab management ---------------------------------------------------------
@@ -703,20 +1661,38 @@ pub fn show_menu(app: &AppHandle, right: f64, y: f64) {
 /// Switch to the tab with the given id. If it was discarded (memory saver), its
 /// webview is recreated first — reloading the page it was showing.
 pub fn select_tab(app: &AppHandle, id: usize) {
-    let revive = {
+    let (revive, win, other_window) = {
         let mut state = state::lock(app);
-        let Some(i) = state.activate(id) else {
+        let focused = state.focused_label();
+        let Some(w) = state.win_of_tab_mut(id) else {
             return;
         };
-        let tab = &mut state.tabs[i];
-        if tab.discarded {
+        let Some(i) = w.activate(id) else {
+            return;
+        };
+        let win = w.label.clone();
+        let tab = &mut w.tabs[i];
+        let revive = if tab.discarded {
             tab.discarded = false;
             tab.loading = true;
             true
         } else {
             false
-        }
+        };
+        (
+            revive,
+            win.clone(),
+            focused.as_deref() != Some(win.as_str()),
+        )
     };
+    // A tab in another window (e.g. picked from tab search): bring that
+    // window forward too.
+    if other_window {
+        if let Some(window) = app.get_window(&win) {
+            let _ = window.set_focus();
+        }
+        state::lock(app).focused = win.clone();
+    }
     // `active` already points at the tab, so the new webview is created in
     // place (no create → hide → show round trip).
     if revive && !build_tab(app, id) {
@@ -725,41 +1701,53 @@ pub fn select_tab(app: &AppHandle, id: usize) {
             tab.loading = false;
         }
     }
+    // The other pane of its split shows too: it may have been asleep.
+    let partner = {
+        let state = state::lock(app);
+        state
+            .win(&win)
+            .and_then(|w| w.partner_of(id))
+            .filter(|p| state.tab(*p).is_some_and(|t| t.discarded))
+    };
+    if let Some(p) = partner {
+        revive_tab(app, p);
+    }
     layout::relayout(app);
     emit_current(app);
-    // Give keyboard focus to the page.
-    if let Some(view) = app.get_webview(&label_for(id)) {
-        let _ = view.set_focus();
+    // The link bubble belonged to the page that was showing.
+    if let Some(v) = app.get_webview(&label_for(id)) {
+        native::hide_status_bubble(&v);
     }
+    // Give keyboard focus to the page.
+    focus_tab(app, id);
 }
 
 /// Select the tab at `index` (⌘1…⌘8; ⌘9 = last).
 pub fn select_index(app: &AppHandle, index: usize, last: bool) {
     let id = {
         let state = state::lock(app);
-        if last {
-            state.tabs.last().map(|t| t.id)
-        } else {
-            state.tabs.get(index).map(|t| t.id)
-        }
+        state.focused().and_then(|w| {
+            if last {
+                w.tabs.last().map(|t| t.id)
+            } else {
+                w.tabs.get(index).map(|t| t.id)
+            }
+        })
     };
     if let Some(id) = id {
         select_tab(app, id);
     }
 }
 
-/// Cycle to the next/previous tab in strip order.
+/// Cycle to the next/previous tab in strip order (passing over tabs folded
+/// away in collapsed groups).
 pub fn select_relative(app: &AppHandle, delta: isize) {
-    let id = {
-        let state = state::lock(app);
-        let n = state.tabs.len() as isize;
-        if n == 0 {
-            return;
-        }
-        let i = (state.active as isize + delta).rem_euclid(n) as usize;
-        state.tabs[i].id
-    };
-    select_tab(app, id);
+    let id = state::lock(app)
+        .focused()
+        .and_then(|w| w.relative_tab(delta));
+    if let Some(id) = id {
+        select_tab(app, id);
+    }
 }
 
 /// Menu "Show Next/Previous Tab": by recent use when the MRU switcher is on
@@ -783,8 +1771,8 @@ struct SwitcherView {
     selected: usize,
 }
 
-fn emit_switcher(app: &AppHandle, view: Option<SwitcherView>) {
-    let _ = app.emit_to("chrome", "switcher", view);
+fn emit_switcher(app: &AppHandle, chrome: &str, view: Option<SwitcherView>) {
+    let _ = app.emit_to(chrome, "switcher", view);
 }
 
 /// Key monitor callback: ⌃⇥ steps the switcher (opening it on the first
@@ -812,17 +1800,17 @@ pub fn on_key(app: &AppHandle, action: native::KeyAction) -> bool {
 /// `delta`. Grows the chrome over the whole window so the overlay can paint
 /// above the page. No-op with fewer than two tabs.
 pub fn switcher_step(app: &AppHandle, delta: isize) {
-    let (view, opened) = {
+    let (view, opened, chrome) = {
         let mut state = state::lock(app);
-        let was_open = state.switcher.is_some();
-        let Some(sw) = state.switcher_step(delta).cloned() else {
+        let Some(w) = state.focused_mut() else {
             return;
         };
-        let tabs = sw
-            .ids
-            .iter()
-            .filter_map(|id| state.tab(*id).cloned())
-            .collect();
+        let was_open = w.switcher.is_some();
+        let Some(sw) = w.switcher_step(delta).cloned() else {
+            return;
+        };
+        let tabs = sw.ids.iter().filter_map(|id| w.tab(*id).cloned()).collect();
+        let chrome = w.chrome.clone();
         if !was_open {
             crate::dbg_log!("switcher open: {:?} selected {}", sw.ids, sw.selected);
         }
@@ -832,25 +1820,27 @@ pub fn switcher_step(app: &AppHandle, delta: isize) {
                 selected: sw.selected,
             },
             !was_open,
+            chrome,
         )
     };
     if opened {
         layout::relayout(app);
     }
-    emit_switcher(app, Some(view));
+    emit_switcher(app, &chrome, Some(view));
 }
 
 /// Close the switcher and switch to the highlighted tab (or `pick`).
 fn switcher_close(app: &AppHandle, pick: Option<usize>) -> bool {
-    let target = {
+    let (target, chrome) = {
         let mut state = state::lock(app);
-        let Some(sw) = state.switcher.take() else {
+        let Some(w) = state.windows.iter_mut().find(|w| w.switcher.is_some()) else {
             return false;
         };
-        pick.or_else(|| sw.selected_id())
+        let sw = w.switcher.take().unwrap_or_else(|| unreachable!());
+        (pick.or_else(|| sw.selected_id()), w.chrome.clone())
     };
     layout::relayout(app);
-    emit_switcher(app, None);
+    emit_switcher(app, &chrome, None);
     if let Some(id) = target {
         crate::dbg_log!("switcher commit → tab {id}");
         select_tab(app, id);
@@ -870,44 +1860,38 @@ pub fn switcher_pick(app: &AppHandle, id: usize) {
 
 /// Close the switcher without switching (Esc, click outside, focus lost).
 pub fn switcher_cancel(app: &AppHandle) -> bool {
-    let open = state::lock(app).switcher.take().is_some();
-    if open {
-        layout::relayout(app);
-        emit_switcher(app, None);
+    let closed: Vec<String> = {
+        let mut state = state::lock(app);
+        state
+            .windows
+            .iter_mut()
+            .filter_map(|w| w.switcher.take().map(|_| w.chrome.clone()))
+            .collect()
+    };
+    if closed.is_empty() {
+        return false;
     }
-    open
+    layout::relayout(app);
+    for chrome in closed {
+        emit_switcher(app, &chrome, None);
+    }
+    true
 }
 
 /// The chrome asks for room over the page for its address-bar dropdown
 /// (`None` when it closes). Coordinates are the chrome webview's size.
-pub fn set_dropdown_overlay(app: &AppHandle, size: Option<(f64, f64)>) {
+pub fn set_dropdown_overlay(app: &AppHandle, chrome: &str, size: Option<(f64, f64)>) {
     {
         let mut state = state::lock(app);
-        if state.dropdown_overlay == size {
+        let Some(w) = state.windows.iter_mut().find(|w| w.chrome == chrome) else {
+            return;
+        };
+        if w.dropdown_overlay == size {
             return;
         }
-        state.dropdown_overlay = size;
+        w.dropdown_overlay = size;
     }
     layout::relayout(app);
-}
-
-/// Settings changed the tab arrangement: relayout + repaint.
-pub fn set_vertical_tabs(app: &AppHandle, vertical: bool) {
-    {
-        let mut state = state::lock(app);
-        if state.vertical_tabs == vertical {
-            return;
-        }
-        state.vertical_tabs = vertical;
-    }
-    layout::relayout(app);
-}
-
-/// Move the tab `id` to position `to` (drag-reorder in the tab bar).
-pub fn move_tab(app: &AppHandle, id: usize, to: usize) {
-    if state::lock(app).move_tab(id, to) {
-        emit_current(app);
-    }
 }
 
 /// Close the tab's webview and free the page's memory.
@@ -922,17 +1906,19 @@ pub fn move_tab(app: &AppHandle, id: usize, to: usize) {
 fn teardown_webview(app: &AppHandle, id: usize, external: bool, incognito: bool) {
     let label = label_for(id);
     let others: Vec<String> = state::lock(app)
-        .tabs
-        .iter()
+        .all_tabs()
         .filter(|t| t.id != id && !t.discarded)
         .map(Tab::label)
         .collect();
     let Some(view) = app.get_webview(&label) else {
+        crate::agent::on_teardown(app, id, None);
         return;
     };
     // Take it off screen first so nothing paints/focuses it while it goes.
     let _ = view.hide();
-    // Private tab: its cookies/cache/storage live in an ephemeral data store
+    // An agent tab: answer a dialog it left open, drop its capture.
+    crate::agent::on_teardown(app, id, Some(&view));
+    // Private (or agent) tab: its cookies/cache/storage live in an ephemeral data store
     // that wry's leaked WKWebView would otherwise keep alive in the Networking
     // process until quit — wipe it now, while we still have the handle.
     if incognito {
@@ -942,8 +1928,10 @@ fn teardown_webview(app: &AppHandle, id: usize, external: bool, incognito: bool)
     if terminate {
         if let Some(pid) = native::web_process_pid(&view) {
             let mut protected: HashSet<i32> = HashSet::new();
-            if let Some(chrome) = app.get_webview("chrome") {
-                protected.extend(native::web_process_pid(&chrome));
+            for chrome in chrome_labels(app) {
+                if let Some(chrome) = app.get_webview(&chrome) {
+                    protected.extend(native::web_process_pid(&chrome));
+                }
             }
             for other in others {
                 if let Some(v) = app.get_webview(&other) {
@@ -989,15 +1977,16 @@ pub fn discard_idle(app: &AppHandle) {
     let ids: Vec<usize> = {
         let state = state::lock(app);
         state
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| *i != state.active && !t.incognito && !t.discarded)
-            .filter(|(_, t)| {
+            .all_tabs()
+            .filter(|t| !state.is_shown(t.id) && !t.incognito && !t.discarded && !t.audible)
+            .filter(|t| {
                 t.last_active
                     .is_some_and(|la| now.duration_since(la) >= threshold)
             })
-            .map(|(_, t)| t.id)
+            // An agent tab sleeps like any other — idle since the agent last
+            // used it, and never while a call is working in it.
+            .filter(|t| t.agent.is_none() || crate::agent::idle_for(t.id, threshold))
+            .map(|t| t.id)
             .collect()
     };
     discard_tabs(app, &ids);
@@ -1008,11 +1997,10 @@ pub fn discard_all_background(app: &AppHandle) {
     let ids: Vec<usize> = {
         let state = state::lock(app);
         state
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| *i != state.active && !t.incognito && !t.discarded)
-            .map(|(_, t)| t.id)
+            .all_tabs()
+            .filter(|t| !state.is_shown(t.id) && !t.incognito && !t.discarded)
+            .filter(|t| t.agent.is_none() || !crate::agent::busy(t.id))
+            .map(|t| t.id)
             .collect()
     };
     discard_tabs(app, &ids);
@@ -1024,7 +2012,7 @@ fn discard_tabs(app: &AppHandle, ids: &[usize]) {
     }
     for id in ids {
         // Mark first so a concurrent process-sharing check sees it as gone.
-        let external = {
+        let (external, ephemeral) = {
             let mut state = state::lock(app);
             let Some(tab) = state.tab_mut(*id) else {
                 continue;
@@ -1033,10 +2021,13 @@ fn discard_tabs(app: &AppHandle, ids: &[usize]) {
             tab.loading = false;
             tab.can_back = false;
             tab.can_forward = false;
-            !tab.is_internal()
+            tab.audible = false;
+            tab.progress = 0.0;
+            (!tab.is_internal(), tab.ephemeral())
         };
-        // (Private tabs are never discarded — see the callers' filters.)
-        teardown_webview(app, *id, external, false);
+        // (Private tabs are never discarded — see the callers' filters; an
+        // agent's temporary store is wiped like theirs.)
+        teardown_webview(app, *id, external, ephemeral);
     }
     emit_current(app);
 }
@@ -1049,42 +2040,349 @@ pub fn close_active(app: &AppHandle) {
     }
 }
 
-/// Close the tab with the given id (always keeps at least one tab open). Frees
-/// the page's RAM (see `teardown_webview`).
+/// Tabs asked to close whose page hasn't answered yet (`beforeunload`).
+static CLOSING: std::sync::Mutex<Option<HashSet<usize>>> = std::sync::Mutex::new(None);
+
+fn closing() -> std::sync::MutexGuard<'static, Option<HashSet<usize>>> {
+    CLOSING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long a page may take to answer "may I close you?" before the tab is
+/// closed anyway (a hung page must not keep its tab open). A "Leave this
+/// page?" sheet that is showing extends it.
+const CLOSE_GRACE: Duration = Duration::from_millis(1500);
+
+/// The user closes tab `id` (⌘W, ×, menus). A live web page is asked first:
+/// WebKit runs its `beforeunload`, which may put up "Leave this page?" —
+/// the tab then closes when the page agrees (`page_closed`), or stays
+/// ("Stay on Page"). Internal and sleeping tabs close at once.
 pub fn close_tab(app: &AppHandle, id: usize) {
-    let (removed, now_empty, active_id) = {
-        let mut state = state::lock(app);
-        let removed = state.remove(id).map(|tab| {
-            state.remember_closed(&tab);
-            (tab.discarded, !tab.is_internal(), tab.incognito)
-        });
-        (
-            removed,
-            state.tabs.is_empty(),
-            state.active_tab().map(|t| t.id),
-        )
-    };
-    let Some((was_discarded, external, incognito)) = removed else {
+    // An agent's tab never asks "Leave this page?".
+    let live_web_page = state::lock(app)
+        .tab(id)
+        .is_some_and(|t| !t.discarded && !t.url.is_empty() && t.agent.is_none());
+    let view = app.get_webview(&label_for(id));
+    let (true, Some(view)) = (live_web_page, view) else {
+        close_tab_now(app, id);
         return;
     };
+    {
+        let mut c = closing();
+        let set = c.get_or_insert_with(HashSet::new);
+        if !set.insert(id) {
+            // Asked again while the page is deciding: unless it is showing
+            // its question, stop waiting.
+            drop(c);
+            if !native::sheet_showing(&view) {
+                closing().as_mut().map(|s| s.remove(&id));
+                close_tab_now(app, id);
+            }
+            return;
+        }
+    }
+    if native::try_close(&view) {
+        closing().as_mut().map(|s| s.remove(&id));
+        close_tab_now(app, id);
+        return;
+    }
+    arm_close_grace(app, id);
+}
+
+fn arm_close_grace(app: &AppHandle, id: usize) {
+    let h = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(CLOSE_GRACE);
+        let inner = h.clone();
+        let _ = h.run_on_main_thread(move || {
+            let pending = closing().as_ref().is_some_and(|s| s.contains(&id));
+            if !pending {
+                return;
+            }
+            let asking = inner
+                .get_webview(&label_for(id))
+                .is_some_and(|v| native::sheet_showing(&v));
+            if asking {
+                arm_close_grace(&inner, id);
+            } else {
+                crate::dbg_log!("tab {id}: page did not answer the close request — closing");
+                closing().as_mut().map(|s| s.remove(&id));
+                close_tab_now(&inner, id);
+            }
+        });
+    });
+}
+
+fn id_of_label(app: &AppHandle, label: &str) -> Option<usize> {
+    state::lock(app)
+        .all_tabs()
+        .find(|t| t.label() == label)
+        .map(|t| t.id)
+}
+
+/// The page of tab `label` agreed to close (WebKit's `webViewDidClose:`).
+pub fn page_closed(app: &AppHandle, label: &str) {
+    let Some(id) = id_of_label(app, label) else {
+        return;
+    };
+    let was_pending = closing().as_mut().is_some_and(|s| s.remove(&id));
+    // Its window is closing and asked it: the window goes on with its next
+    // page and tears this one down with the rest.
+    if crate::windows::page_agreed(app, id) {
+        return;
+    }
+    if was_pending {
+        defer_main(app, move |app| close_tab_now(app, id));
+    }
+}
+
+/// "Stay on Page": the tab stays (and so does its window, if it was
+/// closing).
+pub fn close_cancelled(app: &AppHandle, label: &str) {
+    if let Some(id) = id_of_label(app, label) {
+        closing().as_mut().map(|s| s.remove(&id));
+        crate::windows::page_stayed(id);
+    }
+}
+
+/// Bring tab `label` forward (a background tab asking "Leave this page?").
+pub fn reveal(app: &AppHandle, label: &str) {
+    if let Some(id) = id_of_label(app, label) {
+        defer_main(app, move |app| select_tab(app, id));
+    }
+}
+
+/// Context menu "Open Link in New Window" / "Open Link in Private Tab".
+pub fn open_link_elsewhere(app: &AppHandle, opener_label: &str, url: Url, private: bool) {
+    if crate::webapp::active() {
+        // A web app has no other windows or private tabs: route the link.
+        crate::webapp::route_link(app, url.as_str());
+        return;
+    }
+    if private {
+        let win = state::lock(app)
+            .windows
+            .iter()
+            .find(|w| w.tabs.iter().any(|t| t.label() == opener_label))
+            .map(|w| w.label.clone())
+            .unwrap_or_else(|| focused_win(app));
+        open_new_with(
+            app,
+            &win,
+            url.to_string(),
+            String::new(),
+            true,
+            Placement::FRONT,
+        );
+    } else if let Some(win) = crate::windows::create_window(app, None) {
+        let incognito = state::lock(app)
+            .all_tabs()
+            .any(|t| t.label() == opener_label && t.incognito);
+        open_new_with(
+            app,
+            &win,
+            url.to_string(),
+            String::new(),
+            incognito,
+            Placement::FRONT,
+        );
+    }
+}
+
+/// Close tab `id` right away (no `beforeunload`). Frees the page's RAM (see
+/// `teardown_webview`). A window that loses its last tab closes — unless it
+/// is the only window, which gets a fresh home tab instead.
+pub fn close_tab_now(app: &AppHandle, id: usize) {
+    let closed = {
+        let mut state = state::lock(app);
+        let windows = state.windows.len();
+        let Some(w) = state.win_of_tab_mut(id) else {
+            return;
+        };
+        let was_active = w.active_tab().is_some_and(|t| t.id == id);
+        let tab = w.remove(id);
+        let info = (
+            w.label.clone(),
+            w.tabs.is_empty(),
+            w.active_tab().map(|t| t.id),
+            was_active,
+            windows > 1,
+        );
+        tab.map(|tab| {
+            state.remember_closed(&tab);
+            (tab.discarded, !tab.is_internal(), tab.ephemeral(), info)
+        })
+    };
+    let Some((
+        was_discarded,
+        external,
+        incognito,
+        (win, now_empty, active_id, was_active, other_windows),
+    )) = closed
+    else {
+        return;
+    };
+    // Its HTTPS-first choices (a typed `http://` site) go with it.
+    crate::https_first::forget(&label_for(id));
+    // Last tab of a secondary window — or a web app's page: the window goes
+    // with it (for a web app, the app quits).
+    if now_empty && (other_windows || crate::webapp::active()) {
+        if !was_discarded {
+            teardown_webview(app, id, external, incognito);
+        }
+        crate::windows::close_window(app, &win);
+        return;
+    }
     // Bring the neighbour (or a fresh home tab) forward — it takes focus and
     // covers the closing view — then tear the old page down.
     if now_empty {
-        open_home(app, false);
-    } else if let Some(aid) = active_id {
-        // The newly active tab may be asleep — wake it.
-        select_tab(app, aid);
+        open_home_in(app, &win, false);
+    } else if was_active {
+        // The newly active tab may be asleep — wake it. (Closing the focused
+        // pane of a split: the other pane fills the page area.)
+        if let Some(aid) = active_id {
+            select_tab(app, aid);
+        }
+    } else {
+        // A background tab: the page on screen stays as it is — or, for the
+        // unfocused pane of the split on screen, the focused pane takes the
+        // whole page area.
+        layout::relayout(app);
+        emit_current(app);
     }
     if !was_discarded {
         teardown_webview(app, id, external, incognito);
     }
 }
 
-/// Reopen the most recently closed tab (⌘⇧T).
+/// A window is closing: tear down every live tab in it (the same careful way
+/// closing a tab does). Its records go with the window's state.
+pub fn teardown_window_tabs(app: &AppHandle, win: &str) {
+    let tabs: Vec<(usize, bool, bool, bool)> = state::lock(app)
+        .win(win)
+        .map(|w| {
+            w.tabs
+                .iter()
+                .map(|t| (t.id, t.discarded, !t.is_internal(), t.ephemeral()))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Mark them gone first so the process-sharing checks don't count them.
+    if let Some(w) = state::lock(app).win_mut(win) {
+        for t in &mut w.tabs {
+            t.discarded = true;
+        }
+    }
+    for (id, discarded, external, incognito) in tabs {
+        crate::https_first::forget(&label_for(id));
+        if !discarded {
+            teardown_webview(app, id, external, incognito);
+        }
+    }
+}
+
+/// Make sure tab `id` (its window's active tab) has a live webview — a tab
+/// woken without switching windows or moving keyboard focus — and the
+/// other pane of its split, which shows with it.
+pub fn wake(app: &AppHandle, id: usize) {
+    let asleep: Vec<usize> = {
+        let state = state::lock(app);
+        let partner = state
+            .windows
+            .iter()
+            .find(|w| w.index_of(id).is_some())
+            .and_then(|w| w.partner_of(id).filter(|_| w.is_visible(id)));
+        std::iter::once(id)
+            .chain(partner)
+            .filter(|t| state.tab(*t).is_some_and(|t| t.discarded))
+            .collect()
+    };
+    for t in asleep {
+        revive_tab(app, t);
+    }
+    layout::relayout(app);
+    emit_current(app);
+}
+
+/// Rebuild an asleep tab's webview (it reloads its page). Leaves it asleep
+/// when that fails.
+fn revive_tab(app: &AppHandle, id: usize) {
+    let revive = {
+        let mut state = state::lock(app);
+        match state.tab_mut(id) {
+            Some(t) if t.discarded => {
+                t.discarded = false;
+                t.loading = true;
+                true
+            }
+            _ => false,
+        }
+    };
+    if revive && !build_tab(app, id) {
+        if let Some(t) = state::lock(app).tab_mut(id) {
+            t.discarded = true;
+            t.loading = false;
+        }
+    }
+}
+
+/// Pin / unpin tab `id`: pinned tabs sit, icon-only, at the start of the
+/// strip (in pin order) and come back with the session. Pinning ends its
+/// split and takes it out of its group (`strip.rs`).
+pub fn toggle_pinned(app: &AppHandle, id: usize) {
+    {
+        let mut state = state::lock(app);
+        let Some(w) = state.win_of_tab_mut(id) else {
+            return;
+        };
+        let Some(pinned) = w.tab(id).map(|t| !t.pinned) else {
+            return;
+        };
+        w.set_pinned(id, pinned);
+    }
+    // A pane that left its split may change what shows.
+    layout::relayout(app);
+    emit_current(app);
+}
+
+/// Mute / unmute tab `id`.
+pub fn toggle_muted(app: &AppHandle, id: usize) {
+    let muted = {
+        let mut state = state::lock(app);
+        let Some(t) = state.tab_mut(id) else {
+            return;
+        };
+        t.muted = !t.muted;
+        t.muted
+    };
+    if let Some(view) = app.get_webview(&label_for(id)) {
+        native::set_muted(&view, muted);
+    }
+    emit_current(app);
+}
+
+/// Reopen the most recently closed tab (⌘⇧T) — back into its group when
+/// that group is still open in the focused window (at its end).
 pub fn reopen_closed(app: &AppHandle) {
     let Some(closed) = state::lock(app).recently_closed.pop() else {
         return;
     };
+    let last_of_group = closed.group.and_then(|g| {
+        state::lock(app)
+            .focused()
+            .and_then(|w| w.group_members(g).last().copied())
+    });
+    if let Some(last) = last_of_group {
+        let url = Url::parse(&closed.url)
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        let page = if url.is_empty() && closed.page.is_empty() {
+            url_util::NEW_TAB_PAGE.to_string()
+        } else {
+            closed.page
+        };
+        open_after(app, last, url, page, true);
+        return;
+    }
     if closed.url.is_empty() {
         if closed.page.is_empty() || closed.page == url_util::NEW_TAB_PAGE {
             open_home(app, false);
@@ -1096,11 +2394,50 @@ pub fn reopen_closed(app: &AppHandle) {
     }
 }
 
-/// Navigate the active tab to `url`.
+/// Navigate the active tab to `url` — Foxlite's own doing (the address
+/// bar, Home, a bookmark), so one of its own pages may load there
+/// (`native::expect_app_load`; a page asking for one is refused).
 pub fn navigate_active(app: &AppHandle, url: Url) {
     with_active(app, |v| {
+        if crate::url_util::is_app_scheme(url.scheme()) {
+            native::expect_app_load(v.label());
+        }
         let _ = v.navigate(url);
     });
+}
+
+/// Toolbar ▸ Home: the home page in the focused window's active tab (the
+/// bundled page, on the app's own origin — taken from the chrome's address,
+/// so it is right on every platform).
+pub fn go_home(app: &AppHandle) {
+    let (incognito, home) = {
+        let state = state::lock(app);
+        match state.active_tab() {
+            Some(t) => (
+                t.incognito,
+                t.is_internal() && t.page == url_util::NEW_TAB_PAGE,
+            ),
+            None => return,
+        }
+    };
+    if home {
+        return;
+    }
+    let Some(base) = app
+        .get_webview(&focused_chrome_label(app))
+        .and_then(|c| c.url().ok())
+    else {
+        return;
+    };
+    let page = if incognito {
+        format!("{}?incognito=1", url_util::NEW_TAB_PAGE)
+    } else {
+        url_util::NEW_TAB_PAGE.to_string()
+    };
+    if let Ok(url) = base.join(&page) {
+        navigate_active(app, url);
+        focus_page(app);
+    }
 }
 
 /// Run a snippet of JS in the active tab.
@@ -1216,25 +2553,24 @@ pub fn set_user_agent_all(app: &AppHandle, ua: &str) {
 /// private or asleep.
 pub fn clear_site_data(app: &AppHandle) {
     let incognito: HashSet<String> = state::lock(app)
-        .tabs
-        .iter()
-        .filter(|t| t.incognito)
+        .all_tabs()
+        .filter(|t| t.ephemeral())
         .map(Tab::label)
         .collect();
     let view = tab_webviews(app)
         .into_iter()
         .find(|v| !incognito.contains(v.label()))
-        .or_else(|| app.get_webview("chrome"));
+        .or_else(|| app.get_webview(state::MAIN_CHROME));
     if let Some(v) = view {
         let _ = v.clear_all_browsing_data();
     }
 }
 
-/// All live `tab-*` webviews.
+/// All live tab webviews (`tab-*`, and agents' `agent-*`).
 fn tab_webviews(app: &AppHandle) -> Vec<tauri::Webview> {
     app.webviews()
         .into_iter()
-        .filter(|(label, _)| label.starts_with("tab-"))
+        .filter(|(label, _)| state::is_tab_label(label))
         .map(|(_, v)| v)
         .collect()
 }
@@ -1260,35 +2596,203 @@ fn find_js(query: &str, forward: bool) -> String {
     format!("window.find({literal}, false, {backwards}, true, false, true, false)")
 }
 
-/// Find `query` in the active page using the WebView's built-in `window.find`.
+/// Find `query` in the focused window's page: WebKit's find (all matches
+/// highlighted, "i of n" reported to the find bar), else `window.find`.
 pub fn find_in_page(app: &AppHandle, query: &str, forward: bool) {
-    run_js_active(app, &find_js(query, forward));
+    let native = active_view(app).is_some_and(|v| native::find(&v, query.to_string(), !forward));
+    if !native {
+        run_js_active(app, &find_js(query, forward));
+    }
 }
 
-pub fn find_clear(app: &AppHandle) {
-    run_js_active(app, "window.getSelection().removeAllRanges()");
-}
-
-/// Zoom the active tab: `reset` snaps to 1.0, otherwise add `delta` (clamped).
-pub fn zoom_active(app: &AppHandle, delta: f64, reset: bool) {
-    let info = {
-        let mut state = state::lock(app);
-        let active = state.active;
-        state.tabs.get_mut(active).map(|tab| {
-            tab.zoom = if reset {
-                1.0
+/// Remove find's highlights from the focused window's active page, or from
+/// its tab `tab` (a split pane the focus just left).
+pub fn find_clear(app: &AppHandle, tab: Option<usize>) {
+    let view = match tab {
+        Some(id) => {
+            let ours = state::lock(app)
+                .focused()
+                .is_some_and(|w| w.index_of(id).is_some());
+            if ours {
+                app.get_webview(&label_for(id))
             } else {
-                (tab.zoom + delta).clamp(0.3, 3.0)
-            };
-            (tab.label(), tab.zoom)
+                None
+            }
+        }
+        None => active_view(app),
+    };
+    match view {
+        Some(v) => native::find_done(&v),
+        None if tab.is_none() => run_js_active(app, "window.getSelection().removeAllRanges()"),
+        None => {}
+    }
+}
+
+/// Find results from WebKit → the find bar of that tab's window.
+#[derive(serde::Serialize, Clone)]
+struct FindResult {
+    matches: usize,
+    /// 0-based index of the current match, -1 if none.
+    index: isize,
+}
+
+/// Route WebKit's find results to the right window's find bar (setup).
+pub fn install_find_hook(app: &AppHandle) {
+    let h = app.clone();
+    native::set_find_hook(Box::new(move |label, matches, index| {
+        let chrome = {
+            let state = state::lock(&h);
+            state
+                .windows
+                .iter()
+                .find(|w| w.tabs.iter().any(|t| t.label() == label))
+                .map(|w| w.chrome.clone())
+        };
+        if let Some(chrome) = chrome {
+            let _ = h.emit_to(
+                chrome.as_str(),
+                "find-result",
+                FindResult { matches, index },
+            );
+        }
+    }));
+}
+
+/// The focused window's active tab webview.
+fn active_view(app: &AppHandle) -> Option<tauri::Webview> {
+    let label = state::lock(app).active_tab().map(Tab::label)?;
+    app.get_webview(&label)
+}
+
+/// Zoom the focused window's active page: `reset` goes back to the default
+/// zoom, otherwise add `delta` (clamped). The level is remembered for the
+/// site and applied to every open tab of that site, like other browsers.
+pub fn zoom_active(app: &AppHandle, delta: f64, reset: bool) {
+    let default_zoom = store::lock(app).settings.default_zoom;
+    let found = {
+        let mut state = state::lock(app);
+        state.focused_mut().and_then(|w| {
+            let i = w.active;
+            w.tabs.get_mut(i).map(|tab| {
+                tab.zoom = if reset {
+                    default_zoom
+                } else {
+                    ((tab.zoom + delta) * 100.0).round() / 100.0
+                }
+                .clamp(0.3, 3.0);
+                (tab.id, tab.url.clone(), tab.zoom, tab.incognito)
+            })
         })
     };
-    if let Some((label, factor)) = info {
-        if let Some(view) = app.get_webview(&label) {
-            let _ = view.set_zoom(factor);
+    let Some((id, url, zoom, private)) = found else {
+        return;
+    };
+    let mut targets = vec![label_for(id)];
+    if let Some(host) = store::host_of(&url) {
+        // A private tab's level stays in memory and with private tabs; a
+        // normal tab's is saved and goes to normal tabs.
+        crate::sites::remember_zoom(app, &host, zoom, private);
+        let mut state = state::lock(app);
+        for w in &mut state.windows {
+            for t in &mut w.tabs {
+                if t.id != id
+                    && !t.discarded
+                    && t.agent.is_none()
+                    && t.incognito == private
+                    && store::host_of(&t.url).as_deref() == Some(host.as_str())
+                {
+                    t.zoom = zoom;
+                    targets.push(t.label());
+                }
+            }
         }
-        emit_current(app);
     }
+    for label in targets {
+        if let Some(view) = app.get_webview(&label) {
+            let _ = view.set_zoom(zoom);
+        }
+    }
+    emit_current(app);
+}
+
+/// May a tab be offered ("Switch to tab") in the dropdown shown for the
+/// tab in front (`viewer`)? Private tabs never show up for a normal tab or
+/// page — their titles and addresses stay in the private session — but a
+/// private tab is offered the other private tabs of its own window. Every
+/// normal tab is offered to everyone. (The strip and the ⌃⇥ switcher show
+/// a window's tabs as they are.) Args: (private, window) of each.
+pub fn offers_tab(viewer: (bool, &str), tab: (bool, &str)) -> bool {
+    !tab.0 || (viewer.0 && viewer.1 == tab.1)
+}
+
+/// Open tabs (any window, not the one in front) whose title or address
+/// contains every word of `query`, as "Switch to tab" suggestions for the
+/// address bar of the window whose chrome is `chrome` (also ⇧⌘A's tab
+/// search) — the ones `offers_tab` allows its tab in front.
+pub fn matching_tabs(
+    app: &AppHandle,
+    chrome: &str,
+    query: &str,
+    limit: usize,
+) -> Vec<store::Suggestion> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let state = state::lock(app);
+    let Some(win) = state
+        .windows
+        .iter()
+        .find(|w| w.chrome == chrome)
+        .or_else(|| state.focused())
+    else {
+        return Vec::new();
+    };
+    let front = win.active_tab().map(|t| t.id);
+    let viewer = (
+        win.active_tab().is_some_and(|t| t.incognito),
+        win.label.as_str(),
+    );
+    let offered: HashSet<usize> = state
+        .windows
+        .iter()
+        .flat_map(|w| {
+            w.tabs
+                .iter()
+                .filter(move |t| offers_tab(viewer, (t.incognito, w.label.as_str())))
+                .map(|t| t.id)
+        })
+        .collect();
+    // A tab's group (name, colour): the row shows it, and its name matches.
+    let group_of = |t: &Tab| {
+        let g = t.group?;
+        state
+            .windows
+            .iter()
+            .find_map(|w| w.group(g))
+            .map(|g| (g.name.clone(), g.color.clone()))
+    };
+    state
+        .all_tabs()
+        .filter(|t| Some(t.id) != front && !t.url.is_empty() && offered.contains(&t.id))
+        .filter(|t| {
+            let (u, ti) = (t.url.to_lowercase(), t.title.to_lowercase());
+            let g = group_of(t).map(|g| g.0.to_lowercase()).unwrap_or_default();
+            words.iter().all(|w| {
+                u.contains(w.as_str()) || ti.contains(w.as_str()) || g.contains(w.as_str())
+            })
+        })
+        .take(limit)
+        .map(|t| store::Suggestion {
+            kind: "tab",
+            url: t.url.clone(),
+            title: t.title.clone(),
+            favicon: t.favicon.clone(),
+            query: String::new(),
+            tab: Some(t.id),
+            group: group_of(t),
+        })
+        .collect()
 }
 
 /// URL and title of the active tab (for bookmarking the current page).
@@ -1333,8 +2837,7 @@ fn display_title(t: &Tab) -> String {
 /// Physical memory footprint per tab and overall (macOS; zeros elsewhere).
 pub fn memory_report(app: &AppHandle) -> MemoryReport {
     let labels: Vec<(usize, String, String)> = state::lock(app)
-        .tabs
-        .iter()
+        .all_tabs()
         .filter(|t| !t.discarded)
         .map(|t| (t.id, t.label(), display_title(t)))
         .collect();
@@ -1351,11 +2854,13 @@ pub fn memory_report(app: &AppHandle) -> MemoryReport {
     };
 
     let mut app_bytes = count(native::own_pid(), &mut seen);
-    if let Some(pid) = app
-        .get_webview("chrome")
-        .and_then(|c| native::web_process_pid(&c))
-    {
-        app_bytes += count(pid, &mut seen);
+    for chrome in chrome_labels(app) {
+        if let Some(pid) = app
+            .get_webview(&chrome)
+            .and_then(|c| native::web_process_pid(&c))
+        {
+            app_bytes += count(pid, &mut seen);
+        }
     }
     let mut tabs = Vec::with_capacity(labels.len());
     for (id, label, title) in labels {
@@ -1406,6 +2911,8 @@ fn apply_protections(app: &AppHandle, view: &tauri::Webview) {
     };
     native::blocker_apply(view, cats);
     native::set_page_policies(view, popups, fraud);
+    // Fingerprinting protection + tracking prevention for its data store.
+    crate::privacy::apply_to_view(app, view);
 }
 
 /// Called once the rule lists have compiled: attach them to every open tab.
@@ -1424,6 +2931,59 @@ pub fn apply_protections_all(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tabs_opened_from_a_private_tab_are_private() {
+        // From a page: its own tab decides (a private home page's ⌘↵).
+        assert!(opens_private(Some(true), None, Some(false)));
+        assert!(!opens_private(Some(false), None, Some(true)));
+        // From the chrome, at a tab (a link dropped on it): that tab.
+        assert!(opens_private(None, Some(true), Some(false)));
+        assert!(!opens_private(None, Some(false), Some(true)));
+        // The chrome's own controls (address bar ⌘↵, a bookmark
+        // middle-clicked): the tab in front.
+        assert!(opens_private(None, None, Some(true)));
+        assert!(!opens_private(None, None, Some(false)));
+        // Nothing known: a normal tab.
+        assert!(!opens_private(None, None, None));
+    }
+
+    #[test]
+    fn private_tabs_stay_out_of_other_tabs_suggestions() {
+        // Normal tabs are offered to everyone.
+        assert!(offers_tab((false, "main"), (false, "win-1")));
+        assert!(offers_tab((true, "main"), (false, "win-1")));
+        // A private tab: never to a normal tab or page, in any window…
+        assert!(!offers_tab((false, "main"), (true, "main")));
+        assert!(!offers_tab((false, "win-1"), (true, "main")));
+        // …but to a private tab of its own window.
+        assert!(offers_tab((true, "main"), (true, "main")));
+        assert!(!offers_tab((true, "win-1"), (true, "main")));
+    }
+
+    #[test]
+    fn bursts_are_capped() {
+        let mut b = Burst::new(3, Duration::from_secs(2));
+        let t = Instant::now();
+        assert!(b.allow(t));
+        assert!(b.allow(t + Duration::from_millis(10)));
+        assert!(b.allow(t + Duration::from_millis(20)));
+        // A loop of clicks inside one gesture: the rest are dropped…
+        for i in 0..100 {
+            assert!(!b.allow(t + Duration::from_millis(30 + i)));
+        }
+        // …and dropped ones don't count: a slot frees up as each counted
+        // one leaves the window (t+0 and t+10 have by t+2015, t+20 hasn't).
+        assert!(b.allow(t + Duration::from_millis(2015)));
+        assert!(b.allow(t + Duration::from_millis(2016)));
+        assert!(!b.allow(t + Duration::from_millis(2017)));
+        // A whole window later, room for a full burst again.
+        let later = t + Duration::from_secs(10);
+        assert!(b.allow(later));
+        assert!(b.allow(later));
+        assert!(b.allow(later));
+        assert!(!b.allow(later));
+    }
 
     #[test]
     fn find_js_escapes_everything() {
@@ -1454,27 +3014,6 @@ mod tests {
         assert!(!some.contains(blocklist::CATEGORY_PRIVACY));
         assert!(some.contains(blocklist::CATEGORY_SECURITY));
         assert!(!some.contains(blocklist::CATEGORY_ANNOYANCES));
-    }
-
-    #[test]
-    fn download_notice_names_files() {
-        let url: Url = "https://example.com/dl/report.pdf?x=1".parse().unwrap();
-        let n = download_notice(DownloadEvent::Finished {
-            url: url.clone(),
-            path: Some(std::path::PathBuf::from("/tmp/report.pdf")),
-            success: true,
-        })
-        .unwrap();
-        assert_eq!(
-            (n.status, n.name.as_str(), n.path.as_str()),
-            ("done", "report.pdf", "/tmp/report.pdf")
-        );
-        let n = download_notice(DownloadEvent::Requested {
-            url,
-            destination: &mut std::path::PathBuf::from("/Users/x/Downloads/report.pdf"),
-        })
-        .unwrap();
-        assert_eq!((n.status, n.name.as_str()), ("started", "report.pdf"));
     }
 
     #[test]
