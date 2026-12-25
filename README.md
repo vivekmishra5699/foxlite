@@ -8,7 +8,6 @@
 Blocks ads and trackers, puts idle tabs to sleep, and stays out of your way.
 
 [![Latest release](https://img.shields.io/github/v/release/vivekmishra5699/foxlite?label=release&color=c2571a)](https://github.com/vivekmishra5699/foxlite/releases/latest)
-[![CI](https://github.com/vivekmishra5699/foxlite/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vivekmishra5699/foxlite/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
 [**Download for macOS**](https://github.com/vivekmishra5699/foxlite/releases/latest) ·
