@@ -138,6 +138,12 @@ pub struct Settings {
     /// When the update check last ran (epoch seconds; 0 = never). Kept by
     /// `update.rs`, not by the settings page.
     pub update_checked_at: u64,
+    /// Offer to save the passwords typed on sites (`passwords`).
+    pub offer_passwords: bool,
+    /// List a site's saved logins under its login fields.
+    pub fill_passwords: bool,
+    /// Ask for Touch ID / the login password before filling one in.
+    pub confirm_fill: bool,
     /// The newest release the last successful check found.
     pub update_latest: Option<crate::update::Release>,
     /// Web service "Translate Page" opens the page through ("google" |
@@ -203,6 +209,9 @@ impl Default for Settings {
             shortcuts: Default::default(),
             check_updates: true,
             update_checked_at: 0,
+            offer_passwords: true,
+            fill_passwords: true,
+            confirm_fill: false,
             update_latest: None,
             translate_provider: "google".into(),
             bangs: true,
@@ -341,6 +350,9 @@ pub struct SiteSettings {
     pub camera: Option<bool>,
     pub microphone: Option<bool>,
     pub location: Option<bool>,
+    /// Ads and trackers: `Some(false)` = let them through here (see
+    /// `blocking`).
+    pub blocking: Option<bool>,
 }
 
 impl SiteSettings {
@@ -437,7 +449,7 @@ pub struct Store {
     history_rewrite_since: Option<Instant>,
 }
 
-fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

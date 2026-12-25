@@ -90,6 +90,12 @@ pub const ACTIONS: &[Action] = &[
         "Edit",
         "Shift+CmdOrCtrl+KeyC",
     ),
+    act(
+        "fill-password",
+        "Fill Password…",
+        "Edit",
+        "CmdOrCtrl+Backslash",
+    ),
     act("find", "Find…", "Edit", "CmdOrCtrl+KeyF"),
     act("focus-address", "Open Location…", "Edit", "CmdOrCtrl+KeyL"),
     act(

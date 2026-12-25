@@ -1,0 +1,597 @@
+//! Small native panels over a page (macOS): the list of saved logins under
+//! a login field, and the "Save this password?" question in the page's
+//! top-right corner. AppKit views in the window, above the page's view: the
+//! page can't draw one, cover one or see that one is there, and none ever
+//! takes the keyboard from the page.
+//!
+//! One list at most (there is one focused field); one question per tab,
+//! which hides and comes back with its tab. Nothing is allocated while no
+//! panel shows, and `sync` (called after every layout pass) then returns at
+//! once.
+
+/// One row of the list.
+pub struct Row {
+    pub title: String,
+    /// SF Symbol name.
+    pub symbol: &'static str,
+}
+
+/// What the question panel says.
+#[derive(Clone)]
+pub struct Question {
+    pub title: String,
+    pub detail: String,
+    /// The user name, which can be corrected before saving.
+    pub user: String,
+    pub yes: &'static str,
+    /// "Never for This Site"; empty = no such button.
+    pub never: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Yes, with the (corrected) user name.
+    Yes(String),
+    NotNow,
+    Never,
+}
+
+/// A list row was clicked (its index).
+pub type Pick = Box<dyn Fn(usize)>;
+pub type Answered = Box<dyn FnOnce(Answer)>;
+
+/// Clicks this soon after the list appeared weren't meant for it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const TOO_SOON_MS: u128 = 350;
+
+const GAP: f64 = 4.0;
+
+/// Where a panel of `size` goes for the field at `field` (x, y, w, h) in a
+/// page of `page` (all from the page's top left): under the field, over it
+/// when there is no room below, always inside the page.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn drop_at(field: [f64; 4], size: (f64, f64), page: (f64, f64)) -> (f64, f64) {
+    let [fx, fy, _, fh] = field;
+    let below = fy + fh + GAP;
+    let above = fy - GAP - size.1;
+    let y = if below + size.1 <= page.1 || above < 0.0 {
+        below
+    } else {
+        above
+    };
+    let inside = |v: f64, len: f64, room: f64| v.min(room - len - GAP).max(GAP);
+    (inside(fx, size.0, page.0), inside(y, size.1, page.1))
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject};
+    use objc2::{class, define_class, msg_send, sel, DefinedClass, MainThreadMarker};
+    use objc2_app_kit::NSView;
+    use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+    use objc2_web_kit::WKWebView;
+    use tauri::Webview;
+
+    use super::{drop_at, Answer, Answered, Pick, Question, Row, TOO_SOON_MS};
+    use crate::native::with_view;
+
+    const ROW: f64 = 28.0;
+    const PAD: f64 = 6.0;
+    const ASK_W: f64 = 330.0;
+
+    struct Panel {
+        view: Retained<AnyObject>,
+        page: objc2::rc::Weak<WKWebView>,
+        /// Buttons hold their target weakly.
+        _target: Retained<Target>,
+    }
+
+    struct List {
+        label: String,
+        panel: Panel,
+        since: Instant,
+    }
+
+    thread_local! {
+        static LIST: RefCell<Option<List>> = const { RefCell::new(None) };
+        static ASKS: RefCell<HashMap<String, Panel>> = RefCell::new(HashMap::new());
+    }
+
+    pub struct TargetIvars {
+        act: Box<dyn Fn(isize)>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = objc2::MainThreadOnly]
+        #[name = "FoxlitePanelTarget"]
+        #[ivars = TargetIvars]
+        pub struct Target;
+
+        impl Target {
+            #[unsafe(method(act:))]
+            fn act(&self, sender: &AnyObject) {
+                let tag: isize = unsafe { msg_send![sender, tag] };
+                (self.ivars().act)(tag);
+            }
+        }
+
+        unsafe impl NSObjectProtocol for Target {}
+    );
+
+    fn target(act: Box<dyn Fn(isize)>) -> Option<Retained<Target>> {
+        let mtm = MainThreadMarker::new()?;
+        let this = mtm.alloc::<Target>().set_ivars(TargetIvars { act });
+        Some(unsafe { msg_send![super(this), init] })
+    }
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    /// A rounded, bordered, opaque box with a shadow, in the window's own
+    /// colours.
+    unsafe fn card(w: f64, h: f64) -> Retained<AnyObject> {
+        let b: Retained<AnyObject> =
+            msg_send![msg_send![class!(NSBox), alloc], initWithFrame: rect(0.0, 0.0, w, h)];
+        let _: () = msg_send![&*b, setBoxType: 4usize]; // NSBoxCustom
+        let _: () = msg_send![&*b, setTitlePosition: 0usize]; // NSNoTitle
+        let _: () = msg_send![&*b, setBorderWidth: 1.0f64];
+        let _: () = msg_send![&*b, setCornerRadius: 9.0f64];
+        let _: () = msg_send![&*b, setContentViewMargins: NSSize::new(0.0, 0.0)];
+        let fill: Retained<AnyObject> = msg_send![class!(NSColor), windowBackgroundColor];
+        let line: Retained<AnyObject> = msg_send![class!(NSColor), separatorColor];
+        let _: () = msg_send![&*b, setFillColor: &*fill];
+        let _: () = msg_send![&*b, setBorderColor: &*line];
+        let _: () = msg_send![&*b, setWantsLayer: true];
+        let shadow: Retained<AnyObject> = msg_send![class!(NSShadow), new];
+        let _: () = msg_send![&*shadow, setShadowBlurRadius: 14.0f64];
+        let _: () = msg_send![&*shadow, setShadowOffset: NSSize::new(0.0, -4.0)];
+        let dark: Retained<AnyObject> =
+            msg_send![class!(NSColor), colorWithWhite: 0.0f64, alpha: 0.3f64];
+        let _: () = msg_send![&*shadow, setShadowColor: &*dark];
+        let _: () = msg_send![&*b, setShadow: &*shadow];
+        b
+    }
+
+    /// Add `child` to `card` at (x, y from the card's top).
+    unsafe fn put(card: &AnyObject, child: &AnyObject, x: f64, top: f64, w: f64, h: f64) {
+        let bounds: NSRect = msg_send![card, frame];
+        let _: () = msg_send![child, setFrame: rect(x, bounds.size.height - top - h, w, h)];
+        let content: Retained<AnyObject> = msg_send![card, contentView];
+        let _: () = msg_send![&*content, addSubview: child];
+    }
+
+    unsafe fn text(s: &str, size: f64, bold: bool, dim: bool) -> Retained<AnyObject> {
+        let t: Retained<AnyObject> =
+            msg_send![class!(NSTextField), labelWithString: &*NSString::from_str(s)];
+        let font: Retained<AnyObject> = if bold {
+            msg_send![class!(NSFont), boldSystemFontOfSize: size]
+        } else {
+            msg_send![class!(NSFont), systemFontOfSize: size]
+        };
+        let _: () = msg_send![&*t, setFont: &*font];
+        let _: () = msg_send![&*t, setLineBreakMode: 5isize]; // truncate in the middle
+        if dim {
+            let c: Retained<AnyObject> = msg_send![class!(NSColor), secondaryLabelColor];
+            let _: () = msg_send![&*t, setTextColor: &*c];
+        }
+        t
+    }
+
+    unsafe fn button(title: &str, target: &Target, tag: isize) -> Retained<AnyObject> {
+        let b: Retained<AnyObject> = msg_send![
+            class!(NSButton),
+            buttonWithTitle: &*NSString::from_str(title),
+            target: target,
+            action: sel!(act:)
+        ];
+        let _: () = msg_send![&*b, setTag: tag];
+        // The page keeps the keyboard.
+        let _: () = msg_send![&*b, setRefusesFirstResponder: true];
+        b
+    }
+
+    /// A menu-like row: symbol, title, highlighted under the mouse.
+    unsafe fn list_row(row: &Row, target: &Target, tag: isize) -> Retained<AnyObject> {
+        let b = button(&row.title, target, tag);
+        let _: () = msg_send![&*b, setBezelStyle: 13usize]; // accessory bar
+        let _: () = msg_send![&*b, setShowsBorderOnlyWhileMouseInside: true];
+        let _: () = msg_send![&*b, setAlignment: 0isize]; // left
+        let cell: *mut AnyObject = msg_send![&*b, cell];
+        if !cell.is_null() {
+            let _: () = msg_send![cell, setLineBreakMode: 5isize];
+        }
+        let symbol: Option<Retained<AnyObject>> = msg_send![
+            class!(NSImage),
+            imageWithSystemSymbolName: &*NSString::from_str(row.symbol),
+            accessibilityDescription: std::ptr::null::<NSString>()
+        ];
+        if let Some(symbol) = symbol {
+            let _: () = msg_send![&*b, setImage: &*symbol];
+            let _: () = msg_send![&*b, setImagePosition: 7isize]; // leading
+            let _: () = msg_send![&*b, setImageHugsTitle: true];
+        }
+        b
+    }
+
+    /// The list's card for `rows` and its size.
+    pub(crate) unsafe fn list_card(
+        rows: &[Row],
+        width: f64,
+        target: &Target,
+    ) -> (Retained<AnyObject>, f64, f64) {
+        let w = width.clamp(240.0, 380.0);
+        let h = rows.len() as f64 * ROW + 2.0 * PAD;
+        let card = card(w, h);
+        for (i, row) in rows.iter().enumerate() {
+            let b = list_row(row, target, i as isize);
+            let top = PAD + i as f64 * ROW;
+            put(&card, &b, PAD, top + 2.0, w - 2.0 * PAD, ROW - 4.0);
+        }
+        let name = NSString::from_str("Saved passwords");
+        let _: () = msg_send![&*card, setAccessibilityLabel: &*name];
+        (card, w, h)
+    }
+
+    /// Put `card` over `page` with its top left at (x, y) in the page. It is
+    /// (re-)added only when it isn't in the page's window yet: a new view
+    /// goes on top, and re-adding would take an edited field's keyboard.
+    unsafe fn attach(page: &WKWebView, card: &AnyObject, x: f64, y: f64) {
+        let Some(superview) = page.superview() else {
+            return;
+        };
+        let size: NSRect = msg_send![card, frame];
+        let bounds: NSRect = msg_send![page, bounds];
+        let flipped: bool = msg_send![page, isFlipped];
+        let y = if flipped {
+            y
+        } else {
+            bounds.size.height - y - size.size.height
+        };
+        let at: NSRect = msg_send![
+            page,
+            convertRect: rect(x, y, size.size.width, size.size.height),
+            toView: &*superview
+        ];
+        let _: () = msg_send![card, setFrame: at];
+        let current: *mut AnyObject = msg_send![card, superview];
+        let there = &*superview as *const NSView as *const AnyObject;
+        if !std::ptr::eq(current, there) {
+            let _: () = msg_send![&*superview, addSubview: card];
+        }
+    }
+
+    unsafe fn page_size(page: &WKWebView) -> (f64, f64) {
+        let b: NSRect = msg_send![page, bounds];
+        (b.size.width, b.size.height)
+    }
+
+    /// Show the list for tab `webview` under the field at `field` (CSS
+    /// pixels of the page area); an earlier list goes.
+    pub fn show_list(webview: &Webview, field: [f64; 4], rows: Vec<Row>, pick: Pick) {
+        let label = webview.label().to_string();
+        let field = field.map(Finite);
+        let pick = MainOnly(pick);
+        with_view(webview, move |page| unsafe {
+            let pick = pick; // the whole wrapper, not its field
+            hide_list();
+            let hidden: bool = msg_send![page, isHiddenOrHasHiddenAncestor];
+            if hidden || rows.is_empty() || field.iter().any(|v| !v.0.is_finite()) {
+                return;
+            }
+            let zoom: f64 = msg_send![page, pageZoom];
+            let field = field.map(|v| v.0 * zoom);
+            let Some(target) = target(Box::new(move |i| {
+                // One click, meant for this list.
+                let ready = LIST.with(|l| {
+                    l.borrow()
+                        .as_ref()
+                        .is_some_and(|l| l.since.elapsed().as_millis() >= TOO_SOON_MS)
+                });
+                if ready {
+                    hide_list_soon();
+                    (pick.0)(i.max(0) as usize);
+                }
+            })) else {
+                return;
+            };
+            let (card, w, h) = list_card(&rows, field[2], &target);
+            let (x, y) = drop_at(field, (w, h), page_size(page));
+            attach(page, &card, x, y);
+            LIST.with(|l| {
+                *l.borrow_mut() = Some(List {
+                    label,
+                    panel: Panel {
+                        view: card,
+                        page: objc2::rc::Weak::new(page),
+                        _target: target,
+                    },
+                    since: Instant::now(),
+                })
+            });
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    struct Finite(f64);
+
+    /// `with_view` wants `Send`; it runs its closure right here on the main
+    /// thread (see there), so nothing crosses a thread.
+    struct MainOnly<T>(T);
+    unsafe impl<T> Send for MainOnly<T> {}
+
+    pub fn hide_list() {
+        if let Some(list) = LIST.with(|l| l.borrow_mut().take()) {
+            unsafe {
+                let _: () = msg_send![&*list.panel.view, removeFromSuperview];
+            }
+        }
+    }
+
+    /// From a click on one of its own buttons: AppKit is still using them.
+    fn hide_list_soon() {
+        if let Some(list) = LIST.with(|l| l.borrow_mut().take()) {
+            unsafe {
+                let _: () = msg_send![&*list.panel.view, setHidden: true];
+            }
+            drop_later(list.panel);
+        }
+    }
+
+    /// Take a panel out of the window on the next run-loop turn.
+    fn drop_later(panel: Panel) {
+        let panel = MainOnly(Cell::new(Some(panel)));
+        let block = block2::RcBlock::new(move || {
+            if let Some(p) = panel.0.take() {
+                unsafe {
+                    let _: () = msg_send![&*p.view, removeFromSuperview];
+                }
+            }
+        });
+        unsafe {
+            let queue: Retained<AnyObject> = msg_send![class!(NSOperationQueue), mainQueue];
+            let _: () = msg_send![&*queue, addOperationWithBlock: &*block];
+        }
+    }
+
+    /// The question's card: title, site, user name, buttons. Tags: 1 yes,
+    /// 0 not now, 2 never. Also returns the user-name field.
+    pub(crate) unsafe fn ask_card(
+        q: &Question,
+        target: &Target,
+    ) -> (Retained<AnyObject>, Retained<AnyObject>) {
+        let h = 138.0;
+        let card = card(ASK_W, h);
+        let inner = ASK_W - 28.0;
+        put(
+            &card,
+            &text(&q.title, 13.0, true, false),
+            14.0,
+            12.0,
+            inner,
+            18.0,
+        );
+        put(
+            &card,
+            &text(&q.detail, 11.5, false, true),
+            14.0,
+            31.0,
+            inner,
+            16.0,
+        );
+        let user: Retained<AnyObject> =
+            msg_send![class!(NSTextField), textFieldWithString: &*NSString::from_str(&q.user)];
+        let hint = NSString::from_str("User name");
+        let _: () = msg_send![&*user, setPlaceholderString: &*hint];
+        let _: () = msg_send![&*user, setAccessibilityLabel: &*hint];
+        put(&card, &user, 14.0, 57.0, inner, 24.0);
+        let mut right = ASK_W - 9.0;
+        for (title, tag) in [(q.yes, 1), ("Not Now", 0)] {
+            let b = button(title, target, tag);
+            if tag == 1 {
+                // The accent colour, but no Return key: the page may be
+                // where the owner is typing.
+                let accent: Retained<AnyObject> = msg_send![class!(NSColor), controlAccentColor];
+                let _: () = msg_send![&*b, setBezelColor: &*accent];
+            }
+            let _: () = msg_send![&*b, sizeToFit];
+            let f: NSRect = msg_send![&*b, frame];
+            let w = f.size.width.max(74.0);
+            right -= w;
+            put(&card, &b, right, 97.0, w, 32.0);
+        }
+        if !q.never.is_empty() {
+            let b = button(q.never, target, 2);
+            let _: () = msg_send![&*b, sizeToFit];
+            let f: NSRect = msg_send![&*b, frame];
+            put(&card, &b, 9.0, 97.0, f.size.width.min(right - 12.0), 32.0);
+        }
+        let _: () = msg_send![&*card, setAccessibilityLabel: &*NSString::from_str(&q.title)];
+        (card, user)
+    }
+
+    /// Ask in tab `webview`; an unanswered earlier question of that tab is
+    /// dropped (its `done` never runs).
+    pub fn ask(webview: &Webview, q: Question, done: Answered) {
+        let label = webview.label().to_string();
+        let done = MainOnly(Cell::new(Some(done)));
+        with_view(webview, move |page| unsafe {
+            let done = done;
+            drop_ask(&label);
+            type Read = RefCell<Option<Retained<AnyObject>>>;
+            let field: std::rc::Rc<Read> = std::rc::Rc::default();
+            let (read, whose) = (field.clone(), label.clone());
+            let Some(target) = target(Box::new(move |tag| {
+                let Some(done) = done.0.take() else { return };
+                let user: Option<Retained<NSString>> = read
+                    .borrow()
+                    .as_ref()
+                    .and_then(|f| msg_send![&**f, stringValue]);
+                let user = user.map(|s| s.to_string()).unwrap_or_default();
+                read.borrow_mut().take();
+                if let Some(p) = ASKS.with(|a| a.borrow_mut().remove(&whose)) {
+                    let _: () = msg_send![&*p.view, setHidden: true];
+                    drop_later(p);
+                }
+                done(match tag {
+                    1 => Answer::Yes(user.trim().to_string()),
+                    2 => Answer::Never,
+                    _ => Answer::NotNow,
+                });
+            })) else {
+                return;
+            };
+            let (card, user) = ask_card(&q, &target);
+            *field.borrow_mut() = Some(user);
+            let panel = Panel {
+                view: card,
+                page: objc2::rc::Weak::new(page),
+                _target: target,
+            };
+            place_ask(&panel, page);
+            ASKS.with(|a| a.borrow_mut().insert(label, panel));
+        });
+    }
+
+    unsafe fn place_ask(p: &Panel, page: &WKWebView) {
+        let hidden: bool = msg_send![page, isHiddenOrHasHiddenAncestor];
+        let _: () = msg_send![&*p.view, setHidden: hidden];
+        if !hidden {
+            let (w, _) = page_size(page);
+            attach(page, &p.view, (w - ASK_W - 12.0).max(4.0), 10.0);
+        }
+    }
+
+    /// Drop tab `label`'s unanswered question.
+    pub fn drop_ask(label: &str) {
+        if let Some(p) = ASKS.with(|a| a.borrow_mut().remove(label)) {
+            unsafe {
+                let _: () = msg_send![&*p.view, removeFromSuperview];
+            }
+        }
+    }
+
+    /// After a layout pass: questions follow their page's place and
+    /// visibility; the list goes with any change.
+    pub fn sync() {
+        let gone = LIST.with(|l| {
+            l.borrow().as_ref().is_some_and(|l| {
+                l.panel
+                    .page
+                    .load()
+                    .is_none_or(|page| unsafe { msg_send![&*page, isHiddenOrHasHiddenAncestor] })
+            })
+        });
+        if gone {
+            hide_list();
+        }
+        ASKS.with(|a| {
+            for p in a.borrow().values() {
+                if let Some(page) = p.page.load() {
+                    unsafe { place_ask(p, &page) };
+                }
+            }
+        });
+    }
+
+    /// The tab (or pop-up) `label` is going.
+    pub fn forget(label: &str) {
+        let ours = LIST.with(|l| l.borrow().as_ref().is_some_and(|l| l.label == label));
+        if ours {
+            hide_list();
+        }
+        drop_ask(label);
+    }
+
+    /// The same choice as a real menu at the field, for the keyboard
+    /// (Edit ▸ Fill Password). Returns once it is closed; call it with no
+    /// lock held.
+    pub fn pop_menu(webview: &Webview, field: [f64; 4], rows: Vec<Row>, pick: Pick) {
+        let pick = MainOnly(pick);
+        with_view(webview, move |page| unsafe {
+            let pick = pick;
+            let chosen: std::rc::Rc<Cell<isize>> = std::rc::Rc::new(Cell::new(-1));
+            let c = chosen.clone();
+            let Some(target) = target(Box::new(move |i| c.set(i))) else {
+                return;
+            };
+            let menu: Retained<AnyObject> = msg_send![class!(NSMenu), new];
+            let _: () = msg_send![&*menu, setAutoenablesItems: false];
+            for (i, row) in rows.iter().enumerate() {
+                let item: Retained<AnyObject> = msg_send![
+                    msg_send![class!(NSMenuItem), alloc],
+                    initWithTitle: &*NSString::from_str(&row.title),
+                    action: sel!(act:),
+                    keyEquivalent: &*NSString::from_str("")
+                ];
+                let _: () = msg_send![&*item, setTarget: &*target];
+                let _: () = msg_send![&*item, setTag: i as isize];
+                let _: () = msg_send![&*menu, addItem: &*item];
+            }
+            let zoom: f64 = msg_send![page, pageZoom];
+            let (_, h) = page_size(page);
+            let flipped: bool = msg_send![page, isFlipped];
+            let y = (field[1] + field[3]) * zoom + 2.0;
+            let at = NSPoint::new(field[0] * zoom, if flipped { y } else { h - y });
+            let _: bool = msg_send![
+                &*menu,
+                popUpMenuPositioningItem: std::ptr::null::<AnyObject>(),
+                atLocation: at,
+                inView: page
+            ];
+            if chosen.get() >= 0 {
+                (pick.0)(chosen.get() as usize);
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use super::{Answered, Pick, Question, Row};
+    use tauri::Webview;
+
+    pub fn show_list(_webview: &Webview, _field: [f64; 4], _rows: Vec<Row>, _pick: Pick) {}
+    pub fn hide_list() {}
+    pub fn ask(_webview: &Webview, _q: Question, _done: Answered) {}
+    pub fn drop_ask(_label: &str) {}
+    pub fn sync() {}
+    pub fn forget(_label: &str) {}
+    pub fn pop_menu(_webview: &Webview, _field: [f64; 4], _rows: Vec<Row>, _pick: Pick) {}
+}
+
+pub use imp::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_opens_under_its_field_and_stays_in_the_page() {
+        let page = (1000.0, 600.0);
+        let size = (300.0, 100.0);
+        // Under the field.
+        assert_eq!(
+            drop_at([50.0, 80.0, 200.0, 30.0], size, page),
+            (50.0, 114.0)
+        );
+        // No room below: above it.
+        assert_eq!(
+            drop_at([50.0, 550.0, 200.0, 30.0], size, page),
+            (50.0, 446.0)
+        );
+        // At the right edge: pushed in.
+        assert_eq!(drop_at([950.0, 80.0, 40.0, 30.0], size, page).0, 696.0);
+        // A page too small for either: still inside.
+        let (x, y) = drop_at([5.0, 40.0, 50.0, 20.0], size, (200.0, 90.0));
+        assert_eq!((x, y), (GAP, GAP));
+        // A field scrolled off to the left.
+        assert_eq!(drop_at([-500.0, 80.0, 200.0, 30.0], size, page).0, GAP);
+    }
+}

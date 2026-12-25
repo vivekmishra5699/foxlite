@@ -352,6 +352,9 @@ mod imp {
         }
         // The link it was hovering, and its pop-up registration.
         HOVER.with(|h| h.borrow_mut().remove(label));
+        crate::page_world::forget(label);
+        crate::native_panel::forget(label);
+        crate::http_auth::left(label);
         POPUPS.with(|p| p.borrow_mut().retain(|(_, l)| l != label));
     }
 
@@ -3769,6 +3772,18 @@ mod imp {
 
     pub fn blocker_status() -> BlockerStatus {
         BLOCKER.with(|b| b.get())
+    }
+
+    /// WebKit's names of the malware / phishing lists: they stay on where
+    /// the owner lets ads through.
+    pub(crate) fn security_list_ids() -> Vec<Retained<NSString>> {
+        RULES.with(|r| {
+            r.borrow()
+                .iter()
+                .filter(|(category, _)| category == crate::blocklist::CATEGORY_SECURITY)
+                .map(|(_, list)| unsafe { list.identifier() })
+                .collect()
+        })
     }
 
     /// Attach exactly the compiled lists whose category is in `enabled`

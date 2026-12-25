@@ -32,6 +32,11 @@ semver = "1"
 # paths) and the `foxlite mcp` / `ctl` clients. Already compiled as part of
 # Tauri; now on every platform, not just macOS.
 libc = "0.2"
+# Saved passwords (`passwords/`): the encrypted file (XChaCha20-Poly1305),
+# random bytes from the system, and wiping secrets from memory.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+getrandom = "0.4"
+zeroize = { version = "1", features = ["alloc"] }
 
 # macOS-only native hooks (URL observer, WebContent pid, content blocker).
 # These crates are already compiled as part of Tauri/wry, so they add no

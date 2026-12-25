@@ -8,6 +8,9 @@
 //!     `_resourceLoadStatisticsEnabled` (+ full third-party cookie blocking);
 //!   - fingerprinting protection: WebKit's own Advanced Fingerprinting
 //!     Protection bit on the tab's default `WKWebpagePreferences`;
+//!   - per-site blocking (`blocking.rs`): WebKit's navigation-policy callback
+//!     that also takes the page's preferences, where the ad and tracker lists
+//!     are switched off for that one load;
 //!   - clearing website data with a completion, and an
 //!     `applicationShouldTerminate:` hook so ⌘Q waits for it.
 
@@ -26,6 +29,9 @@ pub struct HttpsHooks {
     pub failed: HttpsFailed,
 }
 
+/// Are ads and trackers blocked on pages of this host? (host, private tab)
+pub type BlockingLookup = Box<dyn Fn(&str, bool) -> bool>;
+
 /// `applicationShouldTerminate:` → the app wants to quit. Return `true` to
 /// make AppKit wait, then call the given closure once the work is done (a
 /// timeout replies anyway).
@@ -42,20 +48,21 @@ mod imp {
     use std::rc::Rc;
     use std::sync::OnceLock;
 
-    use block2::RcBlock;
+    use block2::{Block, RcBlock};
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, Sel};
-    use objc2::{class, define_class, msg_send, sel, MainThreadMarker};
+    use objc2::{class, define_class, msg_send, sel, MainThreadMarker, Message};
     use objc2_foundation::{ns_string, NSError, NSObjectProtocol, NSString, NSURL};
     use objc2_web_kit::{WKNavigationAction, WKWebView};
     use tauri::Webview;
 
-    use super::{HttpsHooks, QuitHook, QUIT_TIMEOUT_SECS};
+    use super::{BlockingLookup, HttpsHooks, QuitHook, QUIT_TIMEOUT_SECS};
     use crate::https_first::{NavCheck, NavKind};
     use crate::native::{is_private_view, view_label, with_view};
 
     thread_local! {
         static HTTPS: RefCell<Option<Rc<HttpsHooks>>> = const { RefCell::new(None) };
+        static BLOCKING: RefCell<Option<Rc<BlockingLookup>>> = const { RefCell::new(None) };
         static QUIT_HOOK: RefCell<Option<QuitHook>> = const { RefCell::new(None) };
         static QUIT_INSTALLED: Cell<bool> = const { Cell::new(false) };
         static QUIT_WAITING: Cell<bool> = const { Cell::new(false) };
@@ -134,6 +141,98 @@ mod imp {
         (hooks.policy)(&label, &nav)
     }
 
+    // ---- per-site blocking ----------------------------------------------------
+
+    pub fn set_blocking_lookup(lookup: BlockingLookup) {
+        BLOCKING.with(|b| *b.borrow_mut() = Some(Rc::new(lookup)));
+    }
+
+    /// The preferences WebKit hands out are this load's own copy, so there is
+    /// nothing to undo: a site whose ads the owner lets through gets its page
+    /// (and every frame in it) without the ad, tracker and annoyance lists;
+    /// the malware / phishing lists stay.
+    unsafe fn apply_site_blocking(
+        view: &WKWebView,
+        action: &WKNavigationAction,
+        prefs: &AnyObject,
+    ) {
+        let frame: *mut AnyObject = msg_send![action, targetFrame];
+        let main: bool = !frame.is_null() && msg_send![frame, isMainFrame];
+        // Never an agent's tab: its local-network rules are such a list too.
+        if !main || crate::agent::mac::is_agent_view(view) || view_label(view).is_none() {
+            return;
+        }
+        let Some(lookup) = BLOCKING.with(|b| b.borrow().clone()) else {
+            return;
+        };
+        let Some(host) = action.request().URL().and_then(|u| u.host()) else {
+            return;
+        };
+        if lookup(
+            &host.to_string().to_ascii_lowercase(),
+            is_private_view(view),
+        ) {
+            return;
+        }
+        let has = |sel: Sel| -> bool { msg_send![prefs, respondsToSelector: sel] };
+        if has(sel!(_setContentRuleListsEnabled:exceptions:)) {
+            let keep: Retained<AnyObject> = msg_send![class!(NSMutableSet), new];
+            for id in crate::native::security_list_ids() {
+                let _: () = msg_send![&*keep, addObject: &*id];
+            }
+            let _: () = msg_send![prefs, _setContentRuleListsEnabled: false, exceptions: &*keep];
+        } else if has(sel!(_setContentBlockersEnabled:)) {
+            // Older WebKit: all lists or none.
+            let _: () = msg_send![prefs, _setContentBlockersEnabled: false];
+        }
+    }
+
+    type PrefsPolicyImp = unsafe extern "C-unwind" fn(
+        *mut AnyObject,
+        Sel,
+        *mut WKWebView,
+        *mut WKNavigationAction,
+        *mut AnyObject,
+        *mut Block<dyn Fn(isize, *mut AnyObject)>,
+    );
+
+    /// `webView:decidePolicyForNavigationAction:preferences:decisionHandler:`
+    /// — WebKit prefers it to the callback without preferences, which wry
+    /// has and `native` wraps. That one still decides; this one only adds
+    /// the page's preferences to its answer.
+    unsafe extern "C-unwind" fn decide_with_preferences(
+        this: *mut AnyObject,
+        _sel: Sel,
+        view: *mut WKWebView,
+        action: *mut WKNavigationAction,
+        prefs: *mut AnyObject,
+        handler: *mut Block<dyn Fn(isize, *mut AnyObject)>,
+    ) {
+        let (Some(handler), Some(prefs)) = (RcBlock::copy(handler), Retained::retain(prefs)) else {
+            return;
+        };
+        if let (Some(v), Some(a)) = (view.as_ref(), action.as_ref()) {
+            apply_site_blocking(v, a, &prefs);
+        }
+        let going = view
+            .as_ref()
+            .zip(action.as_ref())
+            .map(|(v, a)| (v.retain(), a.retain()));
+        let answer = RcBlock::new(move |policy: isize| {
+            // WKNavigationActionPolicyAllow
+            if let Some((v, a)) = going.as_ref().filter(|_| policy == 1) {
+                main_frame_leaves(v, a);
+            }
+            handler.call((policy, Retained::as_ptr(&prefs) as *mut AnyObject));
+        });
+        let _: () = msg_send![
+            this,
+            webView: view,
+            decidePolicyForNavigationAction: action,
+            decisionHandler: &*answer
+        ];
+    }
+
     type FailImp = unsafe extern "C-unwind" fn(
         *mut AnyObject,
         Sel,
@@ -178,13 +277,38 @@ mod imp {
         );
     }
 
-    /// Give wry's navigation-delegate class the failure callback. Must run
+    /// A new page starts loading in the main frame: a login question of the
+    /// page before is void (`http_auth`).
+    unsafe fn main_frame_leaves(view: &WKWebView, action: &WKNavigationAction) {
+        let frame: *mut AnyObject = msg_send![action, targetFrame];
+        let main: bool = !frame.is_null() && msg_send![frame, isMainFrame];
+        if let Some(label) = view_label(view).filter(|l| main && crate::http_auth::involved(l)) {
+            crate::http_auth::left(&label);
+        }
+    }
+
+    /// Give wry's navigation-delegate class the callbacks it lacks. Must run
     /// before the first tab (WebKit caches a delegate's methods when it is
     /// set) — called from `native::install_page_hooks`.
     ///
     /// # Safety
     /// `nav_class` is wry's live navigation-delegate class.
     pub unsafe fn install_nav_methods(nav_class: *mut AnyClass) {
+        crate::http_auth::install(nav_class);
+        let added = objc2::ffi::class_addMethod(
+            nav_class,
+            sel!(webView:decidePolicyForNavigationAction:preferences:decisionHandler:),
+            std::mem::transmute::<PrefsPolicyImp, Imp>(decide_with_preferences as PrefsPolicyImp),
+            c"v@:@@@@?".as_ptr(),
+        );
+        crate::dbg_log!(
+            "page hooks: policy with preferences {}",
+            if added.as_bool() {
+                "added"
+            } else {
+                "already there (kept)"
+            }
+        );
         let added = objc2::ffi::class_addMethod(
             nav_class,
             sel!(webView:didFailProvisionalNavigation:withError:),
@@ -657,6 +781,7 @@ mod imp {
         false
     }
     pub fn set_fingerprint_protection(_webview: &Webview, _on: bool) {}
+    pub fn set_blocking_lookup(_lookup: super::BlockingLookup) {}
     pub fn clear_website_data(_site_data: bool, _cache: bool, done: Box<dyn FnOnce()>) {
         done();
     }

@@ -64,7 +64,7 @@ pub fn show_site_menu(app: AppHandle, webview: tauri::Webview, x: f64, y: f64) {
     crate::sites::show_site_menu(&app, x, y);
 }
 
-/// Settings ▸ Sites: every site with saved permissions or zoom.
+/// Settings ▸ Sites: every site with saved permissions, zoom or blocking.
 #[tauri::command]
 pub fn get_sites(app: AppHandle) -> Vec<crate::sites::SiteRow> {
     crate::sites::site_rows(&app)
@@ -77,6 +77,12 @@ pub fn set_site_permission(app: AppHandle, host: String, what: String, value: Op
     if let Some(what) = crate::sites::permission_named(&what) {
         crate::sites::set_permission(&app, &host, what, value);
     }
+}
+
+/// Settings ▸ Sites: block ads and trackers on a site, or let them through.
+#[tauri::command]
+pub fn set_site_blocking(app: AppHandle, host: String, on: bool) {
+    crate::blocking::set(&app, &host, on, false);
 }
 
 /// Settings ▸ Sites: forget everything saved for a site.
@@ -624,7 +630,7 @@ pub fn set_settings(
     app: AppHandle,
     patch: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
-    let (protections_changed, ua_changed, layout, privacy_changed) = {
+    let (protections_changed, ua_changed, layout, privacy_changed, passwords_changed) = {
         let mut s = store::lock(&app);
         let mut settings = merge_settings_patch(&s.settings, &patch)?;
         if s.settings == settings {
@@ -637,6 +643,8 @@ pub fn set_settings(
             || old.block_popups != settings.block_popups;
         let ua = old.user_agent != settings.user_agent;
         let privacy = crate::privacy::settings_differ(old, &settings);
+        let passwords = old.offer_passwords != settings.offer_passwords
+            || old.fill_passwords != settings.fill_passwords;
         settings.toolbar = crate::toolbar::sanitize(std::mem::take(&mut settings.toolbar));
         let layout = crate::layout::Prefs::of(&settings);
         layout.store(&mut settings);
@@ -646,6 +654,7 @@ pub fn set_settings(
             ua.then_some(s.settings.user_agent.clone()),
             layout,
             privacy,
+            passwords,
         )
     };
     store::touch(&app, Dirty::Settings);
@@ -657,6 +666,9 @@ pub fn set_settings(
     }
     if privacy_changed {
         crate::privacy::apply_settings(&app);
+    }
+    if passwords_changed {
+        crate::passwords::settings_changed(&app);
     }
     crate::layout::set_prefs(&app, layout);
     crate::menu::sync_layout(&app);

@@ -22,21 +22,26 @@ pub(crate) use dbg_log;
 
 mod agent;
 mod bangs;
+mod blocking;
 mod blocklist;
 mod bookmarks;
 mod cli;
 mod commands;
 mod downloads;
 mod groups;
+mod http_auth;
 mod https_first;
 mod import;
 mod incoming;
 mod layout;
 mod menu;
 mod native;
+mod native_panel;
 mod native_privacy;
 mod native_split;
+mod page_world;
 mod panes;
+mod passwords;
 mod privacy;
 #[cfg(debug_assertions)]
 mod selftest;
@@ -135,6 +140,18 @@ pub fn run() {
             commands::get_sites,
             commands::set_site_permission,
             commands::forget_site,
+            commands::set_site_blocking,
+            passwords::commands::passwords_list,
+            passwords::commands::passwords_show,
+            passwords::commands::passwords_copy,
+            passwords::commands::passwords_add,
+            passwords::commands::passwords_edit,
+            passwords::commands::passwords_delete,
+            passwords::commands::passwords_delete_all,
+            passwords::commands::passwords_ask_again,
+            passwords::commands::passwords_start_over,
+            passwords::commands::passwords_import,
+            passwords::commands::passwords_export,
             commands::tear_off_tab,
             commands::toggle_split,
             commands::set_chrome_style,
@@ -401,6 +418,16 @@ pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
     let elsewhere_app = handle.clone();
     let reveal_app = handle.clone();
     let split_app = handle.clone();
+    // Per-site blocking: asked for every page a tab or pop-up loads.
+    let blocking_app = handle.clone();
+    native_privacy::set_blocking_lookup(Box::new(move |host, private| {
+        blocking::on_for(&blocking_app, host, private)
+    }));
+    // Sites' own login prompts (HTTP authentication).
+    http_auth::init(handle);
+    // Foxlite's isolated world in the owner's pages (saved passwords).
+    let page_app = handle.clone();
+    page_world::set_handler(Box::new(move |m| passwords::on_message(&page_app, m)));
     // Split view: the divider and "a click in a pane focuses it".
     split::install(handle, &chrome);
     native::install_page_hooks(

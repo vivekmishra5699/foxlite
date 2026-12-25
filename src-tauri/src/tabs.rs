@@ -561,6 +561,10 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         // Zero-polling URL / back-forward tracking (macOS).
         let kvo_app = app.clone();
         native::observe_nav(&view, Box::new(move |nav| on_nav_state(&kvo_app, id, nav)));
+        // The owner's tab: Foxlite's isolated world (saved passwords).
+        if agent.is_none() {
+            crate::passwords::attach(app, &view);
+        }
         // Agent tab: capture scripts, message handlers, then its page.
         if let Some(url) = &agent {
             crate::agent::prepare_view(app, &view, id);
@@ -925,6 +929,26 @@ pub fn open_internal(app: &AppHandle, page: &str) {
     }
 }
 
+/// Settings, scrolled to `section`.
+pub fn open_settings(app: &AppHandle, section: &'static str) {
+    let open = state::lock(app)
+        .all_tabs()
+        .find(|t| t.is_internal() && t.page == "settings.html" && !t.incognito && !t.discarded)
+        .map(|t| t.id);
+    match open {
+        Some(id) => {
+            select_tab(app, id);
+            if let Some(view) = app.get_webview(&label_for(id)) {
+                let _ = view.eval(format!("location.hash = '#{section}'"));
+            }
+        }
+        None => {
+            let page = format!("settings.html#{section}");
+            open_new(app, String::new(), page, false);
+        }
+    }
+}
+
 /// Open `url` in a new front tab of window `win`.
 pub fn open_url_in(app: &AppHandle, win: &str, url: Url, incognito: bool) {
     open_new_with(
@@ -1266,6 +1290,8 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
     }
     // Main-frame URL (provisional on start, committed on finish).
     apply_url(app, id, &url);
+    // Was a login sent from this tab accepted? (Free while none was.)
+    crate::passwords::on_load(app, &label_for(id), finished);
     // An agent waiting for this tab to load.
     crate::agent::on_load_event(id, finished, &url);
     let mut apply_zoom: Option<(String, f64)> = None;
@@ -1577,6 +1603,7 @@ fn open_popup(
     let user_agent = store::lock(app).settings.user_agent.clone();
     let link_app = app.clone();
     let commit_label = label.clone();
+    let load_app = app.clone();
     let mut builder = tauri::WebviewWindowBuilder::new(
         app,
         &label,
@@ -1593,6 +1620,8 @@ fn open_popup(
         if matches!(payload.event(), PageLoadEvent::Started) {
             crate::https_first::committed(&commit_label, payload.url().as_str());
         }
+        let finished = matches!(payload.event(), PageLoadEvent::Finished);
+        crate::passwords::on_load(&load_app, &commit_label, finished);
     })
     // Links a pop-up opens in turn become tabs in the main window.
     .on_new_window(move |url, _features| {
@@ -1615,9 +1644,14 @@ fn open_popup(
             // Closed, its page is closed in WebKit too (wry leaks it).
             crate::windows::watch_popup(app, &window);
             let gone = label.clone();
+            let gone_app = app.clone();
             window.on_window_event(move |event| {
                 if matches!(event, tauri::WindowEvent::Destroyed) {
                     crate::https_first::forget(&gone);
+                    let label = gone.clone();
+                    defer_main(&gone_app, move |app| {
+                        crate::passwords::popup_closed(app, &label)
+                    });
                 }
             });
             Some(window)
@@ -1945,6 +1979,7 @@ fn teardown_webview(app: &AppHandle, id: usize, external: bool, incognito: bool)
     }
     // Drop our KVO observer (it retains the WKWebView) before closing.
     native::forget(&label);
+    crate::passwords::forget(&label);
     layout::forget(app, &label);
     // Close the Tauri webview FIRST (drops wry's delegates and Tauri's
     // reload-on-terminate handler), then tear the page down on the retained
@@ -2567,7 +2602,7 @@ pub fn clear_site_data(app: &AppHandle) {
 }
 
 /// All live tab webviews (`tab-*`, and agents' `agent-*`).
-fn tab_webviews(app: &AppHandle) -> Vec<tauri::Webview> {
+pub(crate) fn tab_webviews(app: &AppHandle) -> Vec<tauri::Webview> {
     app.webviews()
         .into_iter()
         .filter(|(label, _)| state::is_tab_label(label))

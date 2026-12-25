@@ -177,6 +177,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .select_all()
         .separator()
         .item(&bar_item(app, "copy-link", "Copy Page Link")?)
+        .item(&bar_item(app, "fill-password", "Fill Password…")?)
         .separator()
         .item(&bar_item(app, "find", "Find…")?)
         .item(&bar_item(app, "focus-address", "Open Location…")?)
@@ -705,6 +706,13 @@ pub fn build_site_menu<R: Runtime>(
         .item(&perm("camera", "Camera", info.site.camera)?)
         .item(&perm("microphone", "Microphone", info.site.microphone)?)
         .item(&perm("location", "Location", info.site.location)?);
+    if let Some(on) = info.blocking {
+        b = b.item(
+            &CheckMenuItemBuilder::with_id("site-blocking", "Block Ads and Trackers Here")
+                .checked(on)
+                .build(app)?,
+        );
+    }
     if let Some(z) = info.zoom {
         b = b.item(&item(
             app,
@@ -942,6 +950,7 @@ pub fn handle(app: &AppHandle, id: &str) {
             }
         }
         "paste-go" => tabs::paste_and_go(app),
+        "fill-password" => crate::passwords::fill_from_menu(app),
         "copy-link" => tabs::copy_link(app, None),
         "print" => tabs::print_active(app),
         "reload" => tabs::reload(app),

@@ -1,0 +1,429 @@
+//! Settings ▸ Passwords. Every command here answers Foxlite's own settings
+//! page only — not the chrome, not another page of ours — and showing,
+//! copying or exporting a password first asks for Touch ID or the login
+//! password.
+
+use std::sync::mpsc::Sender;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Webview};
+
+use super::site::Site;
+use super::vault::{Login, Secret};
+use super::{csv, mac, open, open_to_write, with, Locked};
+use crate::store::now_secs;
+use crate::{native, url_util};
+
+/// After Touch ID, the next requests within this time don't ask again.
+const GRACE: Duration = Duration::from_secs(60);
+/// A copied password leaves the clipboard after this.
+const CLIPBOARD_KEPT: Duration = Duration::from_secs(90);
+
+static CONFIRMED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// One saved password as listed: everything but the password.
+#[derive(Serialize, Clone)]
+pub struct Listed {
+    id: u64,
+    /// `https://example.com`
+    site: String,
+    /// `example.com`
+    name: String,
+    user: String,
+    realm: Option<String>,
+    changed: u64,
+    used: u64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct List {
+    logins: Vec<Listed>,
+    never: Vec<String>,
+}
+
+/// Why there is no list: what to say, and whether starting over is a way
+/// out.
+#[derive(Serialize, Clone)]
+pub struct Closed {
+    message: String,
+    broken: bool,
+}
+
+impl From<Locked> for Closed {
+    fn from(why: Locked) -> Closed {
+        Closed {
+            message: why.message(),
+            broken: why == Locked::Unreadable,
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct Imported {
+    added: usize,
+    updated: usize,
+    skipped: usize,
+    file: String,
+}
+
+fn listed(l: &Login) -> Listed {
+    Listed {
+        id: l.id,
+        site: l.site.clone(),
+        name: l.site().map(|s| s.name()).unwrap_or_default(),
+        user: l.user.clone(),
+        realm: l.realm.clone(),
+        changed: l.changed,
+        used: l.used,
+    }
+}
+
+/// Is `label`, showing `url`, the settings page?
+fn is_settings(label: &str, url: &str) -> bool {
+    label.starts_with("tab-")
+        && url_util::is_internal(url)
+        && url_util::page_of(url) == Some("settings.html")
+}
+
+fn guard(webview: &Webview) -> Result<(), String> {
+    let url = webview.url().map_err(|e| e.to_string())?;
+    if is_settings(webview.label(), url.as_str()) && !crate::webapp::active() {
+        Ok(())
+    } else {
+        Err("only Foxlite's settings can do this".into())
+    }
+}
+
+/// The saved passwords changed: an open settings page lists them again.
+pub fn changed(app: &AppHandle) {
+    let _ = app.emit("passwords-changed", ());
+}
+
+/// Run `f` on the main thread and wait (off it) for what it sends; a sender
+/// dropped without an answer means the owner cancelled.
+async fn answer<T: Send + 'static>(
+    app: &AppHandle,
+    f: impl FnOnce(&AppHandle, Sender<T>) + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = app.clone();
+    app.run_on_main_thread(move || f(&h, tx))
+        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|_| "cancelled".to_string())
+}
+
+/// Touch ID or the login password, unless given a moment ago.
+async fn owner(app: &AppHandle, reason: &'static str) -> Result<(), String> {
+    let recent = |t: &Option<Instant>| t.is_some_and(|t| t.elapsed() < GRACE);
+    if recent(&CONFIRMED.lock().unwrap_or_else(|e| e.into_inner())) {
+        return Ok(());
+    }
+    let ok = answer(app, move |_, tx| {
+        mac::confirm_owner(
+            reason,
+            Box::new(move |ok| {
+                let _ = tx.send(ok);
+            }),
+        );
+    })
+    .await?;
+    if !ok {
+        return Err("cancelled".into());
+    }
+    *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    Ok(())
+}
+
+/// Change the vault (opened, and with a key) and tell open settings pages.
+async fn write<T: Send + 'static>(
+    app: &AppHandle,
+    f: impl FnOnce(&mut super::vault::Vault) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    answer(app, move |app, tx| {
+        open_to_write(
+            app,
+            Box::new(move |app, opened| {
+                let done = match opened {
+                    Ok(()) => with(f).unwrap_or_else(|| Err("locked".into())),
+                    Err(why) => Err(why.message()),
+                };
+                if done.is_ok() {
+                    changed(app);
+                }
+                let _ = tx.send(done);
+            }),
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn passwords_list(app: AppHandle, webview: Webview) -> Result<List, Closed> {
+    let no = |message| Closed {
+        message,
+        broken: false,
+    };
+    guard(&webview).map_err(no)?;
+    answer(&app, |app, tx| {
+        open(
+            app,
+            true,
+            Box::new(move |_, opened| {
+                let list = opened.map(|()| {
+                    with(|v| {
+                        let mut logins: Vec<Listed> = v.logins().iter().map(listed).collect();
+                        let key = |l: &Listed| {
+                            let bare = l.name.strip_prefix("www.").unwrap_or(&l.name);
+                            (bare.to_string(), l.user.to_lowercase())
+                        };
+                        logins.sort_by_cached_key(key);
+                        List {
+                            logins,
+                            never: v.never().to_vec(),
+                        }
+                    })
+                });
+                let _ = tx.send(match list {
+                    Ok(Some(list)) => Ok(list),
+                    Ok(None) => Err(Closed::from(Locked::Refused)),
+                    Err(why) => Err(Closed::from(why)),
+                });
+            }),
+        )
+    })
+    .await
+    .map_err(no)?
+}
+
+/// The password itself, for the eye button (after Touch ID).
+#[tauri::command]
+pub async fn passwords_show(app: AppHandle, webview: Webview, id: u64) -> Result<String, String> {
+    guard(&webview)?;
+    owner(&app, "show a saved password").await?;
+    // The page may have gone elsewhere while macOS asked.
+    guard(&webview)?;
+    with(|v| v.get(id).map(|l| l.pass.show().to_string()))
+        .flatten()
+        .ok_or("That password is gone.".into())
+}
+
+/// Copy a password without showing it (after Touch ID).
+#[tauri::command]
+pub async fn passwords_copy(app: AppHandle, webview: Webview, id: u64) -> Result<(), String> {
+    guard(&webview)?;
+    owner(&app, "copy a saved password").await?;
+    let count = answer(&app, move |_, tx| {
+        let copied = with(|v| v.get(id).and_then(|l| mac::copy_secret(l.pass.show())));
+        let _ = tx.send(copied.flatten());
+    })
+    .await?
+    .ok_or("That password is gone.")?;
+    std::thread::spawn(move || {
+        std::thread::sleep(CLIPBOARD_KEPT);
+        let _ = app.run_on_main_thread(move || mac::clear_clipboard(count));
+    });
+    Ok(())
+}
+
+/// Add a login by hand.
+#[tauri::command]
+pub async fn passwords_add(
+    app: AppHandle,
+    webview: Webview,
+    site: String,
+    user: String,
+    pass: Secret,
+) -> Result<(), String> {
+    guard(&webview)?;
+    let site = Site::typed(&site).ok_or("Type the site's address, like example.com.")?;
+    if pass.is_empty() {
+        return Err("Type a password.".into());
+    }
+    write(&app, move |v| {
+        v.save(&site, None, user.trim(), pass, now_secs())
+            .map(|_| ())
+    })
+    .await
+}
+
+/// Change a login's user name, and its password when one is given (after
+/// Touch ID: the old one is gone then).
+#[tauri::command]
+pub async fn passwords_edit(
+    app: AppHandle,
+    webview: Webview,
+    id: u64,
+    user: String,
+    pass: Option<Secret>,
+) -> Result<(), String> {
+    guard(&webview)?;
+    owner(&app, "change a saved password").await?;
+    let pass = pass.filter(|p| !p.is_empty());
+    write(&app, move |v| v.edit(id, user.trim(), pass, now_secs())).await
+}
+
+#[tauri::command]
+pub async fn passwords_delete(app: AppHandle, webview: Webview, id: u64) -> Result<(), String> {
+    guard(&webview)?;
+    write(&app, move |v| v.delete(id)).await
+}
+
+#[tauri::command]
+pub async fn passwords_delete_all(app: AppHandle, webview: Webview) -> Result<(), String> {
+    guard(&webview)?;
+    owner(&app, "delete all saved passwords").await?;
+    write(&app, |v| v.delete_all()).await
+}
+
+/// Ask on this site again after all.
+#[tauri::command]
+pub async fn passwords_ask_again(
+    app: AppHandle,
+    webview: Webview,
+    site: String,
+) -> Result<(), String> {
+    guard(&webview)?;
+    write(&app, move |v| v.set_never(&site, false)).await
+}
+
+/// The file can't be opened: put it aside and begin again.
+#[tauri::command]
+pub async fn passwords_start_over(app: AppHandle, webview: Webview) -> Result<(), String> {
+    guard(&webview)?;
+    answer(&app, |app, tx| {
+        let _ = tx.send(super::start_over(app));
+        changed(app);
+    })
+    .await?
+}
+
+fn read_export(path: &str) -> Result<csv::Import, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > csv::MAX_BYTES {
+        return Err("That file is too large to be a password export.".into());
+    }
+    let bytes = zeroize::Zeroizing::new(std::fs::read(path).map_err(|e| e.to_string())?);
+    let text = std::str::from_utf8(&bytes).map_err(|_| "That isn't a text (CSV) file.")?;
+    csv::read(text)
+}
+
+/// Import a CSV another browser or password manager exported. `None` =
+/// no file chosen.
+#[tauri::command]
+pub async fn passwords_import(
+    app: AppHandle,
+    webview: Webview,
+) -> Result<Option<Imported>, String> {
+    guard(&webview)?;
+    let path = answer(&app, |_, tx| {
+        let _ = tx.send(native::open_file_dialog());
+    })
+    .await?;
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let found = read_export(&path)?;
+    let skipped = found.skipped;
+    let (added, updated) = write(&app, move |v| v.import(found.rows, now_secs())).await?;
+    let file = std::path::Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(Some(Imported {
+        added,
+        updated,
+        skipped,
+        file,
+    }))
+}
+
+/// Export every form login as CSV (after Touch ID) — readable by anyone who
+/// gets the file, which the page says first. `false` = cancelled.
+#[tauri::command]
+pub async fn passwords_export(app: AppHandle, webview: Webview) -> Result<bool, String> {
+    guard(&webview)?;
+    owner(&app, "export your saved passwords").await?;
+    answer(&app, |_, tx| {
+        let Some(path) = native::save_file_dialog("Foxlite Passwords.csv") else {
+            let _ = tx.send(Ok(false));
+            return;
+        };
+        let text = with(|v| {
+            let sites: Vec<(Site, &Login)> = v
+                .logins()
+                .iter()
+                .filter(|l| l.realm.is_none())
+                .filter_map(|l| Some((l.site()?, l)))
+                .collect();
+            csv::write(sites.iter().map(|(s, l)| (s, l.user.as_str(), &l.pass)))
+        });
+        let done = match text {
+            None => Err("Your saved passwords are locked.".to_string()),
+            Some(text) => {
+                super::vault::write_private(std::path::Path::new(&path), text.show().as_bytes())
+                    .map(|_| true)
+                    .map_err(|e| e.to_string())
+            }
+        };
+        let _ = tx.send(done);
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_settings_page_gets_answers() {
+        assert!(is_settings(
+            "tab-3",
+            "tauri://localhost/settings.html#passwords"
+        ));
+        for (label, url) in [
+            ("chrome", "tauri://localhost/settings.html"),
+            ("agent-3", "tauri://localhost/settings.html"),
+            ("popup-0", "tauri://localhost/settings.html"),
+            ("tab-3", "tauri://localhost/history.html"),
+            ("tab-3", "tauri://localhost/newtab.html"),
+            ("tab-3", "https://evil.example/settings.html"),
+            ("tab-3", "http://localhost/settings.html"),
+            ("tab-3", ""),
+            ("tab-3", "about:blank"),
+        ] {
+            assert!(!is_settings(label, url), "{label} {url}");
+        }
+    }
+
+    #[test]
+    fn the_list_has_no_passwords() {
+        let l = Login {
+            id: 4,
+            site: "https://www.a.example".into(),
+            realm: None,
+            user: "me".into(),
+            pass: Secret::new("hunter2"),
+            changed: 1,
+            used: 2,
+        };
+        let json = serde_json::to_string(&listed(&l)).unwrap();
+        assert!(!json.contains("hunter2"), "{json}");
+        assert!(json.contains("\"name\":\"www.a.example\""));
+    }
+
+    #[test]
+    fn unusable_files_are_refused_with_a_reason() {
+        let path = std::env::temp_dir().join(format!("foxlite-import-{}", std::process::id()));
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_export(path.to_str().unwrap()).is_err());
+        std::fs::write(&path, "url,username,password\nhttps://a.example,me,pw\n").unwrap();
+        assert_eq!(read_export(path.to_str().unwrap()).unwrap().rows.len(), 1);
+        let _ = std::fs::remove_file(&path);
+        assert!(read_export(path.to_str().unwrap()).is_err());
+    }
+}

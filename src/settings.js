@@ -480,7 +480,7 @@ async function loadSites() {
     el.replaceChildren(
       Object.assign(document.createElement("div"), {
         className: "muted",
-        textContent: "Nothing yet — sites appear here when they ask for a permission or when you zoom them.",
+        textContent: "Nothing yet — sites appear here when they ask for a permission, when you zoom them or when you let their ads through.",
       })
     );
     return;
@@ -519,6 +519,24 @@ async function loadSites() {
         sel.addEventListener("change", async () => {
           const value = sel.value === "allow" ? true : sel.value === "block" ? false : null;
           await invoke("set_site_permission", { host: site.host, what, value });
+          toast("Saved");
+        });
+        l.append(sel);
+        perms.append(l);
+      }
+      if (site.blocking !== null) {
+        const l = document.createElement("label");
+        l.textContent = "Ads and trackers";
+        const sel = document.createElement("select");
+        for (const [v, t] of [
+          ["block", "Block"],
+          ["allow", "Allow"],
+        ]) {
+          sel.append(Object.assign(document.createElement("option"), { value: v, textContent: t }));
+        }
+        sel.value = site.blocking ? "block" : "allow";
+        sel.addEventListener("change", async () => {
+          await invoke("set_site_blocking", { host: site.host, on: sel.value === "block" });
           toast("Saved");
         });
         l.append(sel);

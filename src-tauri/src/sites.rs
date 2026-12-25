@@ -227,6 +227,8 @@ pub struct SiteRow {
     pub camera: Option<bool>,
     pub microphone: Option<bool>,
     pub location: Option<bool>,
+    /// `Some(false)`: ads and trackers let through (`blocking`).
+    pub blocking: Option<bool>,
 }
 
 /// Every site with something saved, alphabetically.
@@ -241,6 +243,7 @@ pub fn site_rows(app: &AppHandle) -> Vec<SiteRow> {
             camera: site.camera,
             microphone: site.microphone,
             location: site.location,
+            blocking: site.blocking,
         })
         .collect();
     rows.sort_by(|a, b| a.host.cmp(&b.host));
@@ -269,6 +272,9 @@ pub struct SiteInfo {
     /// The page is in a private tab: what the menu shows and changes is the
     /// private tabs' (in memory) over the saved settings.
     pub private: bool,
+    /// Ads and trackers are blocked here; `None` while the blocker is off
+    /// altogether.
+    pub blocking: Option<bool>,
 }
 
 fn active_site(app: &AppHandle) -> Option<(usize, SiteInfo)> {
@@ -279,6 +285,8 @@ fn active_site(app: &AppHandle) -> Option<(usize, SiteInfo)> {
     };
     let host = store::host_of(&url)?;
     let zoom = zoom_for(app, &url, private);
+    let blocks = crate::blocking::in_use(&store::lock(app).settings);
+    let blocking = blocks.then(|| crate::blocking::on_for(app, &host, private));
     let mut site = store::lock(app)
         .sites
         .get(&host)
@@ -306,6 +314,7 @@ fn active_site(app: &AppHandle) -> Option<(usize, SiteInfo)> {
             zoom,
             site,
             private,
+            blocking,
         },
     ))
 }
@@ -343,7 +352,21 @@ pub fn handle_menu(app: &AppHandle, id: &str) {
                 tabs::notice(app, &format!("Cleared cookies and data of {}", info.host));
             }
         }
-        "site-settings" => tabs::open_internal(app, "settings.html"),
+        "site-blocking" => {
+            let on = !info.blocking.unwrap_or(true);
+            crate::blocking::set(app, &info.host, on, info.private);
+            let site = crate::blocking::site_of(&info.host);
+            tabs::notice(
+                app,
+                &if on {
+                    format!("Blocking ads and trackers on {site}")
+                } else {
+                    format!("No longer blocking ads and trackers on {site}")
+                },
+            );
+            tabs::reload_tab(app, tab);
+        }
+        "site-settings" => tabs::open_settings(app, "sites"),
         other => {
             // site-perm-<what>-<ask|allow|block>
             let Some(rest) = other.strip_prefix("site-perm-") else {

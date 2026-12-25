@@ -605,6 +605,9 @@ pub fn apply(app: &AppHandle, state: &BrowserState) {
     for win in &state.windows {
         apply_win(app, state, win);
     }
+    // Panels over a page follow it (nothing to do while there are none).
+    crate::native_panel::sync();
+    crate::http_auth::sync();
 }
 
 /// Resize one window's chrome and reposition/show/hide its tabs.

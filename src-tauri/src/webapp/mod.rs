@@ -269,6 +269,9 @@ pub fn adjust_settings(s: &mut Settings) {
     s.discard_after_min = 0;
     s.check_updates = false;
     s.update_latest = None;
+    // Saved passwords are the browser's.
+    s.offer_passwords = false;
+    s.fill_passwords = false;
     s.clear_on_exit_history = false;
     s.clear_on_exit_cookies = false;
     s.clear_on_exit_cache = false;
