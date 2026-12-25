@@ -202,6 +202,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&bar_item(app, "swap-split", "Swap Split Sides")?)
         .item(&bar_item(app, "focus-other-pane", "Focus Other Pane")?)
         .separator()
+        .item(&bar_item(app, crate::reader::MENU_ID, "Toggle Reader")?)
         // Enabled only for pages that may be sent to the service
         // (`translate::sync_menu`).
         .item(&bar_item(app, crate::translate::MENU_ID, "Translate Page")?)
@@ -970,6 +971,7 @@ pub fn handle(app: &AppHandle, id: &str) {
         "toggle-vertical-tabs" => commands::toggle_vertical_tabs(app.clone()),
         "toggle-toolbar" => commands::toggle_toolbar(app.clone()),
         "toggle-sidebar-collapse" => commands::toggle_sidebar_collapsed(app.clone()),
+        "reader" => crate::reader::toggle(app),
         "translate" => crate::translate::translate_active(app),
         "update-open" => crate::update::open_page(app),
         "free-memory" => tabs::discard_all_background(app),

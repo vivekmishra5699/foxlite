@@ -149,6 +149,8 @@ pub const ACTIONS: &[Action] = &[
     act("toggle-split", "Split View", "View", "Ctrl+CmdOrCtrl+KeyS"),
     act("swap-split", "Swap Split Sides", "View", ""),
     act("focus-other-pane", "Focus Other Pane", "View", ""),
+    // (Safari's ⇧⌘R is Reload Ignoring Cache here.)
+    act("reader", "Toggle Reader", "View", "Alt+CmdOrCtrl+KeyR"),
     act("translate", "Translate Page", "View", ""),
     act("back", "Back", "History", "CmdOrCtrl+BracketLeft"),
     act("forward", "Forward", "History", "CmdOrCtrl+BracketRight"),

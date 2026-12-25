@@ -144,6 +144,11 @@ pub struct Settings {
     pub fill_passwords: bool,
     /// Ask for Touch ID / the login password before filling one in.
     pub confirm_fill: bool,
+    /// The reader's text size (px), font ("serif" | "sans") and colours
+    /// ("auto" | "light" | "sepia" | "dark"), set in the reader itself.
+    pub reader_size: u8,
+    pub reader_font: String,
+    pub reader_theme: String,
     /// The newest release the last successful check found.
     pub update_latest: Option<crate::update::Release>,
     /// Web service "Translate Page" opens the page through ("google" |
@@ -212,6 +217,9 @@ impl Default for Settings {
             offer_passwords: true,
             fill_passwords: true,
             confirm_fill: false,
+            reader_size: 19,
+            reader_font: "serif".into(),
+            reader_theme: "auto".into(),
             update_latest: None,
             translate_provider: "google".into(),
             bangs: true,

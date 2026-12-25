@@ -33,6 +33,7 @@ const FILL: &str = "return foxliteLogin.fill(Number(token), origin, user, pass);
 
 thread_local! {
     static FINISHED: RefCell<u32> = const { RefCell::new(0) };
+    static FOUND: RefCell<Option<usize>> = const { RefCell::new(None) };
     static SAID: RefCell<Vec<FromPage>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -52,6 +53,11 @@ define_class!(
         #[unsafe(method(webView:didFinishNavigation:))]
         fn finished(&self, _view: &AnyObject, _navigation: *mut AnyObject) {
             FINISHED.with(|f| *f.borrow_mut() += 1);
+        }
+
+        #[unsafe(method(_webView:didFindMatches:forString:withMatchIndex:))]
+        fn found(&self, _view: &AnyObject, matches: usize, _string: &NSString, _index: isize) {
+            FOUND.with(|f| *f.borrow_mut() = Some(matches));
         }
     }
 
@@ -183,6 +189,18 @@ fn answer(mut s: TcpStream, seen: &Seen) {
              <iframe id=other src='http://{other}:{port}/login' style='width:300px;height:150px;border:0'></iframe>"
         ),
         "/done" => "<title>done</title>signed in".to_string(),
+        "/story" => {
+            // As strict as pages get: no styles, no scripts, no HTML from strings.
+            more = "Content-Security-Policy: default-src 'none'; \
+                    require-trusted-types-for 'script'\r\n"
+                .into();
+            let p = "The quick brown fox, who had read a good deal, jumps over the lazy dog. ";
+            let p = format!("<p>{}</p>", p.repeat(8));
+            format!(
+                "<title>story</title><nav>Elsewhere</nav><article><h1>The fox</h1>{p}{p}{p}\
+                 <p>And a needle. {p}</p></article>"
+            )
+        }
         _ => "<title>page</title>hello".to_string(),
     };
     let _ = write!(
@@ -604,6 +622,84 @@ fn login(p: &mut Probe) {
     );
 }
 
+fn reader(p: &mut Probe) {
+    use crate::reader::{CHECK_JS, CSS, TOGGLE_JS};
+    let look = |theme: &str| {
+        vec![
+            ("css", CSS.to_string()),
+            (
+                "look",
+                format!(r#"{{"size":20,"font":"serif","theme":"{theme}"}}"#),
+            ),
+        ]
+    };
+    let said = |s: &str| Reply::Said(Some(s.into()));
+    p.load(&p.url("127.0.0.1", "/story"));
+    let r = p.call(None, CHECK_JS, Vec::new());
+    p.check("reader: sees an article", r == said("available"));
+    let r = p.call(None, TOGGLE_JS, look("sepia"));
+    p.check("reader: opens on the strictest page", r == said("on"));
+    let r = p.eval(
+        "getComputedStyle(document.body).display + document.documentElement.lastElementChild.shadowRoot \
+         + getComputedStyle(document.documentElement).backgroundColor",
+    );
+    p.check(
+        "reader: page hidden, reader closed to it",
+        r == "nonenullrgb(246, 239, 224)",
+    );
+    let r = p.call(None, CHECK_JS, Vec::new());
+    p.check("reader: knows it is open", r == said("on"));
+    snapshot(p, "reader");
+    // Find in Page works in there (WebKit's own find, as the app uses it).
+    unsafe {
+        let _: () = msg_send![&*p.view, _setFindDelegate: &*p._nav];
+        let _: () = msg_send![
+            &*p.view,
+            _findString: ns_string!("needle"),
+            options: 0usize,
+            maxCount: 100usize
+        ];
+    }
+    let found = wait(5.0, || FOUND.with(|f| f.borrow().is_some()));
+    let n = FOUND.with(|f| f.borrow_mut().take());
+    p.check("reader: Find in Page finds", found && n == Some(1));
+    let r = p.call(None, TOGGLE_JS, look("sepia"));
+    p.check("reader: closes", r == said("available"));
+    let r = p.eval("getComputedStyle(document.body).display + document.body.hasAttribute('style')");
+    p.check("reader: page is back", r == "blockfalse");
+    p.load(&p.url("127.0.0.1", "/login"));
+    let r = p.call(None, TOGGLE_JS, look("auto"));
+    p.check("reader: nothing to read on a login page", r == said("none"));
+}
+
+/// Draw the page to a PNG (WebKit renders it off screen).
+fn snapshot(p: &Probe, name: &str) {
+    let Some(dir) = std::env::var_os("FOXLITE_PROBE_SHOTS") else {
+        return;
+    };
+    let path = std::path::Path::new(&dir).join(format!("{name}.tiff"));
+    let done = Rc::new(RefCell::new(false));
+    let set = done.clone();
+    let block = RcBlock::new(move |image: *mut AnyObject, _e: *mut NSError| unsafe {
+        if let Some(image) = image.as_ref() {
+            let data: Option<Retained<AnyObject>> = msg_send![image, TIFFRepresentation];
+            if let Some(data) = data {
+                let path = NSString::from_str(&path.to_string_lossy());
+                let _: bool = msg_send![&*data, writeToFile: &*path, atomically: true];
+            }
+        }
+        *set.borrow_mut() = true;
+    });
+    unsafe {
+        let _: () = msg_send![
+            &*p.view,
+            takeSnapshotWithConfiguration: std::ptr::null::<AnyObject>(),
+            completionHandler: &*block
+        ];
+    }
+    wait(5.0, || *done.borrow());
+}
+
 /// Buttons of a panel, by title.
 unsafe fn button(view: &AnyObject, title: &str) -> Option<Retained<AnyObject>> {
     let is: bool = msg_send![view, isKindOfClass: class!(NSButton)];
@@ -762,6 +858,7 @@ pub fn run() -> ! {
         blocking(&mut p, &dir);
         prompts(&mut p);
         login(&mut p);
+        reader(&mut p);
         panels(&mut p);
     }
     let _ = std::fs::remove_dir_all(&dir);

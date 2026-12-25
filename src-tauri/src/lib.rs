@@ -43,6 +43,7 @@ mod page_world;
 mod panes;
 mod passwords;
 mod privacy;
+mod reader;
 #[cfg(debug_assertions)]
 mod selftest;
 #[cfg(debug_assertions)]
@@ -428,9 +429,14 @@ pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
     }));
     // Sites' own login prompts (HTTP authentication).
     http_auth::init(handle);
-    // Foxlite's isolated world in the owner's pages (saved passwords).
+    // Foxlite's isolated world in the owner's pages: the reader and saved
+    // passwords.
     let page_app = handle.clone();
-    page_world::set_handler(Box::new(move |m| passwords::on_message(&page_app, m)));
+    page_world::set_handler(Box::new(move |m| {
+        if !reader::on_message(&page_app, &m) {
+            passwords::on_message(&page_app, m);
+        }
+    }));
     // Split view: the divider and "a click in a pane focuses it".
     split::install(handle, &chrome);
     native::install_page_hooks(

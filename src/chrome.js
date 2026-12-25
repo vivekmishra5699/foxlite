@@ -33,6 +33,7 @@ const switcherEl = document.getElementById("switcher");
 const addressBox = document.getElementById("address-box");
 const siteEl = document.getElementById("site");
 const zoomPill = document.getElementById("zoom-pill");
+const readerEl = document.getElementById("reader");
 const progressEl = document.getElementById("progress");
 const findCount = document.getElementById("find-count");
 const dlBtn = document.getElementById("dl");
@@ -822,6 +823,7 @@ function renderAddressAndStar() {
     if (addressEl.value !== url) addressEl.value = url;
   }
   renderSite(active);
+  renderReader(active);
   renderZoom(active);
   renderProgress(active);
   const url = active?.url || "";
@@ -870,6 +872,24 @@ siteEl.addEventListener("click", () => {
   const r = siteEl.getBoundingClientRect();
   popMenu("show_site_menu", { x: r.left, y: r.bottom + 6 });
 });
+
+// "" (no article: no button), "available" or "on" (reader.rs).
+let readerKey = null;
+function renderReader(tab) {
+  const now = tab?.reader || "";
+  if (now === readerKey) return;
+  readerKey = now;
+  const on = now === "on";
+  readerEl.innerHTML = icon("reader", { filled: on });
+  readerEl.classList.toggle("show", !!now);
+  readerEl.classList.toggle("on", on);
+  readerEl.setAttribute("aria-pressed", String(on));
+  renderReaderTip();
+}
+function renderReaderTip() {
+  readerEl.title = tip(readerKey === "on" ? "Leave the reader" : "Show reader", "reader");
+}
+readerEl.addEventListener("click", () => invoke("menu_action", { id: "reader" }));
 
 function renderZoom(tab) {
   const base = chromeData.settings?.default_zoom || 1;
@@ -1013,6 +1033,7 @@ function renderTips() {
     const t = tip(text, action);
     if (el && el.title !== t) el.title = t;
   }
+  renderReaderTip();
   const closeTip = tip("Close tab", "close-tab");
   for (const rec of tabEls.values()) {
     const close = rec.el.querySelector(".tab-close");

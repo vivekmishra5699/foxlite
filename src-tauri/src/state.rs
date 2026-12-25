@@ -40,6 +40,8 @@ pub struct Tab {
     /// Connection: "secure" (https, all content secure), "mixed" (https with
     /// insecure content), "insecure" (http), "" (internal page / unknown).
     pub security: &'static str,
+    /// The reader (`reader.rs`): "" (no article here), "available", "on".
+    pub reader: &'static str,
     /// Playing sound right now / muted by the user.
     pub audible: bool,
     pub muted: bool,
@@ -590,6 +592,7 @@ mod tests {
             pinned: false,
             progress: 0.0,
             security: "",
+            reader: "",
             audible: false,
             muted: false,
             last_active: None,

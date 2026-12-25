@@ -272,6 +272,7 @@ fn new_tab_record(default_zoom: f64, id: usize, url: String, page: String, incog
         pinned: false,
         progress: 0.0,
         security: "",
+        reader: "",
         audible: false,
         muted: false,
         last_active: Some(Instant::now()),
@@ -1222,9 +1223,11 @@ fn on_nav_state(app: &AppHandle, id: usize, nav: NavState) {
         }
     };
     if !nav.url.is_empty() {
+        let before = state::lock(app).tab(id).map(|t| t.url.clone());
         let url_changed = apply_url(app, id, &nav.url);
         if url_changed {
             crate::agent::on_url_changed(id);
+            crate::reader::moved(app, id, &before.unwrap_or_default(), &nav.url);
         }
         changed |= url_changed;
     }
@@ -1305,6 +1308,9 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
             return;
         }
         tab.loading = !finished;
+        if !finished {
+            tab.reader = ""; // until `reader::check` below says otherwise
+        }
         if finished && !tab.url.is_empty() {
             fetch_favicon = Some(tab.label());
         }
@@ -1319,6 +1325,9 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
         if let Some(view) = app.get_webview(&label) {
             let _ = view.set_zoom(factor);
         }
+    }
+    if finished {
+        crate::reader::check(app, id);
     }
     if let Some(label) = fetch_favicon {
         if let Some(view) = app.get_webview(&label) {
@@ -2058,6 +2067,7 @@ fn discard_tabs(app: &AppHandle, ids: &[usize]) {
             tab.can_forward = false;
             tab.audible = false;
             tab.progress = 0.0;
+            tab.reader = "";
             (!tab.is_internal(), tab.ephemeral())
         };
         // (Private tabs are never discarded — see the callers' filters; an

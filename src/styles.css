@@ -581,6 +581,35 @@ body.private #address-box:not(:focus-within) {
 #site.mixed {
   color: var(--warning);
 }
+/* The reader: only where there is an article; tinted while it is open. */
+#reader {
+  flex: none;
+  display: none;
+  place-items: center;
+  width: var(--h-sm);
+  height: var(--h-sm);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+#reader.show {
+  display: grid;
+}
+#reader svg.icon {
+  width: 16px;
+  height: 16px;
+}
+#reader:hover {
+  background: var(--bg-active);
+  color: var(--text);
+}
+#reader.on {
+  color: var(--accent);
+}
 /* Zoom level other than 100% — click to reset. A pill on the right cap. */
 #zoom-pill {
   flex: none;
@@ -1314,6 +1343,10 @@ body.compact #site:not(.insecure) {
 }
 body.compact #site.insecure,
 body.compact #zoom-pill {
+  height: var(--h-xs);
+}
+body.compact #reader {
+  width: var(--h-xs);
   height: var(--h-xs);
 }
 body.compact #private-badge {

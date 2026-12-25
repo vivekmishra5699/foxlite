@@ -769,6 +769,7 @@ pub fn go_home(app: AppHandle, webview: tauri::Webview) {
 /// Menu items a toolbar button may stand in for (src/toolbar.js `menu:`).
 const TOOLBAR_MENU_ACTIONS: &[&str] = &[
     "print",
+    "reader",
     "translate",
     "copy-link",
     "find",

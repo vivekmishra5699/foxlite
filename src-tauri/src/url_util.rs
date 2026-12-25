@@ -26,6 +26,12 @@ fn search_template(engine: &str) -> &'static str {
     }
 }
 
+/// Are these the same page, whatever their queries and fragments say?
+pub fn same_page(a: &str, b: &str) -> bool {
+    let path = |u: &str| u.split(['?', '#']).next().map(str::to_string);
+    path(a) == path(b)
+}
+
 /// Does `s` (no scheme, no whitespace) look like something the user means as a
 /// host — `example.com`, `sub.example.co.uk/path`, `localhost:8080`,
 /// `192.168.1.1`, `[::1]` — rather than a search like `1.5`, `e.g.` or `v2.0`?
@@ -236,6 +242,15 @@ mod tests {
 
     fn nav(s: &str) -> String {
         to_url(s, "duckduckgo").unwrap().to_string()
+    }
+
+    #[test]
+    fn same_page_ignores_query_and_fragment() {
+        let a = "https://a.example/story?utm=1#c2";
+        assert!(same_page(a, "https://a.example/story"));
+        assert!(!same_page(a, "https://a.example/story/2"));
+        assert!(!same_page(a, "https://b.example/story"));
+        assert!(!same_page("https://a.example/", ""));
     }
 
     #[test]
