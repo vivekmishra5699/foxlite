@@ -3,7 +3,7 @@
 A minimal, memory-light browser built on the system WebView — **WKWebView** on
 macOS — via [Tauri](https://tauri.app). Using the OS engine means real sites,
 including streaming video (MSE/DRM), just work, the engine is shared with the
-rest of the system, and the app itself is a ~5 MB binary.
+rest of the system, and the app itself is a ~9 MB binary.
 
 > **macOS ships today; Windows and Linux are next.** The build, CI and
 > installer currently target macOS, where the browser is being stabilised
@@ -146,7 +146,7 @@ rest of the system, and the app itself is a ~5 MB binary.
   you like, light, sepia or dark; the page stays as it was underneath
   (macOS 13.3+).
 - **Built-in blocking** — EasyList, EasyPrivacy, Peter Lowe's, NoCoin,
-  URLhaus, phishing lists and the EasyList Cookie List compiled into ~170k
+  URLhaus, phishing lists and the EasyList Cookie List compiled into ~200k
   WebKit content-blocker rules (ads & trackers, malware/phishing, cookie
   banners — each toggleable), plus WebKit's pop-up blocker and Safe Browsing
   warnings. A site breaks? **Turn blocking off for that site** in the padlock
