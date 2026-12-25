@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       # Actions are pinned to commits: a tag can be moved to other code.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -38,7 +38,7 @@ jobs:
             let bad=0;for(const f of files){for(const m of fs.readFileSync(dir+f,"utf8").matchAll(/import \{([^}]+)\} from "\.\/(\w+\.js)"/g)){for(const n of m[1].split(",").map(x=>x.trim()).filter(Boolean)){if(!ex[m[2]]?.includes(n)){console.error("MISSING",f,n,m[2]);bad=1;}}}}
             process.exit(bad);'
       # Guardrails from the 2026-08 audit — cheap greps that fail the build if
-      # a known regression comes back (see README ▸ Contributing ▸ Guardrails).
+      # a known regression comes back (see CONTRIBUTING.md ▸ Guardrails).
       - name: Guardrails
         run: |
           set -e

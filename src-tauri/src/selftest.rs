@@ -1447,7 +1447,7 @@ const DEVTOOLS_STEPS: &[Step] = &[
 // count, pinned tabs, tab search, audio + mute, multiple windows (isolation,
 // move/adopt/close, frames), "Leave this page?", link hover bubble, context
 // menu, downloads (+ cancel/retry), permission prompts, bookmark folders,
-// import, history editing. Needs the fixtures the README describes (fake
+// import, history editing. Needs the fixtures CONTRIBUTING describes (fake
 // Chrome / Firefox profiles under the scratch HOME).
 
 static NAMED: std::sync::Mutex<Vec<(&'static str, usize)>> = std::sync::Mutex::new(Vec::new());
