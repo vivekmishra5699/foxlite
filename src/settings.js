@@ -2,6 +2,7 @@
 // broadcasts `settings-changed` so the chrome + other pages update live.
 
 import { PALETTES, applyAppearance } from "./appearance.js";
+import { initBlocklistSettings } from "./blocklist_settings.js";
 import { brand, icon, loadBrands, paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
 import { initLayoutSettings } from "./layout_settings.js";
@@ -598,6 +599,7 @@ async function initBlocker() {
   ]);
   const n = info.rules.toLocaleString();
   const chips = $("aboutchips");
+  chips.replaceChildren(); // runs again when the lists were updated
   for (const t of ["WKWebView", `${n} blocking rules`, "Zero-dependency store", "Native menus"]) {
     const c = document.createElement("span");
     c.className = "chip";
@@ -802,6 +804,8 @@ async function init() {
   renderDownloadDir();
   loadSites();
   initBlocker();
+  // The lists' age, "Update now" and automatic updates.
+  initBlocklistSettings({ get: () => settings, save, onNewRules: initBlocker });
   refreshMemory();
   // Default browser, translation, shortcuts, updates (system.js).
   initSystemSettings({ get: () => settings, save, toast });

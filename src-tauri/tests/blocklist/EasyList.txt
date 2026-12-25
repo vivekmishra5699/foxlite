@@ -1,0 +1,136 @@
+[Adblock Plus 2.0]
+! Title: EasyList (made up, for the converter tests)
+||ads.example.com^
+||ads.example.com^
+||Ads.Example.net^$third-party
+||one.example^$~third-party
+||two.example^$1p
+||three.example^$~first-party,3p
+||four.example/banner/*/img^
+||five.example/a**b***c
+|http://six.example/ad|
+|https://seven.example^*track
+swf|
+-ad-banner.
+/adframe.
+.com/ads/*?size=
+&ad_box_=$script
+/adscript.js$script,third-party
+/^regex[0-9]+$/
+/^regex-with-options/$script
+/x/
+|
+||
+*
+**
+mid|anchor
+$third-party
+trailing$
+||special.example/a.b?c+d[e]f{g}h(i)j\k$x$script
+||quote.example/"q"
+||tab.example/a	b
+! Options
+||types.example^$script,image,stylesheet,css,font,media,xmlhttprequest,xhr,fetch,websocket,ping,beacon,other,popup,subdocument,frame
+||nottypes.example^$~script,~image
+||mixedtypes.example^$~script,image
+||case.example/Path$match-case,third-party
+||case2.example/Path$third-party,match-case
+||case3.example/Path$match-case,third-party,match-case,~third-party
+||important.example^$important
+||upper.example^$SCRIPT,Third-Party
+||valued.example^$script=1,third-party=x
+||gaps.example^$script,,image,
+||unsupported1.example^$csp=script-src
+||unsupported2.example^$redirect=noop.js
+||unsupported3.example^$document
+||unsupported4.example^$popunder
+||unsupported5.example^$~~script
+||unsupported6.example^$domain
+! Domains
+||dom1.example^$domain=a.example|B.Example|a.example
+||dom2.example^$domain=~a.example|~b.example
+||dom3.example^$domain=a.example|~b.a.example
+||dom4.example^$domain=google.*
+||dom5.example^$domain=~google.*
+||dom6.example^$domain=
+||dom7.example^$domain=|a.example|
+||dom8.example^$~domain=a.example
+||dom9.example^$domain=münchen.example
+||dom10.example^$domain=~münchen.example,script
+||dom11.example^$domain=.a.example
+|https://$script,domain=player.example
+! Exceptions
+@@||good.example^$script
+@@||good.example^$script
+@@||good2.example/ads.js$domain=site.example
+@@/adframe.$~third-party
+@@
+@@|
+! Element hiding
+##.a-line-that-starts-with-a-hash-is-a-comment-to-both
+~nothere.example##.generic-elsewhere
+~nothere.example,~nor.example,~nothere.example##.generic-elsewhere
+,##.generic-odd
+site.example##.banner
+other.example, Site.Example ,,third.example##.banner
+site.example###top-ad
+site.example##div > .ad + p ~ span[data-x] a[href^="https://ad."][title*='x y'][lang=en-US][ rel=x]
+site.example##div > .ad + p ~ span[data-x] a[href^="https://ad."][title*='x y'][lang=en-US][rel$=x]
+site.example##*
+site.example##* > .x
+site.example##img[alt="Größe → „neu“"]
+site.example##a[title="q\"uote"]
+site.example##a[title='q"uote']
+site.example##p:first-child:not(.keep):nth-child(2n + 1):nth-of-type(odd):empty
+site.example##p:not(:first-child)
+site.example##p:not(a:nth-child(2))
+site.example##p:nth-child(x)
+site.example##p:hover
+site.example##p::before
+site.example##p:has(.x)
+site.example##.a, .b
+site.example##.a >
+site.example##.a > > .b
+site.example##.a>.b
+site.example##.a  .b
+site.example##.1a
+site.example##.-a
+site.example##.--a
+site.example##_a
+site.example##ns|a
+site.example##[a="b
+site.example##[a=]
+site.example##[a~=b]
+site.example##[a!=b]
+site.example##[a = b]
+site.example##[a= b ]
+site.example##[a="b" i]
+site.example##.a\:b
+site.example##.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+site.example##.ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
+site.example##[alt="éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"]
+site.example##
+site.example##   
+site.example##  .padded  
+wild.*##.wild
+wild.*,real.example##.wild-and-real
+only-bad.*##.only-bad
+! Element hiding exceptions
+site.example#@#.banner
+third.example,~x.example,*#@#.banner
+site.example#@#.only-exception
+#@#.comment-too
+later.example##.exception-first
+~nor.example#@#.generic-elsewhere
+not.example#@#.generic-elsewhere
+site.example#@#.gone
+site.example##.gone
+site.example#@#
+! Skipped kinds
+site.example##+js(abort)
+site.example#%#window.x=1
+site.example#$#.x { color: red }
+site.example$$script[tag="x"]
+site.example#?#.x:-abp-has(.y)
+site.example#@?#.x
+site.example#a##.b

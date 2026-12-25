@@ -1,0 +1,5 @@
+[Adblock Plus 2.0]
+||cookies.example^$third-party
+@@||consent-needed.example^$script
+site.example##.cookie-banner
+b.example,a.example##.cookie-banner

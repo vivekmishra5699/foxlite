@@ -12,39 +12,61 @@
 //! blocked ads don't leave empty boxes; scriptlets and other JavaScript-based
 //! uBO features have no WebKit equivalent and are not part of this.
 //!
+//! Between builds the app keeps the lists fresh itself: `refresh.rs`
+//! downloads them now and then, `convert.rs` turns them into the same kind of
+//! rules file, kept in the data folder. At launch the newer of the two is
+//! used (`refresh::startup_set`).
+//!
 //! `DOMAINS` below is a small hand-picked list kept only as a **fallback** for
 //! the (unlikely) case that WebKit rejects the generated rules.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::sync::OnceLock;
+
+pub mod convert;
+mod fetch;
+pub mod refresh;
+mod text;
+
+use text::Text;
 
 /// The generated rule set: line 1 = meta JSON, then one JSON array per chunk.
 static RULES_BR: &[u8] = include_bytes!("../blocklist/rules.jsonl.br");
 
-/// Where the rules came from (shown in Settings).
 /// Rule categories the user can toggle separately (see `Settings`).
 pub const CATEGORY_ADS: &str = "ads";
 pub const CATEGORY_PRIVACY: &str = "privacy";
 pub const CATEGORY_SECURITY: &str = "security";
 pub const CATEGORY_ANNOYANCES: &str = "annoyances";
+/// All of them, in the order their rules are in a rules file.
+pub const CATEGORIES: [&str; 4] = [
+    CATEGORY_ADS,
+    CATEGORY_PRIVACY,
+    CATEGORY_SECURITY,
+    CATEGORY_ANNOYANCES,
+];
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
+/// Where the rules came from (shown in Settings).
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default, PartialEq, Debug)]
 #[serde(default)]
 pub struct Source {
     pub category: String,
     pub name: String,
     pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub home: String,
     pub license: String,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default, PartialEq, Debug)]
 #[serde(default)]
 pub struct ChunkMeta {
     pub category: String,
     pub rules: usize,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default, PartialEq, Debug)]
 #[serde(default)]
 pub struct CategoryCount {
     pub block: usize,
@@ -52,9 +74,10 @@ pub struct CategoryCount {
     pub rules: usize,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default, PartialEq, Debug)]
 #[serde(default)]
 pub struct Meta {
+    /// The day the lists were downloaded, "2026-08-20".
     pub generated: String,
     pub rules: usize,
     pub network: usize,
@@ -63,63 +86,166 @@ pub struct Meta {
     pub categories: std::collections::HashMap<String, CategoryCount>,
     pub chunks: Vec<ChunkMeta>,
     pub sources: Vec<Source>,
+    /// Hash of the lines after this one, in a file made by a refresh ("" in
+    /// the embedded one). Names the compiled lists, so the same rules never
+    /// compile twice, and gives a damaged file away.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub content: String,
 }
 
 /// Meta line only (streamed; does not decompress the rules themselves).
 pub fn meta() -> &'static Meta {
     static META: OnceLock<Meta> = OnceLock::new();
-    META.get_or_init(|| {
-        let mut reader = BufReader::new(brotli::Decompressor::new(RULES_BR, 64 * 1024));
-        let mut line = String::new();
-        let _ = reader.read_line(&mut line);
-        serde_json::from_str(&line).unwrap_or_default()
-    })
+    META.get_or_init(|| read_meta(RULES_BR).unwrap_or_default())
 }
 
-/// The rule chunks as JSON strings (full decompression; only needed when
-/// WebKit has no cached compile for this rule-set version).
-pub fn chunks() -> Vec<String> {
-    let mut all = String::with_capacity(16 * 1024 * 1024);
-    let _ = brotli::Decompressor::new(RULES_BR, 64 * 1024).read_to_string(&mut all);
-    all.lines()
-        .skip(1)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
+/// The first line of a (compressed) rules file; reads no further.
+fn read_meta(file: impl Read) -> Option<Meta> {
+    // (The line is a few KB.)
+    let text = brotli::Decompressor::new(file, 16 * 1024).take(256 * 1024);
+    let mut line = String::new();
+    BufReader::new(text).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+/// All of a rules file, chunk by chunk (`each`), so nobody has to hold more
+/// than one. An error — also one found only at the end, when the contents
+/// don't add up to `Meta::content` — means: use nothing of it.
+fn read_rules(
+    file: impl Read,
+    each: &mut dyn FnMut(usize, Text) -> Result<(), String>,
+) -> Result<Meta, String> {
+    let text = brotli::Decompressor::new(file, 64 * 1024).take(512 * 1024 * 1024);
+    let mut text = BufReader::with_capacity(64 * 1024, text);
+    let mut next = || match Text::read_line(&mut text) {
+        Ok(Some(line)) => Ok(line),
+        Ok(None) => Err("the rules file is cut short".to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let meta: Meta = serde_json::from_str(&next()?).map_err(|e| e.to_string())?;
+    let mut hash = Fnv::default();
+    for i in 0..meta.chunks.len() {
+        let chunk = next()?;
+        let _ = hash.write_all(chunk.as_bytes());
+        let _ = hash.write_all(b"\n");
+        each(i, chunk)?;
+    }
+    if !meta.content.is_empty() && meta.content != hash.hex() {
+        return Err("the rules file is damaged".into());
+    }
+    Ok(meta)
+}
+
+/// Where a rule set's rules are.
+#[derive(Clone, PartialEq, Debug)]
+enum Origin {
+    /// In this program.
+    Embedded,
+    /// In a rules file made by a refresh.
+    File(PathBuf),
+    /// Compiled by the browser; an installed web app only looks them up.
+    Browser,
 }
 
 /// Everything `native::blocker_init` needs.
+#[derive(Clone)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct RuleSet {
     /// Identifier prefix for the compiled lists (`<prefix>-<n>`); embeds a hash
-    /// of the compressed rules so a rule update compiles fresh while an
-    /// unchanged set is loaded from WebKit's cache.
+    /// of the rules so a rule update compiles fresh while an unchanged set is
+    /// loaded from WebKit's cache.
     pub identifier: String,
     /// Category of each chunk, in order (also the chunk count).
     pub categories: Vec<String>,
-    pub chunks: fn() -> Vec<String>,
+    origin: Origin,
+    /// The set to use when this one isn't there or doesn't compile. `None`
+    /// for the embedded one, which has the fallback below.
+    pub otherwise: Option<Box<RuleSet>>,
     pub fallback_identifier: String,
     pub fallback_json: fn() -> String,
 }
 
-pub fn rule_set() -> RuleSet {
-    RuleSet {
-        identifier: format!("foxlite-rules-{:016x}", fnv(RULES_BR)),
-        categories: meta().chunks.iter().map(|c| c.category.clone()).collect(),
-        chunks,
-        fallback_identifier: format!("foxlite-fallback-{:016x}", fnv(fallback_json().as_bytes())),
-        fallback_json,
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl RuleSet {
+    fn new(identifier: String, meta: &Meta, origin: Origin) -> RuleSet {
+        RuleSet {
+            identifier,
+            categories: meta.chunks.iter().map(|c| c.category.clone()).collect(),
+            origin,
+            otherwise: None,
+            fallback_identifier: format!(
+                "foxlite-fallback-{:016x}",
+                Fnv::of(fallback_json().as_bytes())
+            ),
+            fallback_json,
+        }
+    }
+
+    /// The rules this build ships with.
+    pub fn embedded() -> RuleSet {
+        let id = format!("foxlite-rules-{:016x}", Fnv::of(RULES_BR));
+        RuleSet::new(id, meta(), Origin::Embedded)
+    }
+
+    /// The rule chunks as JSON strings (full decompression; only needed when
+    /// WebKit has no cached compile of this set). Empty when they can't be
+    /// had — a damaged file, or a set that isn't ours to compile.
+    pub fn chunks(&self) -> Vec<Text> {
+        let mut chunks = Vec::with_capacity(self.categories.len());
+        let mut keep = |_: usize, json: Text| {
+            chunks.push(json);
+            Ok(())
+        };
+        let read = match &self.origin {
+            Origin::Embedded => read_rules(RULES_BR, &mut keep),
+            Origin::File(path) => std::fs::File::open(path)
+                .map_err(|e| e.to_string())
+                .and_then(|f| read_rules(f, &mut keep)),
+            Origin::Browser => return Vec::new(),
+        };
+        match read {
+            Ok(_) => chunks,
+            Err(e) => {
+                crate::dbg_log!("blocklist: can't read {}: {e}", self.identifier);
+                Vec::new()
+            }
+        }
     }
 }
 
 /// FNV-1a: tiny, stable, no extra dependency.
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
     }
-    h
+}
+
+impl Fnv {
+    fn of(bytes: &[u8]) -> u64 {
+        let mut h = Fnv::default();
+        let _ = h.write_all(bytes);
+        h.0
+    }
+
+    fn hex(&self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+impl Write for Fnv {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for b in bytes {
+            self.0 ^= u64::from(*b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Third-party ad / tracking hosts (registrable domains; subdomains match).
@@ -446,7 +572,8 @@ mod tests {
         let meta = super::meta();
         assert!(meta.rules > 10_000, "meta: {} rules", meta.rules);
         assert!(!meta.sources.is_empty());
-        let chunks = super::chunks();
+        let set = super::RuleSet::embedded();
+        let chunks = set.chunks();
         assert_eq!(chunks.len(), meta.chunks.len());
         assert!(meta.categories.contains_key("ads") && meta.categories.contains_key("security"));
         let mut total = 0;
@@ -464,7 +591,6 @@ mod tests {
         // `meta.rules` counts block+hide rules; every chunk additionally
         // carries the global exception rules.
         assert_eq!(total, meta.rules + chunks.len() * meta.exceptions);
-        let set = super::rule_set();
         assert!(set.identifier.starts_with("foxlite-rules-"));
         assert_eq!(set.categories.len(), chunks.len());
     }

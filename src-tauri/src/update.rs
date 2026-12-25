@@ -251,8 +251,8 @@ pub fn status(app: &AppHandle) -> UpdateStatus {
 }
 
 /// Requests only go out from an ordinary browsing session: a window is up
-/// and not every tab is private.
-fn may_ask(app: &AppHandle) -> bool {
+/// and not every tab is private. (The blocklist refresh follows it too.)
+pub fn may_ask(app: &AppHandle) -> bool {
     let s = state::lock(app);
     may_ask_with(s.windows.len(), s.all_tabs().map(|t| t.incognito))
 }

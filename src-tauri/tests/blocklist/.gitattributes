@@ -1,0 +1,2 @@
+# Line ends, a byte-order mark and invalid UTF-8 are part of these tests.
+* -text

@@ -213,6 +213,8 @@ pub fn run() {
             commands::blocker_status,
             commands::system_reduce_transparency,
             commands::blocklist_info,
+            blocklist::refresh::blocklist_status,
+            blocklist::refresh::update_blocklists_now,
             commands::set_wallpaper,
             commands::toggle_bookmarks_bar,
             commands::add_bookmark,
@@ -387,6 +389,7 @@ fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionWindow>, wind
         Some((DISCARD_TICK, |h: &AppHandle| {
             watchdog::tick(h);
             update::tick(h);
+            blocklist::refresh::tick(h);
             let inner = h.clone();
             let _ = h.run_on_main_thread(move || tabs::discard_idle(&inner));
         })),
@@ -399,9 +402,13 @@ fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionWindow>, wind
     tabs::install_find_hook(handle);
 
     // Ad/tracker rules (EasyList & co.): loaded from WebKit's compiled-list
-    // cache when this build's rule set was compiled before, otherwise
-    // compiled once (async, a few seconds).
-    native::blocker_init(handle, blocklist::rule_set(), tabs::on_blocker_ready);
+    // cache when this rule set — this build's, or the last refresh's — was
+    // compiled before, otherwise compiled once (async, a few seconds).
+    native::blocker_init(
+        handle,
+        blocklist::refresh::startup_set(handle),
+        tabs::on_blocker_ready,
+    );
 
     (startup, session, windows::Look { opaque, dark })
 }

@@ -3496,23 +3496,32 @@ mod imp {
         done: usize,
     }
 
-    fn install(
-        app: &AppHandle,
-        lists: Vec<(String, Retained<WKContentRuleList>)>,
-        on_ready: fn(&AppHandle),
-    ) {
+    /// Compiled lists with their categories.
+    type Lists = Vec<(String, Retained<WKContentRuleList>)>;
+
+    /// Attach `lists` — `set`'s, or the last-resort fallback's — from now on.
+    fn install(app: &AppHandle, set: Option<&RuleSet>, lists: Lists, on_ready: fn(&AppHandle)) {
         RULES.with(|r| *r.borrow_mut() = lists);
         BLOCKER.with(|b| b.set(BlockerStatus::Ready));
+        if let Some(set) = set {
+            crate::blocklist::refresh::installed(app, set);
+        }
         on_ready(app);
     }
 
-    /// Compile every chunk of the fallback list as a last resort.
-    fn compile_fallback(
+    /// `set` can't be used: try the one behind it, or — there is none —
+    /// compile the fallback list as a last resort.
+    fn use_otherwise(
         store: Retained<WKContentRuleListStore>,
         app: AppHandle,
         set: Rc<RuleSet>,
         on_ready: fn(&AppHandle),
     ) {
+        crate::blocklist::refresh::unusable(&set);
+        if let Some(next) = &set.otherwise {
+            blocker_init_own(&app, Rc::new((**next).clone()), on_ready);
+            return;
+        }
         let json = NSString::from_str(&(set.fallback_json)());
         let ident = NSString::from_str(&set.fallback_identifier);
         let handler = RcBlock::new(move |list: *mut WKContentRuleList, err: *mut NSError| {
@@ -3526,11 +3535,8 @@ mod imp {
             }
             crate::dbg_log!("using fallback blocklist");
             if let Some(list) = unsafe { Retained::retain(list) } {
-                install(
-                    &app,
-                    vec![(crate::blocklist::CATEGORY_ADS.to_string(), list)],
-                    on_ready,
-                );
+                let lists = vec![(crate::blocklist::CATEGORY_ADS.to_string(), list)];
+                install(&app, None, lists, on_ready);
             }
         });
         unsafe {
@@ -3542,17 +3548,17 @@ mod imp {
         }
     }
 
-    /// Compile all chunks; on any failure fall back to the built-in list.
+    /// Compile all chunks; on any failure use the next best set.
     fn compile_all(
         store: Retained<WKContentRuleListStore>,
         app: AppHandle,
         set: Rc<RuleSet>,
         on_ready: fn(&AppHandle),
     ) {
-        let chunks = (set.chunks)();
+        let chunks = set.chunks();
         let n = chunks.len();
         if n == 0 || n != set.categories.len() {
-            compile_fallback(store, app, set, on_ready);
+            use_otherwise(store, app, set, on_ready);
             return;
         }
         crate::dbg_log!("blocklist not cached; compiling {n} chunk(s)");
@@ -3586,9 +3592,10 @@ mod imp {
                         .cloned()
                         .zip(results.into_iter().flatten())
                         .collect();
-                    install(&app, lists, on_ready);
+                    install(&app, Some(&set), lists, on_ready);
+                    prune_stale(store_c.clone(), &set);
                 } else {
-                    compile_fallback(store_c.clone(), app.clone(), set.clone(), on_ready);
+                    use_otherwise(store_c.clone(), app.clone(), set.clone(), on_ready);
                 }
             });
             unsafe {
@@ -3601,12 +3608,12 @@ mod imp {
         }
     }
 
-    /// Remove compiled lists left over from previous rule-set versions.
-    fn prune_stale(
-        store: Retained<WKContentRuleListStore>,
-        keep_prefix: String,
-        keep_fallback: String,
-    ) {
+    /// Remove compiled lists left over from other rule sets than `current`
+    /// (only once that is attached: until then the old ones do the work).
+    /// Lists that aren't the blocker's — `agent::mac` has one — stay.
+    fn prune_stale(store: Retained<WKContentRuleListStore>, current: &RuleSet) {
+        let keep_prefix = format!("{}-", current.identifier);
+        let keep_fallback = current.fallback_identifier.clone();
         let store2 = store.clone();
         let handler = RcBlock::new(move |ids: *mut objc2_foundation::NSArray<NSString>| {
             if ids.is_null() {
@@ -3616,69 +3623,47 @@ mod imp {
             let ids = unsafe { &*ids };
             for id in ids.iter() {
                 let s = id.to_string();
-                let ours = s.starts_with("foxlite-");
+                let ours = s.starts_with("foxlite-") && !s.starts_with("foxlite-agent-");
                 let current = s.starts_with(&keep_prefix) || s == keep_fallback;
                 if ours && !current {
                     crate::dbg_log!("removing stale compiled blocklist {s}");
-                    let noop = RcBlock::new(|_err: *mut NSError| {});
-                    unsafe {
-                        store2.removeContentRuleListForIdentifier_completionHandler(
-                            Some(&id),
-                            Some(&noop),
-                        );
-                    }
+                    remove_list(&store2, &id);
                 }
             }
         });
         unsafe { store.getAvailableContentRuleListIdentifiers(Some(&handler)) };
     }
 
-    /// Make the blocker rules available (async inside WebKit) and, once ready,
-    /// attach them to every existing tab. WebKit caches compiled lists on disk
-    /// by identifier, so we look every chunk up first and only compile when
-    /// this build's rule set has never been compiled. `on_ready` runs on the
-    /// main thread after the lists are available.
-    pub fn blocker_init(app: &AppHandle, set: RuleSet, on_ready: fn(&AppHandle)) {
-        let set = Rc::new(set);
-        // An installed web app (`webapp`) first borrows the browser's
-        // compiled lists — looked up read-only, never compiled into or
-        // pruned — so it doesn't keep a ~100 MB copy of its own. Only when
-        // the browser has no lists of this build does it compile its own.
-        if let Some(dir) = crate::webapp::shared_rule_store().filter(|d| d.is_dir()) {
-            look_up_shared(app, set, on_ready, &dir);
-            return;
+    fn remove_list(store: &WKContentRuleListStore, identifier: &NSString) {
+        let noop = RcBlock::new(|_err: *mut NSError| {});
+        unsafe {
+            store.removeContentRuleListForIdentifier_completionHandler(
+                Some(identifier),
+                Some(&noop),
+            );
         }
-        blocker_init_own(app, set, on_ready);
     }
 
-    /// Look this build's lists up in another app's rule-list folder; all
-    /// found → use them, else fall back to our own store.
-    fn look_up_shared(
-        app: &AppHandle,
-        set: Rc<RuleSet>,
-        on_ready: fn(&AppHandle),
-        dir: &std::path::Path,
+    /// Look every list of `set` up in `store`: all of them, or `None`.
+    fn look_up(
+        store: &WKContentRuleListStore,
+        set: &RuleSet,
+        done: impl FnOnce(Option<Lists>) + 'static,
     ) {
-        let n = set.categories.len();
-        let store = MainThreadMarker::new().and_then(|mtm| unsafe {
-            let url: Option<Retained<objc2_foundation::NSURL>> = msg_send![
-                class!(NSURL),
-                fileURLWithPath: &*NSString::from_str(&dir.to_string_lossy()),
-                isDirectory: true
-            ];
-            WKContentRuleListStore::storeWithURL(Some(&*url?), mtm)
-        });
-        let Some(store) = store.filter(|_| n > 0) else {
-            blocker_init_own(app, set, on_ready);
+        let categories = set.categories.clone();
+        let n = categories.len();
+        if n == 0 {
+            done(None);
             return;
-        };
+        }
         let batch = Rc::new(RefCell::new(Batch {
             results: vec![None; n],
             done: 0,
         }));
+        let done = Rc::new(Cell::new(Some(done)));
         for i in 0..n {
             let ident = NSString::from_str(&format!("{}-{i}", set.identifier));
-            let (batch, app, set) = (batch.clone(), app.clone(), set.clone());
+            let (batch, done, categories) = (batch.clone(), done.clone(), categories.clone());
             let handler = RcBlock::new(move |list: *mut WKContentRuleList, _err: *mut NSError| {
                 let mut b = batch.borrow_mut();
                 b.results[i] = unsafe { Retained::retain(list) };
@@ -3688,18 +3673,9 @@ mod imp {
                 }
                 let results = std::mem::take(&mut b.results);
                 drop(b);
-                if results.iter().all(Option::is_some) {
-                    crate::dbg_log!("blocklist shared from the browser ({n} chunk(s))");
-                    let lists = set
-                        .categories
-                        .iter()
-                        .cloned()
-                        .zip(results.into_iter().flatten())
-                        .collect();
-                    install(&app, lists, on_ready);
-                } else {
-                    crate::dbg_log!("blocklist: the browser has no lists of this build");
-                    blocker_init_own(&app, set.clone(), on_ready);
+                let all: Option<Vec<_>> = results.into_iter().collect();
+                if let Some(done) = done.take() {
+                    done(all.map(|lists| categories.iter().cloned().zip(lists).collect()));
                 }
             });
             unsafe {
@@ -3711,63 +3687,147 @@ mod imp {
         }
     }
 
-    /// Our own (default) rule-list store: cached lists of this build, else
-    /// compile them.
-    fn blocker_init_own(app: &AppHandle, set: Rc<RuleSet>, on_ready: fn(&AppHandle)) {
-        let Some(mtm) = MainThreadMarker::new() else {
-            BLOCKER.with(|b| b.set(BlockerStatus::Failed));
-            return;
-        };
-        let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(mtm) }) else {
-            BLOCKER.with(|b| b.set(BlockerStatus::Failed));
-            return;
-        };
-        prune_stale(
-            store.clone(),
-            format!("{}-", set.identifier),
-            set.fallback_identifier.clone(),
-        );
-
-        let n = set.categories.len();
-        if n == 0 {
-            compile_fallback(store, app.clone(), set, on_ready);
-            return;
-        }
-        let batch = Rc::new(RefCell::new(Batch {
-            results: vec![None; n],
-            done: 0,
-        }));
-        for i in 0..n {
-            let ident = NSString::from_str(&format!("{}-{i}", set.identifier));
-            let (batch, store_c, app, set) =
-                (batch.clone(), store.clone(), app.clone(), set.clone());
-            let handler = RcBlock::new(move |list: *mut WKContentRuleList, _err: *mut NSError| {
-                let mut b = batch.borrow_mut();
-                b.results[i] = unsafe { Retained::retain(list) };
-                b.done += 1;
-                if b.done < n {
-                    return;
-                }
-                let results = std::mem::take(&mut b.results);
-                drop(b);
-                if results.iter().all(Option::is_some) {
-                    crate::dbg_log!("blocklist loaded from WebKit cache ({n} chunk(s))");
-                    let lists = set
-                        .categories
-                        .iter()
-                        .cloned()
-                        .zip(results.into_iter().flatten())
-                        .collect();
-                    install(&app, lists, on_ready);
-                } else {
-                    compile_all(store_c.clone(), app.clone(), set.clone(), on_ready);
-                }
+    /// Make the blocker rules available (async inside WebKit) and, once ready,
+    /// attach them to every existing tab. WebKit caches compiled lists on disk
+    /// by identifier, so we look every chunk up first and only compile when
+    /// this rule set has never been compiled. `on_ready` runs on the main
+    /// thread after the lists are available.
+    pub fn blocker_init(app: &AppHandle, set: RuleSet, on_ready: fn(&AppHandle)) {
+        let set = Rc::new(set);
+        // An installed web app (`webapp`) first borrows the browser's
+        // compiled lists — looked up read-only, never compiled into or
+        // pruned — so it doesn't keep a ~100 MB copy of its own. Only when
+        // the browser has neither the lists it says it uses nor those of
+        // this build does the app compile its own.
+        if let Some(dir) = crate::webapp::shared_rule_store().filter(|d| d.is_dir()) {
+            let store = MainThreadMarker::new().and_then(|mtm| unsafe {
+                let url: Option<Retained<objc2_foundation::NSURL>> = msg_send![
+                    class!(NSURL),
+                    fileURLWithPath: &*NSString::from_str(&dir.to_string_lossy()),
+                    isDirectory: true
+                ];
+                WKContentRuleListStore::storeWithURL(Some(&*url?), mtm)
             });
-            unsafe {
-                store.lookUpContentRuleListForIdentifier_completionHandler(
-                    Some(&ident),
-                    Some(&handler),
-                );
+            if let Some(store) = store {
+                look_up_shared(app, store, set, on_ready);
+                return;
+            }
+        }
+        blocker_init_own(app, set, on_ready);
+    }
+
+    /// Look `set` up in the browser's rule-list folder; not there → the set
+    /// behind it, and in the end our own store.
+    fn look_up_shared(
+        app: &AppHandle,
+        store: Retained<WKContentRuleListStore>,
+        set: Rc<RuleSet>,
+        on_ready: fn(&AppHandle),
+    ) {
+        let app = app.clone();
+        look_up(&store.clone(), &set.clone(), move |lists| {
+            match (lists, &set.otherwise) {
+                (Some(lists), _) => {
+                    crate::dbg_log!("blocklist shared from the browser ({})", set.identifier);
+                    install(&app, Some(&set), lists, on_ready);
+                }
+                (None, Some(next)) => {
+                    look_up_shared(&app, store, Rc::new((**next).clone()), on_ready)
+                }
+                (None, None) => {
+                    crate::dbg_log!("blocklist: the browser has no lists for us");
+                    blocker_init_own(&app, set, on_ready);
+                }
+            }
+        });
+    }
+
+    /// Our own (default) rule-list store.
+    fn own_store() -> Option<Retained<WKContentRuleListStore>> {
+        unsafe { WKContentRuleListStore::defaultStore(MainThreadMarker::new()?) }
+    }
+
+    /// Our own store: cached lists of `set`, else compile them.
+    fn blocker_init_own(app: &AppHandle, set: Rc<RuleSet>, on_ready: fn(&AppHandle)) {
+        let Some(store) = own_store() else {
+            BLOCKER.with(|b| b.set(BlockerStatus::Failed));
+            return;
+        };
+        let app = app.clone();
+        look_up(&store.clone(), &set.clone(), move |lists| match lists {
+            Some(lists) => {
+                crate::dbg_log!("blocklist loaded from WebKit cache ({})", set.identifier);
+                install(&app, Some(&set), lists, on_ready);
+                prune_stale(store, &set);
+            }
+            None => compile_all(store, app, set, on_ready),
+        });
+    }
+
+    /// Compile one chunk of a refreshed rule set into our store, attaching
+    /// nothing. WebKit works on a queue of its own; `done` runs on the main
+    /// thread.
+    pub fn blocker_compile(
+        identifier: &str,
+        json: &str,
+        done: Box<dyn FnOnce(Result<(), String>)>,
+    ) {
+        let Some(store) = own_store() else {
+            done(Err("no rule-list store".into()));
+            return;
+        };
+        let done = Cell::new(Some(done));
+        let handler = RcBlock::new(move |list: *mut WKContentRuleList, err: *mut NSError| {
+            let result = if !list.is_null() {
+                Ok(())
+            } else if let Some(err) = unsafe { err.as_ref() } {
+                Err(err.localizedDescription().to_string())
+            } else {
+                Err("WebKit refused the rules".into())
+            };
+            if let Some(done) = done.take() {
+                done(result);
+            }
+        });
+        unsafe {
+            store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+                Some(&NSString::from_str(identifier)),
+                Some(&NSString::from_str(json)),
+                Some(&handler),
+            );
+        }
+    }
+
+    /// Replace the attached lists by `set`'s, which `blocker_compile` has
+    /// compiled, and delete the old ones. When any is missing nothing
+    /// changes (`done(false)`).
+    pub fn blocker_swap(
+        app: &AppHandle,
+        set: RuleSet,
+        on_ready: fn(&AppHandle),
+        done: Box<dyn FnOnce(bool)>,
+    ) {
+        let Some(store) = own_store() else {
+            done(false);
+            return;
+        };
+        let app = app.clone();
+        look_up(&store.clone(), &set.clone(), move |lists| {
+            let found = lists.is_some();
+            if let Some(lists) = lists {
+                crate::dbg_log!("blocklist swapped for {}", set.identifier);
+                install(&app, Some(&set), lists, on_ready);
+                prune_stale(store, &set);
+            }
+            done(found);
+        });
+    }
+
+    /// Delete the compiled chunks of a set that didn't make it (`n` chunks).
+    pub fn blocker_remove(identifier: &str, n: usize) {
+        if let Some(store) = own_store() {
+            for i in 0..n {
+                remove_list(&store, &NSString::from_str(&format!("{identifier}-{i}")));
             }
         }
     }
@@ -4044,6 +4104,22 @@ mod imp {
         _on_ready: fn(&AppHandle),
     ) {
     }
+    pub fn blocker_compile(
+        _identifier: &str,
+        _json: &str,
+        done: Box<dyn FnOnce(Result<(), String>)>,
+    ) {
+        done(Err("only available on macOS for now".into()));
+    }
+    pub fn blocker_swap(
+        _app: &AppHandle,
+        _set: crate::blocklist::RuleSet,
+        _on_ready: fn(&AppHandle),
+        done: Box<dyn FnOnce(bool)>,
+    ) {
+        done(false);
+    }
+    pub fn blocker_remove(_identifier: &str, _n: usize) {}
     pub fn blocker_status() -> BlockerStatus {
         BlockerStatus::Unsupported
     }

@@ -424,6 +424,30 @@
             </div>
             <div class="row">
               <div>
+                <div class="label">Blocklists</div>
+                <div class="desc" id="lists-desc"></div>
+              </div>
+              <div class="ctl"><button id="lists-update">Update now</button></div>
+            </div>
+            <div class="row">
+              <div>
+                <div class="label">Keep blocklists up to date</div>
+                <div class="desc">
+                  Every few days, downloads the lists from the sites that publish
+                  them (easylist.to, GitHub, GitLab and the like). They see an
+                  ordinary download from your IP address; nothing about you or your
+                  browsing is sent. Never while only private tabs are open.
+                </div>
+              </div>
+              <div class="ctl">
+                <label class="switch">
+                  <input type="checkbox" id="lists-auto" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+            <div class="row">
+              <div>
                 <div class="label">Sleep idle tabs</div>
                 <div class="desc">
                   Unloads background tabs you haven't used in a while to free

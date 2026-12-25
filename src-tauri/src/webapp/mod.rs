@@ -257,8 +257,9 @@ pub fn shared_rule_store() -> Option<PathBuf> {
 }
 
 /// App mode reads the browser's settings but runs without its browser-only
-/// parts: no sidebar or bookmarks bar, no update checks, never asleep, and
-/// no clear-on-quit (the app's sign-in is the point of installing it).
+/// parts: no sidebar or bookmarks bar, no update checks (nor blocklist
+/// updates: it uses the browser's), never asleep, and no clear-on-quit (the
+/// app's sign-in is the point of installing it).
 pub fn adjust_settings(s: &mut Settings) {
     s.vertical_tabs = false;
     // Its title bar ignores the layout anyway (`layout::geometry`).
@@ -272,6 +273,7 @@ pub fn adjust_settings(s: &mut Settings) {
     // Saved passwords are the browser's.
     s.offer_passwords = false;
     s.fill_passwords = false;
+    s.update_blocklists = false;
     s.clear_on_exit_history = false;
     s.clear_on_exit_cookies = false;
     s.clear_on_exit_cache = false;
@@ -700,6 +702,7 @@ mod tests {
         assert!(!s.vertical_tabs && !s.show_bookmarks_bar);
         assert!(!s.clear_on_exit_cookies && !s.clear_on_exit_history);
         assert!(!s.check_updates && s.update_latest.is_none());
+        assert!(!s.update_blocklists);
         assert_eq!(s.discard_after_min, 0);
         assert_eq!(
             (
