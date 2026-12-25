@@ -10,11 +10,12 @@
 //!   native, nothing injected into pages.
 //! - **HTTPS-first** — `https_first.rs`.
 //! - **Clear when Foxlite quits** — history, cookies & site data, cache and
-//!   the download list, each optional. The WebKit part is asynchronous, so a
-//!   quit waits for it (AppKit's `NSTerminateLater`, ≤ 8 s); history and the
-//!   download list are cleared just before the final write. A marker file
-//!   notes that a clear is owed: if Foxlite is killed or crashes before the
-//!   clear finished, the next launch does it before anything loads.
+//!   the download list, each optional, in every profile. The WebKit part is
+//!   asynchronous, so a quit waits for it (AppKit's `NSTerminateLater`,
+//!   ≤ 8 s); history and the download list are cleared just before the final
+//!   write. A marker file notes that a clear is owed: if Foxlite is killed or
+//!   crashes before the clear finished, the next launch does it before
+//!   anything loads.
 //!
 //! Session restore with "clear history" on: the windows and tabs that were
 //! open are still restored when *On startup* is "Restore last session" —
@@ -114,6 +115,7 @@ pub fn init(app: &AppHandle) {
         clear_store_parts(app, &s, true);
         let (site, cache) = webkit_kinds(&s);
         native::clear_website_data(
+            store::lock(app).profiles.stores(),
             site,
             cache,
             Box::new(|| crate::dbg_log!("clear-on-exit: owed WebKit data cleared at launch")),
@@ -128,7 +130,10 @@ pub fn init(app: &AppHandle) {
 /// `applicationShouldTerminate:`: start the WebKit clear and make AppKit
 /// wait (`true`), or let the quit go ahead (`false`).
 fn should_wait_for_clear(app: &AppHandle, done: Box<dyn FnOnce()>) -> bool {
-    let (site, cache) = webkit_kinds(&store::lock(app).settings);
+    let ((site, cache), stores) = {
+        let s = store::lock(app);
+        (webkit_kinds(&s.settings), s.profiles.stores())
+    };
     if !(site || cache) || QUIT_CLEARED.load(Ordering::Acquire) {
         return false;
     }
@@ -137,6 +142,7 @@ fn should_wait_for_clear(app: &AppHandle, done: Box<dyn FnOnce()>) -> bool {
     }
     let started = Instant::now();
     native::clear_website_data(
+        stores,
         site,
         cache,
         Box::new(move || {

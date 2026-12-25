@@ -9,7 +9,9 @@
 //!   - fingerprinting protection: WebKit's own Advanced Fingerprinting
 //!     Protection bit on the tab's default `WKWebpagePreferences`;
 //!   - clearing website data with a completion, and an
-//!     `applicationShouldTerminate:` hook so ⌘Q waits for it.
+//!     `applicationShouldTerminate:` hook so ⌘Q waits for it;
+//!   - data stores by identifier (`profiles.rs`): is that possible here, and
+//!     removing a deleted profile's.
 
 use crate::https_first::NavCheck;
 
@@ -46,13 +48,14 @@ mod imp {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, Sel};
     use objc2::{class, define_class, msg_send, sel, MainThreadMarker};
-    use objc2_foundation::{ns_string, NSError, NSObjectProtocol, NSString, NSURL};
+    use objc2_foundation::{ns_string, NSError, NSObjectProtocol, NSString, NSURL, NSUUID};
     use objc2_web_kit::{WKNavigationAction, WKWebView};
     use tauri::Webview;
 
     use super::{HttpsHooks, QuitHook, QUIT_TIMEOUT_SECS};
     use crate::https_first::{NavCheck, NavKind};
     use crate::native::{is_private_view, view_label, with_view};
+    use crate::profiles::StoreId;
 
     thread_local! {
         static HTTPS: RefCell<Option<Rc<HttpsHooks>>> = const { RefCell::new(None) };
@@ -397,17 +400,97 @@ mod imp {
 
     const CACHE_TYPES: [&str; 2] = ["WKWebsiteDataTypeDiskCache", "WKWebsiteDataTypeMemoryCache"];
 
-    /// Remove the normal session's website data: `site_data` = cookies,
-    /// storage, service workers, HSTS / alt-svc / tracking-prevention
-    /// records…; `cache` = the HTTP disk + memory caches. Saved HTTP-auth
-    /// credentials are left alone. `done` runs on the main thread when
-    /// WebKit has finished.
-    pub fn clear_website_data(site_data: bool, cache: bool, done: Box<dyn FnOnce()>) {
+    /// WebKit can keep data stores apart by identifier (`profiles.rs`):
+    /// macOS 14+. Before that wry silently uses the default store instead.
+    pub fn data_stores_supported() -> bool {
+        macos_major() >= 14
+    }
+
+    /// The data store with identifier `id` (`None`: the default one).
+    unsafe fn store_for(id: Option<StoreId>) -> Option<Retained<AnyObject>> {
+        let Some(id) = id else {
+            return default_store();
+        };
+        if !data_stores_supported() {
+            return None;
+        }
+        let uuid = NSUUID::from_bytes(id);
+        msg_send![class!(WKWebsiteDataStore), dataStoreForIdentifier: &*uuid]
+    }
+
+    /// Delete the data store `id` with everything in it. `done` gets whether
+    /// it is gone (also when there never was one); WebKit refuses while a
+    /// web view of this process has used it.
+    pub fn remove_data_store(id: StoreId, done: Box<dyn FnOnce(bool)>) {
+        if !data_stores_supported() {
+            done(false);
+            return;
+        }
         unsafe {
-            let (Some(store), true) = (default_store(), site_data || cache) else {
-                done();
-                return;
-            };
+            // Not optional: as the first WebKit call of a process,
+            // `removeDataStoreForIdentifier:` crashes (seen on macOS 27) —
+            // asking for the default store sets WebKit up.
+            let _ = default_store();
+            let uuid = NSUUID::from_bytes(id);
+            let done = RefCell::new(Some(done));
+            let block = RcBlock::new(move |error: *mut NSError| {
+                if let Some(e) = error.as_ref() {
+                    crate::dbg_log!("data store not removed: {}", e.localizedDescription());
+                }
+                if let Some(done) = done.borrow_mut().take() {
+                    done(error.is_null());
+                }
+            });
+            let _: () = msg_send![
+                class!(WKWebsiteDataStore),
+                removeDataStoreForIdentifier: &*uuid,
+                completionHandler: &*block
+            ];
+        }
+    }
+
+    /// Remove website data of `stores` (`None` = the default one, the
+    /// built-in profile's): `site_data` = cookies, storage, service workers,
+    /// HSTS / alt-svc / tracking-prevention records…; `cache` = the HTTP
+    /// disk and memory caches. Saved HTTP-auth credentials are left alone.
+    /// `done` runs on the main thread when WebKit has finished with all of
+    /// them (they are cleared at the same time).
+    pub fn clear_website_data(
+        stores: Vec<Option<StoreId>>,
+        site_data: bool,
+        cache: bool,
+        done: Box<dyn FnOnce()>,
+    ) {
+        let stores: Vec<_> = stores
+            .into_iter()
+            .filter_map(|id| unsafe { store_for(id) })
+            .collect();
+        if stores.is_empty() || !(site_data || cache) {
+            done();
+            return;
+        }
+        let left = Rc::new(Cell::new(stores.len()));
+        let done = Rc::new(RefCell::new(Some(done)));
+        for store in &stores {
+            let (left, done) = (left.clone(), done.clone());
+            clear_store(
+                store,
+                site_data,
+                cache,
+                Box::new(move || {
+                    left.set(left.get() - 1);
+                    if left.get() == 0 {
+                        if let Some(done) = done.borrow_mut().take() {
+                            done();
+                        }
+                    }
+                }),
+            );
+        }
+    }
+
+    fn clear_store(store: &AnyObject, site_data: bool, cache: bool, done: Box<dyn FnOnce()>) {
+        unsafe {
             let types: Retained<AnyObject> = if site_data {
                 let private = sel!(_allWebsiteDataTypesIncludingPrivate);
                 let has_private: bool =
@@ -444,7 +527,7 @@ mod imp {
                 }
             });
             let _: () = msg_send![
-                &*store,
+                store,
                 removeDataOfTypes: &*types,
                 modifiedSince: &*since,
                 completionHandler: &*block
@@ -637,6 +720,7 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::{HttpsHooks, QuitHook};
+    use crate::profiles::StoreId;
     use tauri::Webview;
 
     pub fn set_https_hooks(_hooks: HttpsHooks) {}
@@ -657,7 +741,18 @@ mod imp {
         false
     }
     pub fn set_fingerprint_protection(_webview: &Webview, _on: bool) {}
-    pub fn clear_website_data(_site_data: bool, _cache: bool, done: Box<dyn FnOnce()>) {
+    pub fn data_stores_supported() -> bool {
+        false
+    }
+    pub fn remove_data_store(_id: StoreId, done: Box<dyn FnOnce(bool)>) {
+        done(false);
+    }
+    pub fn clear_website_data(
+        _stores: Vec<Option<StoreId>>,
+        _site_data: bool,
+        _cache: bool,
+        done: Box<dyn FnOnce()>,
+    ) {
         done();
     }
     #[cfg(debug_assertions)]

@@ -38,6 +38,7 @@ mod native_privacy;
 mod native_split;
 mod panes;
 mod privacy;
+mod profiles;
 #[cfg(debug_assertions)]
 mod selftest;
 #[cfg(debug_assertions)]
@@ -226,6 +227,14 @@ pub fn run() {
             update::open_update_page,
             bangs::list_bangs,
             privacy::privacy_status,
+            profiles::list_profiles,
+            profiles::add_profile,
+            profiles::rename_profile,
+            profiles::set_profile_color,
+            profiles::delete_profile,
+            profiles::open_profile,
+            profiles::show_profiles_menu,
+            profiles::settings_section,
             webapp::install::webapp_list,
             webapp::install::webapp_open,
             webapp::install::webapp_uninstall,
@@ -243,6 +252,8 @@ pub fn run() {
             // HTTPS-first hooks, tracking prevention, the quit hook (clear on
             // exit) — before the first page loads.
             privacy::init(&handle);
+            // Data stores of deleted profiles, while nothing uses them.
+            profiles::init(&handle);
             if webapp::active() {
                 // An installed web app: its one window, where it was.
                 webapp::open_window(&handle, session);

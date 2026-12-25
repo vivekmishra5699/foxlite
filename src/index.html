@@ -11,6 +11,7 @@
     <!-- Split-view pairs and tab groups in the strip (after styles.css:
          they refine its tabs in every layout). -->
     <link rel="stylesheet" href="tabs.css" />
+    <link rel="stylesheet" href="profiles.css" />
     <script type="module" src="chrome.js"></script>
   </head>
   <body>
@@ -56,6 +57,8 @@
         <div id="progress"></div>
       </div>
       <span id="private-badge" title="Private tab — nothing here is saved to history, and its cookies are erased when you close it"><i data-icon="venetian-mask" data-filled></i>Private</span>
+      <!-- The window's profile, once there is more than one (profile_badge.js). -->
+      <button id="profile-badge" hidden><i class="profile-dot"></i><span></span></button>
       <button id="star" class="icon" title="Bookmark this page (⌘D)" aria-label="Bookmark this page"></button>
       <!-- Downloads: shown once there are any; ring = progress. -->
       <button id="dl" class="icon" title="Downloads" aria-label="Downloads"></button>

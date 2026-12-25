@@ -552,10 +552,12 @@ pub fn display_map(overrides: &BTreeMap<String, String>) -> BTreeMap<&'static st
 
 // ---- applying ---------------------------------------------------------------
 
-/// Setup: put the saved shortcuts on the menu (built with the defaults
-/// before the store was loaded) and on the switcher's key monitor.
+/// Setup: put the saved shortcuts (and the profiles) on the menu, built with
+/// the defaults before the store was loaded, and the shortcuts on the
+/// switcher's key monitor.
 pub fn init(app: &AppHandle) {
-    if !store::lock(app).settings.shortcuts.is_empty() {
+    let shortcuts = !store::lock(app).settings.shortcuts.is_empty();
+    if shortcuts || !crate::profiles::views_if_several(app).is_empty() {
         rebuild_menu(app);
     }
     sync_switcher(app);
@@ -571,7 +573,8 @@ fn apply(app: &AppHandle) {
     let _ = app.emit("shortcuts-changed", ());
 }
 
-fn rebuild_menu(app: &AppHandle) {
+/// Build the menu bar afresh (a shortcut or the profile list changed).
+pub(crate) fn rebuild_menu(app: &AppHandle) {
     match crate::menu::build(app) {
         Ok(menu) => {
             let _ = app.set_menu(menu);

@@ -95,6 +95,7 @@ export function createToolbar({ run, tip }) {
   const toolbar = document.getElementById("toolbar");
   const addressBox = document.getElementById("address-box");
   const badge = document.getElementById("private-badge");
+  const profileBadge = document.getElementById("profile-badge");
   const menuBtn = document.getElementById("menu");
   const sidebarToggle = document.getElementById("sidebar-toggle");
   const made = new Map(); // id → element we created
@@ -149,7 +150,7 @@ export function createToolbar({ run, tip }) {
     const used = new Set();
     for (const id of list) {
       if (id === "address") {
-        order.push(addressBox, badge);
+        order.push(addressBox, badge, profileBadge);
         after = true;
         continue;
       }
@@ -218,7 +219,7 @@ export function createToolbar({ run, tip }) {
     if (shape === "sidebar") {
       const sidebar = px("--sidebar-w", 256);
       avail = sidebar - 2 * px("--space-2", 8) - (fullscreen ? 0 : px("--lights-room", 68));
-      fixed += width(sidebarToggle) + (document.body.classList.contains("private") ? 26 : 0);
+      fixed += width(sidebarToggle) + (document.body.classList.contains("private") ? 26 : 0) + (width(profileBadge) ? 26 : 0);
     } else {
       const row = shape === "compact" ? document.getElementById("bars") : toolbar;
       const cr = row.getBoundingClientRect();
@@ -231,7 +232,8 @@ export function createToolbar({ run, tip }) {
       const tabsMin = Math.min(240, Math.max(96, innerWidth * 0.2));
       fixed +=
         (shape === "compact" ? width(addressBox) + tabsMin + px("--h-md", 28) : px("--address-min", 240)) +
-        width(badge);
+        width(badge) +
+        width(profileBadge);
     }
     const gap = shape === "sidebar" ? 0 : px("--space-05", 2);
     // Spacers take their least width (they only fill what is left).

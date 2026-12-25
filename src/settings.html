@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="pages.css" />
     <link rel="stylesheet" href="settings.css" />
     <link rel="stylesheet" href="webapps.css" />
+    <link rel="stylesheet" href="profiles.css" />
     <link rel="stylesheet" href="agents.css" />
     <script type="module" src="settings.js"></script>
   </head>
@@ -26,6 +27,7 @@
           <a href="#performance"><i data-icon="gauge" data-filled-icon></i>Performance</a>
           <a href="#privacy"><i data-icon="shield" data-filled-icon></i>Privacy &amp; security</a>
           <a href="#sites"><i data-icon="sliders-horizontal" data-filled-icon></i>Site permissions</a>
+          <a href="#profiles" hidden><i data-icon="split" data-filled-icon></i>Profiles</a>
           <a href="#webapps"><i data-icon="app-window" data-filled-icon></i>Web apps</a>
           <a href="#developer"><i data-icon="code" data-filled-icon></i>Developer</a>
           <a href="#agents"><i data-icon="robot" data-filled-icon></i>Agents &amp; automation</a>
@@ -589,6 +591,26 @@
               </div>
             </div>
             <div id="sitelist"></div>
+          </div>
+        </section>
+
+        <!-- ================= Profiles (profiles_settings.js) ================= -->
+        <section class="section" id="profiles" hidden>
+          <h2>Profiles</h2>
+          <div class="card">
+            <div class="row" style="border-bottom: 1px solid var(--border)">
+              <div>
+                <div class="label">Keep work and personal apart</div>
+                <div class="desc">
+                  Each profile has its own windows, logins, cookies, site data,
+                  history and recently closed tabs. Bookmarks, settings, site
+                  permissions, saved passwords and the download list are shared.
+                  Switch from ☰ ▸ <i>Profiles</i>.
+                </div>
+              </div>
+            </div>
+            <div id="profilelist"></div>
+            <div class="profile-add"><button id="profile-add">Add Profile</button></div>
           </div>
         </section>
 

@@ -5,7 +5,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::native::{self, BlockerStatus};
 use crate::store::{self, Dirty, HistoryPage, Settings, Suggestion, Wallpaper};
-use crate::{blocklist, state, tabs, url_util};
+use crate::{blocklist, profiles, state, tabs, url_util};
 
 // ---- navigation / tabs ------------------------------------------------------
 
@@ -235,13 +235,14 @@ pub fn paste_and_go(app: AppHandle, webview: tauri::Webview) {
 
 /// Inline address-bar completion for what the user has typed so far.
 #[tauri::command]
-pub fn suggest(app: AppHandle, prefix: String) -> Option<String> {
-    store::lock(&app).suggest(&prefix)
+pub fn suggest(app: AppHandle, webview: tauri::Webview, prefix: String) -> Option<String> {
+    let profile = profiles::profile_of(&app, &webview)?;
+    store::lock(&app).suggest(profile, &prefix)
 }
 
 /// Dropdown rows for the address bar / home search box: recent pages when
-/// `query` is empty, else matching bookmarks + history (see
-/// `Store::suggestions`).
+/// `query` is empty, else matching bookmarks + history of the window's
+/// profile (see `Store::suggestions`).
 #[tauri::command]
 pub fn suggestions(
     app: AppHandle,
@@ -250,6 +251,9 @@ pub fn suggestions(
     limit: usize,
 ) -> Vec<Suggestion> {
     let limit = limit.clamp(1, 20);
+    let Some(profile) = profiles::profile_of(&app, &webview) else {
+        return Vec::new();
+    };
     // Open tabs that match come first ("Switch to tab") — tab search — then
     // bookmarks / history (minus pages already open as one of those tabs).
     let tabs = if webview.label().starts_with("chrome") {
@@ -275,7 +279,7 @@ pub fn suggestions(
                 tab: None,
                 group: None,
             });
-        (s.suggestions(&query, limit), bang)
+        (s.suggestions(profile, &query, limit), bang)
     };
     rows.retain(|r| !tabs.iter().any(|t| t.url == r.url));
     let mut out: Vec<Suggestion> = bang.into_iter().collect();
@@ -919,24 +923,45 @@ pub fn import_sources(app: AppHandle) -> Vec<crate::import::Source> {
 }
 
 /// Settings ▸ Import: bring in bookmarks + history from `source` ("html" =
-/// pick an exported bookmarks file).
+/// pick an exported bookmarks file); the history into the profile of the
+/// window that asks.
 #[tauri::command]
-pub fn import_browser_data(app: AppHandle, source: String) -> crate::import::ImportResult {
-    crate::import::run(&app, &source)
+pub fn import_browser_data(
+    app: AppHandle,
+    webview: tauri::Webview,
+    source: String,
+) -> crate::import::ImportResult {
+    let profile = profiles::profile_of(&app, &webview).unwrap_or(profiles::DEFAULT);
+    crate::import::run(&app, &source, profile)
 }
 
 // ---- history ----------------------------------------------------------------
 
+// Each of these acts on the history of the profile of the window it is
+// called from (`profiles::profile_of`), and does nothing once that is gone.
+
 /// A page of history, newest first, optionally filtered by `query`.
 #[tauri::command]
-pub fn get_history(app: AppHandle, offset: usize, limit: usize, query: String) -> HistoryPage {
-    store::lock(&app).history_page(offset, limit.clamp(1, 1000), &query)
+pub fn get_history(
+    app: AppHandle,
+    webview: tauri::Webview,
+    offset: usize,
+    limit: usize,
+    query: String,
+) -> HistoryPage {
+    match profiles::profile_of(&app, &webview) {
+        Some(p) => store::lock(&app).history_page(p, offset, limit.clamp(1, 1000), &query),
+        None => HistoryPage::default(),
+    }
 }
 
 /// History page: remove one visit.
 #[tauri::command]
-pub fn delete_history_entry(app: AppHandle, url: String, ts: u64) {
-    if store::lock(&app).remove_visit(&url, ts) {
+pub fn delete_history_entry(app: AppHandle, webview: tauri::Webview, url: String, ts: u64) {
+    let Some(profile) = profiles::profile_of(&app, &webview) else {
+        return;
+    };
+    if store::lock(&app).remove_visit(profile, &url, ts) {
         store::touch(&app, Dirty::History);
     }
 }
@@ -944,26 +969,34 @@ pub fn delete_history_entry(app: AppHandle, url: String, ts: u64) {
 /// History page: "Clear the last hour / today / last 7 days" (`range` =
 /// "hour" | "day" | "week"; anything else = everything).
 #[tauri::command]
-pub fn clear_history_range(app: AppHandle, range: String) -> usize {
+pub fn clear_history_range(app: AppHandle, webview: tauri::Webview, range: String) -> usize {
+    match profiles::profile_of(&app, &webview) {
+        Some(profile) => clear_range(&app, profile, &range),
+        None => 0,
+    }
+}
+
+/// `clear_history_range` for `profile`.
+pub fn clear_range(app: &AppHandle, profile: u64, range: &str) -> usize {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let since = match range.as_str() {
+    let since = match range {
         "hour" => now.saturating_sub(3600),
         "day" => now.saturating_sub(24 * 3600),
         "week" => now.saturating_sub(7 * 24 * 3600),
         _ => 0,
     };
-    let n = store::lock(&app).clear_history_since(since);
-    store::touch(&app, Dirty::History);
+    let n = store::lock(app).clear_history_since(profile, since);
+    store::touch(app, Dirty::History);
     n
 }
 
+/// Settings ▸ Clear history: all of it.
 #[tauri::command]
-pub fn clear_history(app: AppHandle) {
-    store::lock(&app).clear_history();
-    store::touch(&app, Dirty::History);
+pub fn clear_history(app: AppHandle, webview: tauri::Webview) {
+    clear_history_range(app, webview, "all".into());
 }
 
 #[cfg(test)]

@@ -41,6 +41,15 @@ rest of the system, and the app itself is a ~5 MB binary.
   onto another window's strip to move it there (the page keeps running).
   Every window reopens where it was, at its size; with "restore tabs on
   startup" all windows come back.
+- **Profiles** (macOS 14+) — keep work and personal logins apart: each
+  profile has its own windows, cookies, site data, history, address-bar
+  suggestions and recently closed tabs; bookmarks, settings, site
+  permissions and the download list are shared. Add one in Settings ▸
+  Profiles, switch with ☰ ▸ Profiles or File ▸ New Window in Profile; once
+  there are two, a coloured badge in the toolbar says which one a window
+  belongs to. A window keeps its profile for life, so tabs don't move
+  between windows of different profiles. Deleting a profile closes its
+  windows and erases its logins and history.
 - **⌃⇥ tab switcher** — Arc-style: cards of your most recently used tabs;
   hold ⌃, tap ⇥ / ⇧⇥ to move, release to switch, Esc to cancel. Can be set
   back to in-order cycling.
@@ -376,6 +385,18 @@ pure, unit-tested operations on a window's state in `strip.rs`, each keeping
 its invariants; `split.rs`, `groups.rs`, `tabs.rs` and `windows.rs` call them
 under the state lock and then do the webview work.
 
+A profile (`profiles.rs`) is a name, a colour and a WebKit data store. The
+built-in one uses WebKit's default store — so without other profiles nothing
+is different — and each of the others a `WKWebsiteDataStore` of its own, by a
+random identifier kept in `settings.json`. A window belongs to one profile
+(`WinState::profile`), and every webview in it is created with that profile's
+store: tabs, Foxlite's own pages and the chrome (it fetches favicons). Private
+tabs keep their temporary store. A webview can't change stores, which is why
+tabs don't move across profiles. History entries carry their profile, and
+everything read from history takes one. WebKit won't remove a store that a
+webview has used in this run, so a deleted profile's store is emptied at once
+and removed at the next launch (`pending_removal`), before any webview exists.
+
 Agent control (`agent/`) is a Unix socket in Foxlite's data folder
 (`agent/control.sock`, owner-only, opened only while the setting is on),
 speaking newline-delimited JSON (`agent/wire.rs`). The clients are this same
@@ -416,11 +437,12 @@ src/                          chrome UI + bundled internal pages
   index.html / styles.css / chrome.js   tab strip, toolbar, bookmarks/find bars, switcher
   tabs.css                    split pairs and tab groups, in the strip and the sidebar
   layouts.js · toolbar.js     the four layouts, zen / rail reveal; the customisable toolbar
+  profile_badge.js / profiles.css   the toolbar's profile badge (css: Settings ▸ Profiles too)
   appmode.js / appmode.css    an installed web app's title bar
   suggest.js / suggest.css    address-bar & home-search suggestion dropdown
   newtab, settings, history, source (.html/.js)   internal pages
   settings.css, layout_settings.js, privacy_settings.js, system.js,
-  webapps_settings.js / webapps.css,
+  webapps_settings.js / webapps.css, profiles_settings.js,
   agents_settings.js / agents.css                 settings page sections
   icons.js · brands.js        generated: Phosphor icons; Simple Icons marks (loaded lazily)
   fonts/geist.woff2           the interface typeface (subset)
@@ -443,6 +465,8 @@ src-tauri/src/
   native_split.rs             split view's divider and focus ring (AppKit views)
   privacy.rs · https_first.rs · native_privacy.rs   tracking prevention, fingerprinting,
                               clear on quit; HTTPS-first; their WebKit hooks
+  profiles.rs · profiles/model.rs   profiles: switch, add, delete, their menu and settings;
+                              the pure list with its unit tests
   store.rs                    settings.json / session.json / history.jsonl / favicons.json,
                               one debounced housekeeping thread, suggestions
   sites.rs                    per-site permissions + zoom, the padlock menu
@@ -532,6 +556,8 @@ FOXLITE_SELFTEST=daily target/debug/foxlite     # windows, padlock, zoom, find, 
                                                 # bookmarks, import, history
 FOXLITE_SELFTEST=frame [FOXLITE_FRAME_SET=1] …  # window frame restored (run twice)
 FOXLITE_SELFTEST=tabs2 target/debug/foxlite     # split view + tab groups
+FOXLITE_SELFTEST=profiles target/debug/foxlite  # two profiles kept apart, one deleted; run
+                                                # again: its data store is removed at launch
 FOXLITE_SELFTEST=layouts target/debug/foxlite   # the four layouts, rail / zen reveal,
                                                 # toolbar overflow into ☰
 FOXLITE_SELFTEST=privacy target/debug/foxlite   # bangs, HTTPS-first, tracking prevention,
@@ -626,6 +652,20 @@ Guardrails (from the 2026-08 audit and since — please keep them):
   `state.focused` (menus) or the caller's webview (`windows::focus_from` in
   commands); events go to that window's chrome with `emit_to`, and
   `src/ipc.js` listens per webview — never broadcast tab state.
+- One window = one profile. Every webview built in a window gets the
+  window's store (`WinState::store_id`); a profile whose store can't be used
+  (`profiles::resolve` → `None`: deleted, or before macOS 14, where wry would
+  silently use the default store) opens **nothing** rather than a page in
+  another profile's logins. Tabs change windows only through
+  `windows::move_to`, which refuses another profile (`profiles::may_move`).
+- History functions in `store.rs` take the profile, from the window that
+  asks — never "all of it", except clear-on-quit. The same goes for closed
+  tabs and open-tab suggestions.
+- An agent tab gets a temporary store or, with the owner's session, the
+  default profile's — never another profile's, whichever window it is in.
+- `native_privacy::remove_data_store` touches the default store first:
+  WebKit crashes when removing a store is the first thing a process asks of
+  it.
 - Closing a tab = `tabs::close_tab` (asks the page: `beforeunload`);
   `close_tab_now` is the teardown after it, or for pages that can't ask.
   Closing a window asks its pages the same way, one at a time
@@ -695,7 +735,7 @@ Guardrails (from the 2026-08 audit and since — please keep them):
 - [ ] Sign & notarize the macOS build
 - [ ] Passwords (WebKit gives apps no access to Safari's AutoFill)
 - [ ] Passkeys (needs Apple's browser entitlement)
-- [ ] Profiles (isolated cookies/logins)
+- [x] Profiles (isolated cookies/logins)
 - [ ] Sync
 - [ ] Extensions
 - [ ] Windows build (WebView2)

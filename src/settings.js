@@ -6,6 +6,7 @@ import { brand, icon, loadBrands, paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
 import { initLayoutSettings } from "./layout_settings.js";
 import { initPrivacySettings } from "./privacy_settings.js";
+import { inThisProfile, initProfilesSettings } from "./profiles_settings.js";
 import { initSystemSettings } from "./system.js";
 import { PRESETS, changedFields, hostOf, paintFavicon, wallpaperCss } from "./util.js";
 import { initWebAppsSettings } from "./webapps_settings.js";
@@ -670,7 +671,7 @@ function wireControls() {
     setTimeout(refreshMemory, 800);
   });
   $("clearhist").addEventListener("click", async () => {
-    if (!confirm("Clear all browsing history? This can't be undone.")) return;
+    if (!confirm(`Clear all browsing history${inThisProfile()}? This can't be undone.`)) return;
     await invoke("clear_history");
     toast("History cleared");
   });
@@ -701,7 +702,7 @@ function wireControls() {
     await save();
   });
   $("clearsite").addEventListener("click", async () => {
-    if (!confirm("Clear cookies, caches and site storage for all sites? You'll be signed out everywhere.")) return;
+    if (!confirm(`Clear cookies, caches and site storage for all sites${inThisProfile()}? You'll be signed out everywhere.`)) return;
     await invoke("clear_site_data");
     toast("Site data cleared");
   });
@@ -775,16 +776,18 @@ async function init() {
   applyAppearance(settings);
   renderSwatches();
   initTransparencyRow();
-  loadBookmarks();
+  const lists = [loadBookmarks()];
   initImport();
   renderDownloadDir();
-  loadSites();
+  lists.push(loadSites());
   initBlocker();
   refreshMemory();
   // Default browser, translation, shortcuts, updates (system.js).
   initSystemSettings({ get: () => settings, save, toast });
   // Bangs, HTTPS-first, tracking prevention, fingerprinting, clear on quit.
   initPrivacySettings({ get: () => settings, save });
+  // Profiles: separate logins and history (profiles_settings.js).
+  lists.push(initProfilesSettings({ toast }).ready);
   // Sites installed as apps (webapps_settings.js).
   initWebAppsSettings({ toast });
   // Agent control: switch, opt-ins, setup lines, clients, activity.
@@ -797,6 +800,16 @@ async function init() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") refreshMemory();
   });
+  // Opened for one section (☰ ▸ Profiles ▸ Manage Profiles…): go there once
+  // the lists above it have their height.
+  await Promise.allSettled(lists);
+  await listen("settings-section", showAskedSection);
+  showAskedSection();
+}
+
+async function showAskedSection() {
+  const id = await invoke("settings_section").catch(() => null);
+  if (id) $(id)?.scrollIntoView({ behavior: "instant" });
 }
 
 init();

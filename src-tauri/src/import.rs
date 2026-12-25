@@ -100,8 +100,8 @@ pub fn sources(app: &AppHandle) -> Vec<Source> {
 }
 
 /// Import from `source` ("chrome", …, "firefox", "safari", or "html" to
-/// pick an exported bookmarks file).
-pub fn run(app: &AppHandle, source: &str) -> ImportResult {
+/// pick an exported bookmarks file), history into `profile`.
+pub fn run(app: &AppHandle, source: &str, profile: u64) -> ImportResult {
     let result = match source {
         "firefox" => import_firefox(app),
         "safari" => import_safari(app),
@@ -120,7 +120,7 @@ pub fn run(app: &AppHandle, source: &str) -> ImportResult {
                     let folder = s.add_folder(&format!("Imported from {name}"), bookmarks::BAR);
                     r.bookmarks = add_nodes(&mut s, folder, nodes);
                 }
-                r.history = s.import_history(history);
+                r.history = s.import_history(profile, history);
             }
             store::touch(app, Dirty::Settings);
             store::touch(app, Dirty::History);
@@ -273,6 +273,7 @@ fn import_chromium(app: &AppHandle, name: &'static str, dir: &Path) -> Result<Lo
             url: text(r, "url"),
             title: text(r, "title"),
             ts: ((num(r, "t") / 1e6) as i64 - CHROMIUM_EPOCH_OFFSET).max(0) as u64,
+            ..Default::default()
         })
         .collect()
     } else {
@@ -345,6 +346,7 @@ fn import_firefox(app: &AppHandle) -> Result<Loaded, String> {
         url: text(r, "url"),
         title: text(r, "title"),
         ts: (num(r, "t") / 1e6) as u64,
+        ..Default::default()
     })
     .collect();
     Ok(("Firefox", firefox_tree(&rows), history))
@@ -417,6 +419,7 @@ fn import_safari(app: &AppHandle) -> Result<Loaded, String> {
         url: text(r, "url"),
         title: text(r, "title"),
         ts: (num(r, "t") + SAFARI_EPOCH_OFFSET).max(0.0) as u64,
+        ..Default::default()
     })
     .collect();
     Ok(("Safari", nodes, history))

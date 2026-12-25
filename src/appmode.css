@@ -29,6 +29,7 @@ body.app-mode #bookmarks,
 body.app-mode #address-box,
 body.app-mode #star,
 body.app-mode #private-badge,
+body.app-mode #profile-badge,
 body.app-mode #switcher {
   display: none !important;
 }

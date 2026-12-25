@@ -1,0 +1,134 @@
+/* Profiles: the toolbar's badge (index.html) and Settings ▸ Profiles
+   (settings.html). Colours are the tab groups' (--group-*, theme.css),
+   picked by data-g. */
+
+/* A dot in the profile's colour: --g comes from [data-g] (tabs.css) in the
+   chrome and is set by profiles_settings.js on the settings page. */
+.profile-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--g);
+}
+
+/* ---- the toolbar's badge ----
+   #private-badge's capsule, but quiet glass: the colour is the dot's. */
+#profile-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-15);
+  height: var(--h-sm);
+  margin: 0 var(--space-1);
+  padding: 0 var(--space-25) 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--g) 16%, transparent);
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong);
+}
+#profile-badge:hover {
+  background: color-mix(in srgb, var(--g) 28%, transparent);
+}
+#profile-badge span {
+  max-width: 110px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#profile-badge[hidden] {
+  display: none;
+}
+body.compact #profile-badge {
+  height: var(--h-xs);
+  margin: 0;
+}
+
+/* Just the dot: the sidebar's first row, and narrow windows (the compact
+   row, which holds the tabs too, sooner). */
+body.vertical #profile-badge {
+  order: 1;
+  justify-content: center;
+  width: var(--h-sm);
+  margin: 0 0 0 var(--space-05);
+  padding: 0;
+}
+body.vertical #profile-badge span {
+  display: none;
+}
+@media (max-width: 760px) {
+  #profile-badge {
+    justify-content: center;
+    width: var(--h-sm);
+    padding: 0;
+  }
+  #profile-badge span {
+    display: none;
+  }
+}
+@media (max-width: 1000px) {
+  body.compact #profile-badge {
+    justify-content: center;
+    width: var(--h-xs);
+    padding: 0;
+  }
+  body.compact #profile-badge span {
+    display: none;
+  }
+}
+/* The rail keeps the dot, under its expand button: it is the only sign of
+   the profile there. */
+body.collapsed:not(.shown) #toolbar > #profile-badge:not([hidden]) {
+  display: inline-flex !important;
+  flex: 0 0 100%;
+  height: var(--h-xs);
+  margin: 0;
+  background: none;
+}
+
+/* ---- Settings ▸ Profiles ---- */
+.profile-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+.profile-row .profile-dot {
+  width: 14px;
+  height: 14px;
+}
+.profile-row input {
+  width: 100%;
+  min-width: 0;
+}
+.profile-acts {
+  display: flex;
+  gap: var(--space-15);
+}
+/* Second line: colours, then which windows are open. */
+.profile-more {
+  grid-column: 2 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+.profile-colors {
+  display: flex;
+  gap: var(--space-2);
+}
+.profile-colors .accent-dot {
+  width: 16px;
+  height: 16px;
+}
+.profile-state {
+  color: var(--text-dim);
+  font-size: var(--text-sm);
+}
+.profile-add {
+  padding: var(--space-3) 0;
+}
