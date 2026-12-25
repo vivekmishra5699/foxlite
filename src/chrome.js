@@ -13,6 +13,7 @@ import { initAppMode } from "./appmode.js";
 import { icon, paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
 import { initLayouts } from "./layouts.js";
+import { createProfileBadge } from "./profile_badge.js";
 import { attachSuggest } from "./suggest.js";
 import { actionOf, createToolbar } from "./toolbar.js";
 import { hostOf, paintFavicon } from "./util.js";
@@ -146,6 +147,10 @@ let menuOpen = 0; // native popup menus open right now (☰, tab, site…)
 let tabDragging = false;
 
 const toolbar = createToolbar({ run: runToolbarItem, tip: (t, a) => tip(t, a) });
+const profileBadge = createProfileBadge({
+  onClick: (at) => popMenu("show_profiles_menu", at),
+  fit: () => fitToolbar(),
+});
 
 const layouts = initLayouts({
   invoke,
@@ -1315,6 +1320,7 @@ async function init() {
       current = event.payload;
       renderTabs();
       renderAddressAndStar();
+      profileBadge.render(current.profile || null);
       toolbar.setState({ split: !!pairOf(activeTab()?.id) });
       findFollowsPane(before);
       zenNavToast();

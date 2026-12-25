@@ -1085,7 +1085,7 @@ body.vertical #menu {
 body.vertical #dl.show {
   margin-left: auto;
 }
-body.vertical #dl.show ~ #menu {
+body.vertical #dl.show:not(.overflowed) ~ #menu {
   margin-left: 0;
 }
 /* Its own row (with the star): too wide to share the nav row. The padlock

@@ -1,6 +1,7 @@
 //! Pure browser state — the tabs and which one is active. No Tauri types here
 //! beyond the `lock` accessor, so the model stays simple and easy to test.
 
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -158,6 +159,18 @@ pub struct ClosedTab {
     pub page: String,
     /// Its tab group: it goes back into it if the group is still open.
     pub group: Option<u64>,
+    /// The profile of the window it was in: only that profile's windows
+    /// reopen it.
+    pub profile: u64,
+}
+
+/// A pop-up window ("Sign in with …"): it isn't one of `windows`, but its
+/// links and downloads belong to its opener's profile.
+#[derive(Clone, Copy)]
+pub struct Popup {
+    pub profile: u64,
+    /// Opened by a private tab.
+    pub private: bool,
 }
 
 /// Split view: two tabs of one window shown side by side. `left` / `right`
@@ -192,7 +205,7 @@ pub struct Group {
 /// reports it via `set_chrome_height`.
 pub const DEFAULT_CHROME_HEIGHT: f64 = 72.0;
 
-/// How many closed tabs to remember for reopening.
+/// How many closed tabs to remember for reopening, per profile.
 const CLOSED_CAP: usize = 20;
 
 /// How many tabs the ⌃⇥ switcher shows (most recently used first).
@@ -222,6 +235,16 @@ pub struct WinState {
     pub label: String,
     /// Label of this window's chrome webview ("chrome", "chrome-1", …).
     pub chrome: String,
+    /// The profile (`profiles.rs`) of the window and everything in it; set
+    /// before its first webview is built and never changed — a webview can't
+    /// change data stores.
+    pub profile: u64,
+    /// That profile's WebKit data store (`None`: the default one). Kept here
+    /// rather than looked up per webview, so a window can never fall back to
+    /// another profile's store, even while its own is being deleted.
+    pub store_id: Option<crate::profiles::StoreId>,
+    /// When it was last the front window (a counter, `note_focus`).
+    pub focused_at: u64,
     pub tabs: Vec<Tab>,
     pub active: usize,
     /// Live chrome height in logical px, reported by the chrome UI.
@@ -263,6 +286,8 @@ pub struct BrowserState {
     pub focused: String,
     /// Most-recently-closed last.
     pub recently_closed: Vec<ClosedTab>,
+    /// Open pop-up windows by webview label.
+    pub popups: HashMap<String, Popup>,
     /// (url, html) captured for the next "View Source" page to display.
     pub pending_source: Option<(String, String)>,
     /// The chrome's layout (mirrors `Settings::layout` / `zen_from` /
@@ -274,6 +299,8 @@ pub struct BrowserState {
     next_id: usize,
     next_window: usize,
     next_group: u64,
+    /// Counts window focus changes (`WinState::focused_at`).
+    focus_count: u64,
 }
 
 /// Label of the first window and its chrome (kept from the single-window
@@ -345,6 +372,35 @@ impl BrowserState {
         self.focused().map(|w| w.label.clone())
     }
 
+    /// Window `label` came to the front.
+    pub fn note_focus(&mut self, label: &str) {
+        self.focused = label.to_string();
+        self.focus_count += 1;
+        let now = self.focus_count;
+        if let Some(w) = self.win_mut(label) {
+            w.focused_at = now;
+        }
+    }
+
+    /// The window of `profile` to act in: the focused one if it is that
+    /// profile's, else that profile's most recently focused one.
+    pub fn window_in_profile(&self, profile: u64) -> Option<&WinState> {
+        self.focused().filter(|w| w.profile == profile).or_else(|| {
+            self.windows
+                .iter()
+                .filter(|w| w.profile == profile)
+                .max_by_key(|w| w.focused_at)
+        })
+    }
+
+    /// The profile of the window holding tab `id`.
+    pub fn profile_of_tab(&self, id: usize) -> Option<u64> {
+        self.windows
+            .iter()
+            .find(|w| w.index_of(id).is_some())
+            .map(|w| w.profile)
+    }
+
     /// Label of the window holding tab `id`.
     pub fn window_of(&self, id: usize) -> Option<String> {
         self.windows
@@ -383,7 +439,9 @@ impl BrowserState {
         self.windows.iter().any(|w| w.is_visible(id))
     }
 
-    pub fn remember_closed(&mut self, tab: &Tab) {
+    /// Remember a tab closed in a window of `profile` (the newest
+    /// `CLOSED_CAP` of each profile are kept).
+    pub fn remember_closed(&mut self, tab: &Tab, profile: u64) {
         if !tab.owners() {
             return;
         }
@@ -391,10 +449,29 @@ impl BrowserState {
             url: tab.url.clone(),
             page: tab.page.clone(),
             group: tab.group,
+            profile,
         });
-        if self.recently_closed.len() > CLOSED_CAP {
-            self.recently_closed.remove(0);
+        let of_profile = |c: &ClosedTab| c.profile == profile;
+        if self
+            .recently_closed
+            .iter()
+            .filter(|c| of_profile(c))
+            .count()
+            > CLOSED_CAP
+        {
+            if let Some(oldest) = self.recently_closed.iter().position(of_profile) {
+                self.recently_closed.remove(oldest);
+            }
         }
+    }
+
+    /// Take the tab last closed in a window of `profile` (⇧⌘T).
+    pub fn take_closed(&mut self, profile: u64) -> Option<ClosedTab> {
+        let i = self
+            .recently_closed
+            .iter()
+            .rposition(|c| c.profile == profile)?;
+        Some(self.recently_closed.remove(i))
     }
 }
 
@@ -693,12 +770,51 @@ mod tests {
         let mut s = BrowserState::new();
         let mut t = tab(1);
         t.incognito = true;
-        s.remember_closed(&t);
+        s.remember_closed(&t, 0);
         assert!(s.recently_closed.is_empty());
         for i in 0..CLOSED_CAP + 5 {
-            s.remember_closed(&tab(i));
+            s.remember_closed(&tab(i), 0);
         }
         assert_eq!(s.recently_closed.len(), CLOSED_CAP);
+    }
+
+    #[test]
+    fn closed_tabs_reopen_only_in_their_own_profile() {
+        let (home, work) = (0, 7);
+        let mut s = BrowserState::new();
+        s.remember_closed(&tab(1), home);
+        s.remember_closed(&tab(2), work);
+        s.remember_closed(&tab(3), home);
+        // ⇧⌘T in a Work window skips the newer tab closed in the other one.
+        assert_eq!(s.take_closed(work).unwrap().url, tab(2).url);
+        assert!(s.take_closed(work).is_none(), "never another profile's");
+        assert_eq!(s.take_closed(home).unwrap().url, tab(3).url);
+        assert_eq!(s.take_closed(home).unwrap().url, tab(1).url);
+        // One profile closing many tabs doesn't push out the other's.
+        s.remember_closed(&tab(1), work);
+        for i in 0..CLOSED_CAP * 2 {
+            s.remember_closed(&tab(i), home);
+        }
+        assert_eq!(s.take_closed(work).unwrap().url, tab(1).url);
+    }
+
+    #[test]
+    fn a_profiles_most_recent_window_is_picked() {
+        let mut s = BrowserState::new();
+        let labels: Vec<String> = (0..4).map(|_| s.add_window().0).collect();
+        for (l, profile) in labels.iter().zip([0, 7, 7, 0]) {
+            s.win_mut(l).unwrap().profile = profile;
+        }
+        for i in [2, 1, 3] {
+            s.note_focus(&labels[i]);
+        }
+        assert_eq!(s.window_in_profile(7).unwrap().label, labels[1]);
+        // The window in front wins, also when it was made the focused one
+        // without a focus event (a command from its chrome).
+        s.focused = labels[2].clone();
+        assert_eq!(s.window_in_profile(7).unwrap().label, labels[2]);
+        assert_eq!(s.window_in_profile(0).unwrap().label, labels[3]);
+        assert!(s.window_in_profile(8).is_none());
     }
 
     #[test]

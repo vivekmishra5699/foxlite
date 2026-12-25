@@ -16,7 +16,7 @@ use tauri::{webview::WebviewBuilder, AppHandle, Manager, WebviewUrl, Window};
 
 use crate::state::{self, Tab};
 use crate::store::{self, SessionWindow, Settings, WindowFrame};
-use crate::{layout, native, tabs};
+use crate::{layout, native, profiles, tabs};
 
 /// Default inner size of a new window (logical px).
 const DEFAULT_SIZE: (f64, f64) = (1200.0, 800.0);
@@ -117,10 +117,24 @@ pub fn set_frame_dark(app: &AppHandle, dark: bool) {
     }
 }
 
-/// Open a new window — at `frame` if given (and still on a screen), else
-/// cascaded from the focused window. Returns its label. The window has no
-/// tabs yet: the caller adds them.
+/// `create_window_in` the focused window's profile (the built-in one when
+/// there is no window).
 pub fn create_window(app: &AppHandle, frame: Option<WindowFrame>) -> Option<String> {
+    let profile = state::lock(app).focused().map(|w| w.profile);
+    create_window_in(app, frame, profile.unwrap_or(profiles::DEFAULT))
+}
+
+/// Open a new window of `profile` — at `frame` if given (and still on a
+/// screen), else cascaded from the focused window. Returns its label. The
+/// window has no tabs yet: the caller adds them. `None` also when that
+/// profile can't be used (deleted, or macOS is too old for its data store):
+/// never a window with another profile's logins instead.
+pub fn create_window_in(
+    app: &AppHandle,
+    frame: Option<WindowFrame>,
+    profile: u64,
+) -> Option<String> {
+    let store_id = profiles::resolve(app, profile)?;
     let look = *app
         .state::<Mutex<Look>>()
         .lock()
@@ -138,6 +152,9 @@ pub fn create_window(app: &AppHandle, frame: Option<WindowFrame>) -> Option<Stri
         let mut state = state::lock(app);
         let prefs = state.layout;
         if let Some(w) = state.win_mut(&label) {
+            // Before any webview of it is built.
+            w.profile = profile;
+            w.store_id = store_id;
             if crate::webapp::active() {
                 w.app_mode = true;
                 w.chrome_height = crate::webapp::APP_CHROME_HEIGHT;
@@ -165,21 +182,38 @@ pub fn create_window(app: &AppHandle, frame: Option<WindowFrame>) -> Option<Stri
     crate::install_page_hooks(app, &chrome);
     note_frame(app, &window);
     watch_window(app, &window);
-    state::lock(app).focused = label.clone();
+    state::lock(app).note_focus(&label);
     Some(label)
 }
 
-/// ⌘N: a new window with a home tab.
+/// A window of `profile` to open something in: the focused one if it is
+/// that profile's, else its most recently used one, else a new one (without
+/// tabs yet).
+pub fn window_for(app: &AppHandle, profile: u64) -> Option<String> {
+    let open = state::lock(app)
+        .window_in_profile(profile)
+        .map(|w| w.label.clone());
+    open.or_else(|| create_window_in(app, None, profile))
+}
+
+/// ⌘N: a new window with a home tab, in the focused window's profile.
 pub fn new_window(app: &AppHandle) {
     if let Some(label) = create_window(app, None) {
         tabs::open_home_in(app, &label, false);
     }
 }
 
+/// File ▸ New Window in Profile: a new window of `profile` with a home tab.
+pub fn new_window_in(app: &AppHandle, profile: u64) -> Option<String> {
+    let label = create_window_in(app, None, profile)?;
+    tabs::open_home_in(app, &label, false);
+    Some(label)
+}
+
 /// Recreate a window of the last session (tabs lazily, see
-/// `tabs::open_restored`).
+/// `tabs::open_restored`), in its profile — or not at all when that is gone.
 pub fn restore_window(app: &AppHandle, session: SessionWindow) {
-    if let Some(label) = create_window(app, session.frame) {
+    if let Some(label) = create_window_in(app, session.frame, session.profile) {
         tabs::open_restored(app, &label, session);
     }
 }
@@ -320,6 +354,10 @@ fn group_window(app: &AppHandle, gid: u64) -> Option<String> {
 /// `None`, placed at `frame`), before tab `before` there, a unit into group
 /// `into` there. The pages keep running: their webviews are re-parented,
 /// not reloaded. A window left without tabs closes.
+///
+/// Every move between windows comes through here, so this is where tabs are
+/// kept in their profile: a new window is one of the same profile, and a
+/// window of another one refuses them (they stay where they are).
 fn move_to(
     app: &AppHandle,
     what: Moving,
@@ -338,6 +376,23 @@ fn move_to(
     if target.as_deref() == Some(source.as_str()) {
         return;
     }
+    let (from, to) = {
+        let state = state::lock(app);
+        let profile = |label: &str| state.win(label).map(|w| w.profile);
+        (profile(&source), target.as_deref().map(profile))
+    };
+    let Some(from) = from else {
+        return;
+    };
+    if let Some(to) = to {
+        if !to.is_some_and(|to| profiles::may_move(from, to)) {
+            crate::dbg_log!("move refused: {source} and {target:?} are different profiles");
+            if let Some(target) = &target {
+                profiles::notice(app, target, "Tabs stay in the profile they were opened in");
+            }
+            return;
+        }
+    }
     // A new window for everything a window has is pointless.
     let everything = state::lock(app).win(&source).is_some_and(|w| {
         let n = match what {
@@ -349,7 +404,7 @@ fn move_to(
     if target.is_none() && everything {
         return;
     }
-    let Some(target) = target.or_else(|| create_window(app, frame)) else {
+    let Some(target) = target.or_else(|| create_window_in(app, frame, from)) else {
         return;
     };
     let (moved, focus, source_empty, source_visible) = {
@@ -468,13 +523,13 @@ fn build_window(
 fn add_chrome(app: &AppHandle, window: &Window, chrome: &str, look: Look) -> tauri::Result<()> {
     let (w, h) = layout::window_size(window).unwrap_or(DEFAULT_SIZE);
     let bookmarks_bar = store::lock(app).settings.show_bookmarks_bar;
-    let (chrome_pos, chrome_size, prefs) = {
+    let (chrome_pos, chrome_size, prefs, store_id) = {
         let state = state::lock(app);
         let Some(win) = state.win(window.label()) else {
             return Ok(());
         };
         let g = layout::geometry(state.layout, win, w, h).chrome;
-        (g.pos(), g.size(), state.layout)
+        (g.pos(), g.size(), state.layout, win.store_id)
     };
     // The chrome learns the platform (traffic-light inset, shortcut glyphs),
     // whether it runs opaque, the dimensions it shares with `layout.rs`
@@ -491,6 +546,10 @@ fn add_chrome(app: &AppHandle, window: &Window, chrome: &str, look: Look) -> tau
     );
     let mut builder =
         WebviewBuilder::new(chrome, WebviewUrl::App(query.into())).disable_drag_drop_handler();
+    if let Some(store) = store_id {
+        // The chrome fetches site icons: with its own profile's cookies.
+        builder = builder.data_store_identifier(store);
+    }
     if look.opaque {
         builder = builder.background_color(tabs::frame_color(look.dark));
     } else {
@@ -518,7 +577,7 @@ fn watch_window(app: &AppHandle, window: &Window) {
         }
         tauri::WindowEvent::Moved(_) => note_frame(&h, &w),
         tauri::WindowEvent::Focused(true) => {
-            state::lock(&h).focused = w.label().to_string();
+            state::lock(&h).note_focus(w.label());
             crate::translate::sync_menu(&h);
             crate::webapp::on_focus(&h);
         }
@@ -567,6 +626,17 @@ static ASKING: Mutex<Vec<Asking>> = Mutex::new(Vec::new());
 
 fn asking() -> std::sync::MutexGuard<'static, Vec<Asking>> {
     ASKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Close window `label` now, without asking its pages (its profile is being
+/// deleted, which the owner confirmed). A dialog on it counts as dismissed.
+pub fn close_now(app: &AppHandle, label: &str) {
+    asking().retain(|a| a.win != label);
+    let chrome = state::lock(app).win(label).map(|w| w.chrome.clone());
+    if let Some(view) = chrome.and_then(|c| app.get_webview(&c)) {
+        native::abort_sheets(&view);
+    }
+    on_close(app, label);
 }
 
 /// The tabs of window `win` whose pages must be asked: live web pages.
@@ -877,16 +947,18 @@ fn frame_visible(f: &WindowFrame, (mx, my, mw, mh): (f64, f64, f64, f64)) -> boo
 }
 
 /// Startup: recreate the last session's windows (or one window with a home
-/// tab, where the last first window was).
-pub fn open_startup_windows(app: &AppHandle, startup: &str, session: Vec<SessionWindow>) {
+/// tab, where the last first window was). A window whose profile is gone
+/// stays gone: its tabs were signed in there, not in another profile.
+pub fn open_startup_windows(app: &AppHandle, startup: &str, mut session: Vec<SessionWindow>) {
+    let first_frame = session.first().and_then(|w| w.frame);
+    session.retain(|w| profiles::resolve(app, w.profile).is_some());
     let restore = startup == "restore" && session.iter().any(|w| !w.tabs.is_empty());
     if restore {
         for w in session.into_iter().filter(|w| !w.tabs.is_empty()) {
             restore_window(app, w);
         }
     } else {
-        let frame = session.first().and_then(|w| w.frame);
-        if let Some(label) = create_window(app, frame) {
+        if let Some(label) = create_window_in(app, first_frame, profiles::DEFAULT) {
             tabs::open_home_in(app, &label, false);
         }
     }

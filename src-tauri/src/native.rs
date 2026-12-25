@@ -74,13 +74,37 @@ pub type EditBookmarkDone = Box<dyn FnOnce(Option<(String, String)>)>;
 /// Find results: (tab label, matches, current index or -1).
 pub type FindHook = Box<dyn Fn(&str, usize, isize)>;
 
+/// The data store a web view uses — with whose logins a download runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct StoreKind {
+    /// Temporary: a private tab, or its pop-up.
+    pub private: bool,
+    /// A profile's store; `None` = the default (or a private) one.
+    pub id: Option<crate::profiles::StoreId>,
+}
+
+impl StoreKind {
+    /// Which of the open `views` a download that started with this store can
+    /// be retried in: one with the same store, or — for the default one — a
+    /// private one, which has no logins at all. Never one with another
+    /// profile's.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn retry_in(self, views: &[StoreKind]) -> Option<usize> {
+        let same = views.iter().position(|v| *v == self);
+        if self != StoreKind::default() {
+            return same;
+        }
+        same.or_else(|| views.iter().position(|v| v.private))
+    }
+}
+
 /// Callbacks of the download manager (main thread).
 pub struct DownloadHooks {
     /// A download starts: (id, URL, suggested file name) → where it goes.
     pub destination: DownloadDestination,
-    /// Bytes are on their way to `path`: (id, URL, path, started from a
-    /// private tab or its pop-up — kept off disk).
-    pub started: Box<dyn Fn(u64, String, String, bool)>,
+    /// Bytes are on their way to `path`: (id, URL, path, the store of the
+    /// tab or pop-up it started in — a private one's is kept off disk).
+    pub started: Box<dyn Fn(u64, String, String, StoreKind)>,
     /// Finished writing (id).
     pub finished: Box<dyn Fn(u64)>,
     /// Failed or cancelled (id, can be resumed).
@@ -185,7 +209,7 @@ mod imp {
     use objc2_foundation::{
         ns_string, NSDictionary, NSError, NSKeyValueChangeKey, NSKeyValueObservingOptions,
         NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize,
-        NSString,
+        NSString, NSUUID,
     };
     use objc2_web_kit::{
         WKContentRuleList, WKContentRuleListStore, WKNavigationAction, WKNavigationType, WKWebView,
@@ -194,7 +218,7 @@ mod imp {
 
     use super::{
         BlockerStatus, DownloadDest, DownloadHooks, KeyAction, KeyCapture, KeyHandler, NavHandler,
-        NavState, PageHooks, Permission,
+        NavState, PageHooks, Permission, StoreKind,
     };
     use crate::blocklist::RuleSet;
 
@@ -1090,6 +1114,28 @@ mod imp {
         }
     }
 
+    /// The data store `view` uses (a pop-up: its opener's).
+    fn store_kind(view: &WKWebView) -> StoreKind {
+        if is_private_view(view) {
+            return StoreKind {
+                private: true,
+                id: None,
+            };
+        }
+        let id = unsafe {
+            let config: Retained<AnyObject> = msg_send![view, configuration];
+            let store: Option<Retained<AnyObject>> = msg_send![&*config, websiteDataStore];
+            // `identifier` is macOS 14+; nil for the default store.
+            store
+                .filter(|s| msg_send![&**s, respondsToSelector: sel!(identifier)])
+                .and_then(|s| -> Option<Retained<NSUUID>> { msg_send![&*s, identifier] })
+        };
+        StoreKind {
+            private: false,
+            id: id.map(|u| u.as_bytes()),
+        }
+    }
+
     /// Did the user start this navigation (a real click or key), rather than
     /// a page's script — even one dispatching a click "with ⌘ held"?
     /// WebKit's `_isUserInitiated`; when this WebKit doesn't say, no.
@@ -1603,6 +1649,23 @@ mod imp {
         out.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// `webview`'s window is about to be closed whatever is on it: end its
+    /// sheets as unanswered, so each dialog's completion handler still runs
+    /// (WebKit raises when one is dropped without it).
+    pub fn abort_sheets(webview: &Webview) {
+        const ABORT: isize = -1001; // NSModalResponseAbort
+        with_view(webview, move |v| unsafe {
+            let window: Option<Retained<AnyObject>> = msg_send![v, window];
+            let Some(window) = window else { return };
+            // The one showing and those queued behind it.
+            let sheets: Retained<objc2_foundation::NSArray<AnyObject>> =
+                msg_send![&*window, sheets];
+            for sheet in sheets.iter() {
+                let _: () = msg_send![&*window, endSheet: &*sheet, returnCode: ABORT];
+            }
+        });
+    }
+
     // ---- site permissions ---------------------------------------------------
     //
     // wry answers every camera/microphone request with "Grant" — any site
@@ -1689,7 +1752,8 @@ mod imp {
                 let state: isize = unsafe { msg_send![&**c, state] };
                 state == 1 // NSControlStateValueOn
             });
-            if remember {
+            // (Neither button: `abort_sheets` — not the user's answer.)
+            if remember && matches!(response, 1000 | 1001) {
                 if let Some(hk) = hooks() {
                     (hk.remember_permission)(&label, &host, what, allowed, private);
                 }
@@ -1829,10 +1893,8 @@ mod imp {
         static DL_RESUME: RefCell<HashMap<u64, Retained<AnyObject>>> = RefCell::new(HashMap::new());
         static DL_DELEGATE: RefCell<Option<Retained<DownloadDelegate>>> = const { RefCell::new(None) };
         static DL_NEXT: Cell<u64> = const { Cell::new(1) };
-        /// Ids of downloads started from a private view (its own,
-        /// non-persistent data store): their record stays in memory.
-        static DL_PRIVATE: RefCell<std::collections::HashSet<u64>> =
-            RefCell::new(std::collections::HashSet::new());
+        /// id → the data store of the view it started in.
+        static DL_STORE: RefCell<HashMap<u64, StoreKind>> = RefCell::new(HashMap::new());
     }
 
     fn dl_hooks() -> Option<Rc<DownloadHooks>> {
@@ -1918,12 +1980,12 @@ mod imp {
         Some(id)
     }
 
-    /// Take over a WKDownload (as download `id`, or a new id). `private`:
-    /// it comes from a private view (see [`is_private_view`]).
+    /// Take over a WKDownload (as download `id`, or a new id) that comes
+    /// from a view using `store`.
     unsafe fn adopt_download(
         download: *mut AnyObject,
         id: Option<u64>,
-        private: bool,
+        store: StoreKind,
     ) -> Option<u64> {
         let download = Retained::retain(download)?;
         let delegate = download_delegate()?;
@@ -1940,19 +2002,8 @@ mod imp {
                 .insert(Retained::as_ptr(&download) as usize, id)
         });
         DL_LIVE.with(|m| m.borrow_mut().insert(id, download));
-        DL_PRIVATE.with(|p| {
-            let mut p = p.borrow_mut();
-            if private {
-                p.insert(id);
-            } else {
-                p.remove(&id);
-            }
-        });
+        DL_STORE.with(|s| s.borrow_mut().insert(id, store));
         Some(id)
-    }
-
-    fn download_is_private(id: u64) -> bool {
-        DL_PRIVATE.with(|p| p.borrow().contains(&id))
     }
 
     unsafe fn decide_destination(
@@ -1976,12 +2027,13 @@ mod imp {
             .and_then(|u| u.absoluteString())
             .map(|s| s.to_string())
             .unwrap_or_default();
-        // From a private view: noted when the download was adopted, and
-        // checked again on its own web view while WebKit still has it.
-        let private = download_is_private(id) || {
-            let web: Option<Retained<WKWebView>> = msg_send![download, webView];
-            web.is_some_and(|w| is_private_view(&w))
-        };
+        // Noted when the download was adopted; its own web view (while WebKit
+        // still has it) knows better.
+        let web: Option<Retained<WKWebView>> = msg_send![download, webView];
+        let store = web
+            .map(|w| store_kind(&w))
+            .or_else(|| DL_STORE.with(|s| s.borrow().get(&id).copied()))
+            .unwrap_or_default();
         let deliver = move |path: Option<std::path::PathBuf>| {
             let Some(path) = path else {
                 handler.call((null_mut(),)); // cancels the download
@@ -1994,7 +2046,7 @@ mod imp {
         };
         match (hooks.destination)(id, &url, &suggested.to_string()) {
             DownloadDest::Save(path) => {
-                (hooks.started)(id, url, path.to_string_lossy().into_owned(), private);
+                (hooks.started)(id, url, path.to_string_lossy().into_owned(), store);
                 deliver(Some(path));
             }
             DownloadDest::Ask(suggestion) => {
@@ -2002,7 +2054,7 @@ mod imp {
                 let window: Option<Retained<AnyObject>> = web.and_then(|w| msg_send![&*w, window]);
                 let panel: Option<Retained<AnyObject>> = msg_send![class!(NSSavePanel), savePanel];
                 let (Some(window), Some(panel)) = (window, panel) else {
-                    (hooks.started)(id, url, suggestion.to_string_lossy().into_owned(), private);
+                    (hooks.started)(id, url, suggestion.to_string_lossy().into_owned(), store);
                     deliver(Some(suggestion));
                     return;
                 };
@@ -2030,7 +2082,7 @@ mod imp {
                     if let (Some(p), Some(h), Some(u)) =
                         (&path, dl_hooks(), url.borrow_mut().take())
                     {
-                        (h.started)(id, u, p.to_string_lossy().into_owned(), private);
+                        (h.started)(id, u, p.to_string_lossy().into_owned(), store);
                     }
                     if let Some(deliver) = deliver.take() {
                         deliver(path);
@@ -2079,44 +2131,37 @@ mod imp {
                 return;
             }
         }
-        // A tab's or a pop-up's: private when its data store is.
-        let private = view.as_ref().is_some_and(is_private_view);
-        adopt_download(download, None, private);
+        let store = view.as_ref().map(store_kind).unwrap_or_default();
+        adopt_download(download, None, store);
     }
 
-    /// The tab webview labelled `label` (any live tab will do for a
-    /// download).
+    /// The web view of tab or pop-up `label` (never another one: a download
+    /// runs with its view's logins).
     fn view_for(label: &str) -> Option<Retained<WKWebView>> {
-        OBSERVERS.with(|o| {
-            let o = o.borrow();
-            o.get(label)
-                .or_else(|| o.values().next())
-                .map(|obs| obs.ivars().view.clone())
+        let tab = OBSERVERS.with(|o| o.borrow().get(label).map(|obs| obs.ivars().view.clone()));
+        tab.or_else(|| {
+            POPUPS.with(|p| {
+                let p = p.borrow();
+                let (view, _) = p.iter().find(|(_, l)| l == label)?;
+                view.load()
+            })
         })
     }
 
-    /// A tab web view to run a retried download in: one of the same kind
-    /// as the one it came from — a private download only ever goes through
-    /// a private data store; a normal one prefers the normal session.
-    fn view_like(private: bool) -> Option<Retained<WKWebView>> {
-        OBSERVERS.with(|o| {
+    /// A tab web view to run a retried download in (`StoreKind::retry_in`).
+    fn view_like(store: StoreKind) -> Option<Retained<WKWebView>> {
+        let mut views: Vec<Retained<WKWebView>> = OBSERVERS.with(|o| {
             let o = o.borrow();
-            let same = o
-                .values()
-                .map(|obs| obs.ivars().view.clone())
-                .find(|v| is_private_view(v) == private);
-            if private {
-                same
-            } else {
-                same.or_else(|| o.values().next().map(|obs| obs.ivars().view.clone()))
-            }
-        })
+            o.values().map(|obs| obs.ivars().view.clone()).collect()
+        });
+        let kinds: Vec<StoreKind> = views.iter().map(|v| store_kind(v)).collect();
+        store.retry_in(&kinds).map(|i| views.swap_remove(i))
     }
 
     /// Download `url` (context menu "Download Linked File / Image").
     pub fn start_download_in(label: &str, url: &str) {
         let Some(view) = view_for(label) else { return };
-        let private = is_private_view(&view);
+        let store = store_kind(&view);
         unsafe {
             let ns = NSString::from_str(url);
             let nsurl: Option<Retained<objc2_foundation::NSURL>> =
@@ -2125,7 +2170,7 @@ mod imp {
             let request: Retained<AnyObject> =
                 msg_send![class!(NSURLRequest), requestWithURL: &*nsurl];
             let done = RcBlock::new(move |download: *mut AnyObject| {
-                adopt_download(download, None, private);
+                adopt_download(download, None, store);
             });
             let _: () = msg_send![
                 &*view,
@@ -2136,18 +2181,17 @@ mod imp {
     }
 
     /// Retry download `id`: resume where it stopped when WebKit kept resume
-    /// data, else start over from `url` — in a view of the same kind
-    /// (`private`) as the one it started in; with no private tab open, a
-    /// private download isn't retried.
-    pub fn retry_download(id: u64, url: &str, private: bool) {
-        let Some(view) = view_like(private) else {
-            crate::dbg_log!("download {id}: no private tab to retry it in");
-            return;
+    /// data, else start over from `url` — in a view with the same `store` as
+    /// the one it started in. False: no such tab is open.
+    pub fn retry_download(id: u64, url: &str, store: StoreKind) -> bool {
+        let Some(view) = view_like(store) else {
+            crate::dbg_log!("download {id}: no tab to retry it in ({store:?})");
+            return false;
         };
         let resume = DL_RESUME.with(|r| r.borrow_mut().remove(&id));
         unsafe {
             let done = RcBlock::new(move |download: *mut AnyObject| {
-                if adopt_download(download, Some(id), private).is_some() {
+                if adopt_download(download, Some(id), store).is_some() {
                     if let Some(h) = dl_hooks() {
                         (h.resumed)(id);
                     }
@@ -2159,12 +2203,12 @@ mod imp {
                     resumeDownloadFromResumeData: &*data,
                     completionHandler: &*done
                 ];
-                return;
+                return true;
             }
             let ns = NSString::from_str(url);
             let nsurl: Option<Retained<objc2_foundation::NSURL>> =
                 msg_send![class!(NSURL), URLWithString: &*ns];
-            let Some(nsurl) = nsurl else { return };
+            let Some(nsurl) = nsurl else { return true };
             let request: Retained<AnyObject> =
                 msg_send![class!(NSURLRequest), requestWithURL: &*nsurl];
             let _: () = msg_send![
@@ -2173,6 +2217,7 @@ mod imp {
                 completionHandler: &*done
             ];
         }
+        true
     }
 
     /// A folder picker (Settings ▸ Downloads). App-modal; returns the path.
@@ -3891,6 +3936,16 @@ mod imp {
         });
     }
 
+    /// The data store `webview` really uses (self-test).
+    #[cfg(debug_assertions)]
+    pub fn store_of(webview: &Webview) -> StoreKind {
+        let out = std::sync::Arc::new(std::sync::Mutex::new(StoreKind::default()));
+        let o = out.clone();
+        with_view(webview, move |view| *o.lock().unwrap() = store_kind(view));
+        let kind = *out.lock().unwrap();
+        kind
+    }
+
     /// Debug/self-test only: is WebKit's Safe Browsing interstitial showing?
     #[cfg(debug_assertions)]
     pub fn safe_browsing_warning_shown(webview: &Webview) -> bool {
@@ -4007,11 +4062,14 @@ mod imp {
     pub fn sheet_showing(_webview: &Webview) -> bool {
         false
     }
+    pub fn abort_sheets(_webview: &Webview) {}
     pub fn hide_status_bubble(_webview: &Webview) {}
     pub fn set_download_hooks(_hooks: super::DownloadHooks) {}
     pub fn set_download_start_id(_next: u64) {}
     pub fn start_download_in(_label: &str, _url: &str) {}
-    pub fn retry_download(_id: u64, _url: &str, _private: bool) {}
+    pub fn retry_download(_id: u64, _url: &str, _store: super::StoreKind) -> bool {
+        false
+    }
     pub fn register_popup(_webview: &Webview, _label: &str) {}
     pub fn expect_app_load(_label: &str) {}
     pub fn cancel_download(_id: u64) {}
@@ -4129,6 +4187,10 @@ mod imp {
     pub fn safe_browsing_warning_shown(_webview: &Webview) -> bool {
         false
     }
+    #[cfg(debug_assertions)]
+    pub fn store_of(_webview: &Webview) -> StoreKind {
+        StoreKind::default()
+    }
     pub fn system_reduce_transparency() -> bool {
         false
     }
@@ -4142,6 +4204,38 @@ pub use imp::*;
 
 #[cfg(test)]
 mod tests {
+    use super::StoreKind;
+
+    #[test]
+    fn downloads_are_never_retried_with_another_profiles_logins() {
+        let default = StoreKind::default();
+        let private = StoreKind {
+            private: true,
+            id: None,
+        };
+        let profile = |b: u8| StoreKind {
+            private: false,
+            id: Some([b; 16]),
+        };
+        let (work, other) = (profile(7), profile(8));
+        // The same store wins, wherever it is.
+        for kind in [default, private, work] {
+            let i = kind.retry_in(&[other, private, work, default]);
+            assert_eq!(
+                i,
+                [other, private, work, default]
+                    .iter()
+                    .position(|v| *v == kind)
+            );
+        }
+        // Without one: only the default store's may go through a private
+        // tab (no logins); nothing ever through another profile's.
+        assert_eq!(default.retry_in(&[work, private]), Some(1));
+        assert_eq!(default.retry_in(&[work, other]), None);
+        assert_eq!(work.retry_in(&[default, private, other]), None);
+        assert_eq!(private.retry_in(&[default, work]), None);
+    }
+
     /// `imp::with_view` takes back the three +1 retains tauri-runtime-wry
     /// 2.11 hands over per `with_webview` call (`Retained::into_raw`, no
     /// `Drop` on `PlatformWebview`). A newer runtime may release them

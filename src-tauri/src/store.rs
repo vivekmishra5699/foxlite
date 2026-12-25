@@ -3,7 +3,8 @@
 //! dependency-light ethos.
 //!
 //! Layout on disk (in the OS app-data directory):
-//! - `settings.json` — settings + bookmarks (small; rewritten on change)
+//! - `settings.json` — settings + bookmarks + the profile list (small;
+//!   rewritten on change)
 //! - `session.json` — open tabs for "restore on startup" (small; rewritten)
 //! - `history.jsonl` — one visit per line, **append-only** while browsing;
 //!   compacted (rewritten) only when old lines changed (late title, trim past
@@ -28,7 +29,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-/// Keep at most this many history entries (oldest are dropped past the cap).
+use crate::profiles::{self, Profiles};
+
+/// Keep at most this many history entries, of all profiles together (oldest
+/// are dropped past the cap).
 const HISTORY_CAP: usize = 5000;
 /// Trim in batches so we don't shift the vector on every visit.
 const HISTORY_TRIM_AT: usize = HISTORY_CAP + 500;
@@ -294,10 +298,18 @@ pub struct HistoryEntry {
     pub url: String,
     pub title: String,
     pub ts: u64, // epoch seconds
+    /// The profile it was visited in (`profiles.rs`); left out of the file
+    /// for the built-in one, so older files and lines read the same.
+    #[serde(skip_serializing_if = "is_default_profile")]
+    pub profile: u64,
+}
+
+fn is_default_profile(id: &u64) -> bool {
+    *id == profiles::DEFAULT
 }
 
 /// One page of history for the History UI (newest first).
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct HistoryPage {
     pub entries: Vec<HistoryEntry>,
     pub total: usize,
@@ -346,6 +358,9 @@ pub struct DownloadRecord {
     /// never written to disk (see [`saved_downloads`]).
     #[serde(skip)]
     pub private: bool,
+    /// The profile whose logins it was started with ("Retry" needs them).
+    #[serde(skip_serializing_if = "is_default_profile")]
+    pub profile: u64,
 }
 
 /// The downloads list as written to `downloads.json`: without private
@@ -423,6 +438,10 @@ pub struct SessionWindow {
     pub tabs: Vec<SessionTab>,
     pub active: usize,
     pub frame: Option<WindowFrame>,
+    /// Its profile: it comes back in that one or, if that was deleted, not
+    /// at all.
+    #[serde(skip_serializing_if = "is_default_profile")]
+    pub profile: u64,
     /// Split-view pairs (both tabs saved).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub splits: Vec<SessionSplit>,
@@ -436,6 +455,10 @@ pub struct Store {
     pub settings: Settings,
     pub bookmarks: Vec<Bookmark>,
     pub folders: Vec<BookmarkFolder>,
+    /// Separate sets of logins and history (`profiles.rs`).
+    pub profiles: Profiles,
+    /// Every profile's visits in one list; whoever reads it says for which
+    /// profile (the functions below).
     pub history: Vec<HistoryEntry>,
     /// Open windows (non-private tabs) for "restore tabs on startup", and
     /// their frames (restored always).
@@ -451,15 +474,18 @@ pub struct Store {
     pub history_off: bool,
 
     // ---- in-memory indexes / bookkeeping (never serialised) ----
-    /// Visit count per distinct URL, kept in step with `history` so the
-    /// address-bar suggester never rescans the whole list.
-    url_counts: HashMap<String, usize>,
+    /// Visit count per distinct URL, per profile, kept in step with
+    /// `history` so the address-bar suggester never rescans the whole list.
+    url_counts: UrlCounts,
     /// `history[history_saved..]` has not been appended to `history.jsonl` yet.
     history_saved: usize,
     /// Lines already on disk were changed (late title, trim, clear): the file
     /// needs a full rewrite. Holds the time it was first flagged.
     history_rewrite_since: Option<Instant>,
 }
+
+/// Profile → URL → visits.
+type UrlCounts = HashMap<u64, HashMap<String, usize>>;
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -476,34 +502,51 @@ pub fn host_of(url: &str) -> Option<String> {
 }
 
 impl Store {
-    /// Record a page visit. Skips an immediate duplicate of the last entry so
-    /// reloads/redirects don't pile up.
-    pub fn record_visit(&mut self, url: &str, title: &str) {
-        if self.history_off || self.history.last().map(|e| e.url.as_str()) == Some(url) {
+    /// Record a page visit in `profile`. Skips an immediate duplicate of its
+    /// last entry so reloads/redirects don't pile up, and visits of a profile
+    /// that is being deleted.
+    pub fn record_visit(&mut self, profile: u64, url: &str, title: &str) {
+        let last = self.history.iter().rfind(|e| e.profile == profile);
+        if self.history_off
+            || last.map(|e| e.url.as_str()) == Some(url)
+            || !self.profiles.exists(profile)
+        {
             return;
         }
-        *self.url_counts.entry(url.to_string()).or_insert(0) += 1;
+        Self::count(&mut self.url_counts, profile, url);
         self.history.push(HistoryEntry {
             url: url.to_string(),
             title: title.to_string(),
             ts: now_secs(),
+            profile,
         });
         if self.history.len() > HISTORY_TRIM_AT {
             let excess = self.history.len() - HISTORY_CAP;
             for e in self.history.drain(..excess) {
-                Self::uncount(&mut self.url_counts, &e.url);
+                Self::uncount(&mut self.url_counts, &e);
             }
             self.history_saved = self.history_saved.saturating_sub(excess);
             self.flag_rewrite();
         }
     }
 
-    fn uncount(counts: &mut HashMap<String, usize>, url: &str) {
-        if let Some(c) = counts.get_mut(url) {
+    fn count(counts: &mut UrlCounts, profile: u64, url: &str) {
+        let urls = counts.entry(profile).or_default();
+        *urls.entry(url.to_string()).or_insert(0) += 1;
+    }
+
+    fn uncount(counts: &mut UrlCounts, e: &HistoryEntry) {
+        let Some(urls) = counts.get_mut(&e.profile) else {
+            return;
+        };
+        if let Some(c) = urls.get_mut(&e.url) {
             *c -= 1;
             if *c == 0 {
-                counts.remove(url);
+                urls.remove(&e.url);
             }
+        }
+        if urls.is_empty() {
+            counts.remove(&e.profile);
         }
     }
 
@@ -513,13 +556,15 @@ impl Store {
         }
     }
 
-    /// Fill in the title of the most recent visit to `url` (titles arrive after
-    /// the navigation that created the entry). Returns whether anything changed.
-    pub fn set_title_for(&mut self, url: &str, title: &str) -> bool {
+    /// Fill in the title of `profile`'s most recent visit to `url` (titles
+    /// arrive after the navigation that created the entry). Returns whether
+    /// anything changed.
+    pub fn set_title_for(&mut self, profile: u64, url: &str, title: &str) -> bool {
         if title.is_empty() {
             return false;
         }
-        let Some(i) = self.history.iter().rposition(|e| e.url == url) else {
+        let is_it = |e: &HistoryEntry| e.profile == profile && e.url == url;
+        let Some(i) = self.history.iter().rposition(is_it) else {
             return false;
         };
         if self.history[i].title == title {
@@ -532,6 +577,7 @@ impl Store {
         true
     }
 
+    /// Every profile's history ("Clear when Foxlite quits").
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.url_counts.clear();
@@ -539,17 +585,17 @@ impl Store {
         self.flag_rewrite();
     }
 
-    /// Remove one visit (url + time) — History page ▸ ×.
-    pub fn remove_visit(&mut self, url: &str, ts: u64) -> bool {
+    /// Remove one visit (url + time) of `profile` — History page ▸ ×.
+    pub fn remove_visit(&mut self, profile: u64, url: &str, ts: u64) -> bool {
         let Some(i) = self
             .history
             .iter()
-            .rposition(|e| e.url == url && e.ts == ts)
+            .rposition(|e| e.profile == profile && e.url == url && e.ts == ts)
         else {
             return false;
         };
         let e = self.history.remove(i);
-        Self::uncount(&mut self.url_counts, &e.url);
+        Self::uncount(&mut self.url_counts, &e);
         if i < self.history_saved {
             self.history_saved -= 1;
             self.flag_rewrite();
@@ -557,43 +603,82 @@ impl Store {
         true
     }
 
-    /// Remove every visit at or after `since` (epoch seconds) — "Clear the
-    /// last hour / today / …". Returns how many went.
-    pub fn clear_history_since(&mut self, since: u64) -> usize {
-        let keep = self.history.partition_point(|e| e.ts < since);
-        // History is in time order; anything out of order is checked too.
+    /// Remove `profile`'s visits at or after `since` (epoch seconds) —
+    /// "Clear the last hour / today / …" (0 = all of them). Returns how many
+    /// went.
+    pub fn clear_history_since(&mut self, profile: u64, since: u64) -> usize {
+        self.drop_history(|e| e.profile == profile && e.ts >= since)
+    }
+
+    /// A deleted profile's history: its visits, and the icons of sites only
+    /// it knew.
+    pub fn drop_profile_history(&mut self, profile: u64) -> usize {
+        let hosts = |s: &Store, own: bool| -> HashSet<String> {
+            s.history
+                .iter()
+                .filter(|e| (e.profile == profile) == own)
+                .filter_map(|e| host_of(&e.url))
+                .collect()
+        };
+        let (own, others) = (hosts(self, true), hosts(self, false));
+        let bookmarked: HashSet<String> = self
+            .bookmarks
+            .iter()
+            .filter_map(|b| host_of(&b.url))
+            .collect();
+        self.favicons
+            .retain(|h, _| !own.contains(h) || others.contains(h) || bookmarked.contains(h));
+        self.drop_history(|e| e.profile == profile)
+    }
+
+    /// Visits of profiles that no longer exist (Foxlite was killed while
+    /// deleting one): off the disk too.
+    fn drop_orphaned_history(&mut self) -> usize {
+        let known = self.profiles.clone();
+        self.drop_history(|e| !known.exists(e.profile))
+    }
+
+    /// Remove the visits `gone` picks, keeping the counts and the
+    /// append-only file's bookkeeping right. Returns how many went.
+    fn drop_history(&mut self, gone: impl Fn(&HistoryEntry) -> bool) -> usize {
         let before = self.history.len();
-        let mut removed = Vec::new();
         let mut kept = Vec::with_capacity(before);
+        let mut saved = 0;
         for (i, e) in std::mem::take(&mut self.history).into_iter().enumerate() {
-            if i >= keep || e.ts >= since {
-                removed.push(e);
+            if gone(&e) {
+                Self::uncount(&mut self.url_counts, &e);
             } else {
+                // Still in step with the file, whichever entries went:
+                // visits not written yet must be appended later.
+                saved += usize::from(i < self.history_saved);
                 kept.push(e);
             }
         }
         self.history = kept;
-        for e in &removed {
-            Self::uncount(&mut self.url_counts, &e.url);
-        }
-        self.history_saved = self.history_saved.min(self.history.len());
-        if !removed.is_empty() {
+        self.history_saved = saved;
+        let removed = before - self.history.len();
+        if removed > 0 {
             self.flag_rewrite();
         }
-        removed.len()
+        removed
     }
 
-    /// Merge history from another browser: duplicates (same URL and time)
-    /// skipped, kept in time order, newest `HISTORY_CAP` kept. Returns how
-    /// many entries were added.
-    pub fn import_history(&mut self, entries: Vec<HistoryEntry>) -> usize {
-        let have: std::collections::HashSet<(String, u64)> =
-            self.history.iter().map(|e| (e.url.clone(), e.ts)).collect();
+    /// Merge history from another browser into `profile`: duplicates (same
+    /// URL and time) skipped, kept in time order, newest `HISTORY_CAP` kept.
+    /// Returns how many entries were added.
+    pub fn import_history(&mut self, profile: u64, entries: Vec<HistoryEntry>) -> usize {
+        let have: std::collections::HashSet<(String, u64)> = self
+            .history
+            .iter()
+            .filter(|e| e.profile == profile)
+            .map(|e| (e.url.clone(), e.ts))
+            .collect();
         let before = self.history.len();
         self.history.extend(
             entries
                 .into_iter()
-                .filter(|e| !e.url.is_empty() && !have.contains(&(e.url.clone(), e.ts))),
+                .filter(|e| !e.url.is_empty() && !have.contains(&(e.url.clone(), e.ts)))
+                .map(|e| HistoryEntry { profile, ..e }),
         );
         let added = self.history.len() - before;
         if added == 0 {
@@ -609,12 +694,21 @@ impl Store {
         added
     }
 
-    /// Newest-first page of history, optionally filtered by a case-insensitive
-    /// substring of URL or title.
-    pub fn history_page(&self, offset: usize, limit: usize, query: &str) -> HistoryPage {
+    /// Newest-first page of `profile`'s history, optionally filtered by a
+    /// case-insensitive substring of URL or title.
+    pub fn history_page(
+        &self,
+        profile: u64,
+        offset: usize,
+        limit: usize,
+        query: &str,
+    ) -> HistoryPage {
         let q = query.trim().to_lowercase();
         let matches = |e: &HistoryEntry| {
-            q.is_empty() || e.url.to_lowercase().contains(&q) || e.title.to_lowercase().contains(&q)
+            e.profile == profile
+                && (q.is_empty()
+                    || e.url.to_lowercase().contains(&q)
+                    || e.title.to_lowercase().contains(&q))
         };
         let mut total = 0;
         let mut entries = Vec::with_capacity(limit.min(500));
@@ -643,10 +737,11 @@ impl Store {
     }
 
     /// Inline address-bar completion: the best URL (sans scheme) that starts
-    /// with `prefix`, from bookmarks and history — e.g. "git" → "github.com".
+    /// with `prefix`, from bookmarks and `profile`'s history — e.g. "git" →
+    /// "github.com".
     /// Bookmarks win, then the most-visited URL, then the shortest candidate.
     /// Allocation-free until the winner is chosen.
-    pub fn suggest(&self, prefix: &str) -> Option<String> {
+    pub fn suggest(&self, profile: u64, prefix: &str) -> Option<String> {
         let p = prefix.trim().to_ascii_lowercase();
         if p.len() < 2 || p.contains(char::is_whitespace) {
             return None;
@@ -692,7 +787,7 @@ impl Store {
                 consider(&mut best, &p, f, true, 0);
             }
         }
-        for (url, count) in &self.url_counts {
+        for (url, count) in self.url_counts.get(&profile).into_iter().flatten() {
             let (h, full) = candidates(url);
             consider(&mut best, &p, h, false, *count);
             if let Some(f) = full {
@@ -703,19 +798,21 @@ impl Store {
     }
 
     /// Dropdown suggestions for what the user typed (or, for an empty query,
-    /// the most recent distinct pages): bookmarks + history, newest first,
-    /// de-duplicated by URL. Typed text matches case-insensitively against
-    /// URL and title, every whitespace-separated word must match; candidates
+    /// the most recent distinct pages): bookmarks + `profile`'s history,
+    /// newest first, de-duplicated by URL. Typed text matches
+    /// case-insensitively against URL and title, every
+    /// whitespace-separated word must match; candidates
     /// whose host (sans `www.`) starts with the text rank first, then by
     /// visit count, then recency. Past web searches come back as `kind:
     /// "search"` with the search terms in `query`.
-    pub fn suggestions(&self, query: &str, limit: usize) -> Vec<Suggestion> {
+    pub fn suggestions(&self, profile: u64, query: &str, limit: usize) -> Vec<Suggestion> {
         let q = query.trim().to_lowercase();
         let words: Vec<&str> = q.split_whitespace().collect();
         let mut seen: HashSet<&str> = HashSet::new();
         let mut out = Vec::new();
+        let own = || self.history.iter().rev().filter(|e| e.profile == profile);
         if words.is_empty() {
-            for e in self.history.iter().rev() {
+            for e in own() {
                 if seen.insert(e.url.as_str()) {
                     out.push(self.suggestion("history", &e.url, &e.title));
                     if out.len() >= limit {
@@ -762,10 +859,11 @@ impl Store {
                 ));
             }
         }
-        for e in self.history.iter().rev() {
+        let counts = self.url_counts.get(&profile);
+        for e in own() {
             if !seen.contains(e.url.as_str()) && matches(&e.url, &e.title) {
                 seen.insert(e.url.as_str());
-                let visits = self.url_counts.get(&e.url).copied().unwrap_or(1);
+                let visits = counts.and_then(|c| c.get(&e.url)).copied().unwrap_or(1);
                 cands.push((
                     (false, prefix_rank(&e.url), visits, e.ts),
                     "history",
@@ -891,7 +989,7 @@ impl Store {
     fn reindex(&mut self) {
         self.url_counts.clear();
         for e in &self.history {
-            *self.url_counts.entry(e.url.clone()).or_insert(0) += 1;
+            Self::count(&mut self.url_counts, e.profile, &e.url);
         }
         self.history_saved = self.history.len();
         self.history_rewrite_since = None;
@@ -917,6 +1015,8 @@ struct SettingsFile {
     bookmarks: Vec<Bookmark>,
     folders: Vec<BookmarkFolder>,
     sites: HashMap<String, SiteSettings>,
+    #[serde(skip_serializing_if = "Profiles::is_plain")]
+    profiles: Profiles,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -1119,8 +1219,7 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
             &SettingsFile {
                 settings: store.settings.clone(),
                 bookmarks: store.bookmarks.clone(),
-                folders: Vec::new(),
-                sites: HashMap::new(),
+                ..Default::default()
             },
         );
         write_json(
@@ -1138,12 +1237,18 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
         store.bookmarks = sf.bookmarks;
         store.folders = sf.folders;
         store.sites = sf.sites;
+        store.profiles = sf.profiles;
         let ss: SessionFile = read_json(&paths.session());
         store.session = ss.into_windows();
         store.history = read_history(&paths.history());
         store.favicons = read_json(&paths.favicons());
         store.downloads = read_json(&paths.downloads());
         store.reindex();
+        // (Not when the settings were corrupt and moved aside: the profile
+        // list may yet be recovered from there.)
+        if paths.settings().exists() {
+            store.drop_orphaned_history();
+        }
     }
 
     // Bookmarks from before folders: give them ids (they sit on the bar).
@@ -1472,6 +1577,7 @@ fn write_kind(app: &AppHandle, kind: Dirty, force_rewrite: bool) {
                     bookmarks: s.bookmarks.clone(),
                     folders: s.folders.clone(),
                     sites: s.sites.clone(),
+                    profiles: s.profiles.clone(),
                 }
             };
             write_json(&paths.settings(), &file);
@@ -1603,7 +1709,7 @@ mod tests {
     fn store_with(urls: &[&str]) -> Store {
         let mut s = Store::default();
         for u in urls {
-            s.record_visit(u, "");
+            s.record_visit(0, u, "");
         }
         s
     }
@@ -1616,16 +1722,16 @@ mod tests {
             "https://github.com/a",
             "https://www.giant.example/x/y",
         ]);
-        assert_eq!(s.suggest("git").as_deref(), Some("github.com"));
+        assert_eq!(s.suggest(0, "git").as_deref(), Some("github.com"));
         s.add_bookmark("GitLab", "https://gitlab.com/");
-        assert_eq!(s.suggest("git").as_deref(), Some("gitlab.com"));
-        assert_eq!(s.suggest("gia").as_deref(), Some("giant.example"));
+        assert_eq!(s.suggest(0, "git").as_deref(), Some("gitlab.com"));
+        assert_eq!(s.suggest(0, "gia").as_deref(), Some("giant.example"));
         assert_eq!(
-            s.suggest("giant.example/").as_deref(),
+            s.suggest(0, "giant.example/").as_deref(),
             Some("giant.example/x/y")
         );
-        assert_eq!(s.suggest("g"), None);
-        assert_eq!(s.suggest("GITH").as_deref(), Some("github.com"));
+        assert_eq!(s.suggest(0, "g"), None);
+        assert_eq!(s.suggest(0, "GITH").as_deref(), Some("github.com"));
     }
 
     #[test]
@@ -1637,9 +1743,9 @@ mod tests {
             "https://github.com/a",
             "https://news.example/git-story",
         ]);
-        s.set_title_for("https://news.example/git-story", "A story about git");
+        s.set_title_for(0, "https://news.example/git-story", "A story about git");
         // Empty query: newest first, de-duplicated.
-        let recent = s.suggestions("", 10);
+        let recent = s.suggestions(0, "", 10);
         assert_eq!(
             recent.iter().map(|x| x.url.as_str()).collect::<Vec<_>>(),
             [
@@ -1652,10 +1758,10 @@ mod tests {
         assert_eq!(recent[3].kind, "search");
         assert_eq!(recent[3].query, "rust lang");
         assert_eq!(recent[3].title, "rust lang");
-        assert_eq!(s.suggestions("", 2).len(), 2);
+        assert_eq!(s.suggestions(0, "", 2).len(), 2);
         // Typed: host-prefix matches first (github: 2 visits beats gitlab),
         // then the title-only match.
-        let git = s.suggestions("git", 10);
+        let git = s.suggestions(0, "git", 10);
         assert_eq!(
             git.iter().map(|x| x.url.as_str()).collect::<Vec<_>>(),
             [
@@ -1666,9 +1772,9 @@ mod tests {
         );
         // Bookmarks win; multi-word matches need every word.
         s.add_bookmark("GitLab", "https://gitlab.com/");
-        assert_eq!(s.suggestions("git", 10)[0].kind, "bookmark");
-        assert_eq!(s.suggestions("story git", 10).len(), 1);
-        assert!(s.suggestions("zzz", 10).is_empty());
+        assert_eq!(s.suggestions(0, "git", 10)[0].kind, "bookmark");
+        assert_eq!(s.suggestions(0, "story git", 10).len(), 1);
+        assert!(s.suggestions(0, "zzz", 10).is_empty());
     }
 
     #[test]
@@ -1680,22 +1786,22 @@ mod tests {
             "https://a.com/",
         ]);
         assert_eq!(s.history.len(), 3);
-        assert_eq!(s.url_counts["https://a.com/"], 2);
-        assert!(s.set_title_for("https://a.com/", "A"));
+        assert_eq!(s.url_counts[&0]["https://a.com/"], 2);
+        assert!(s.set_title_for(0, "https://a.com/", "A"));
         assert_eq!(s.history[2].title, "A");
         assert!(s.history_rewrite_since.is_none()); // unsaved entries: no rewrite
         s.history_saved = 3;
-        assert!(s.set_title_for("https://b.com/", "B"));
+        assert!(s.set_title_for(0, "https://b.com/", "B"));
         assert!(s.history_rewrite_since.is_some());
     }
 
     #[test]
     fn history_page_filters_and_pages() {
         let s = store_with(&["https://a.com/1", "https://b.com/2", "https://a.com/3"]);
-        let p = s.history_page(0, 2, "");
+        let p = s.history_page(0, 0, 2, "");
         assert_eq!(p.total, 3);
         assert_eq!(p.entries[0].url, "https://a.com/3");
-        let p = s.history_page(1, 10, "A.COM");
+        let p = s.history_page(0, 1, 10, "A.COM");
         assert_eq!(p.total, 2);
         assert_eq!(p.entries.len(), 1);
         assert_eq!(p.entries[0].url, "https://a.com/1");
@@ -1768,19 +1874,180 @@ mod tests {
                 url: url.to_string(),
                 title: String::new(),
                 ts: 100 + i as u64 * 100,
+                profile: 0,
             });
         }
         s.reindex();
-        assert!(s.remove_visit("https://b.com/", 200));
-        assert!(!s.remove_visit("https://b.com/", 200));
+        assert!(s.remove_visit(0, "https://b.com/", 200));
+        assert!(!s.remove_visit(0, "https://b.com/", 200));
         assert!(
             s.history_rewrite_since.is_some(),
             "on-disk lines changed → rewrite"
         );
-        assert_eq!(s.clear_history_since(250), 1); // a.com/x at 300
+        assert_eq!(s.clear_history_since(0, 250), 1); // a.com/x at 300
         assert_eq!(s.history.len(), 1);
-        assert_eq!(s.url_counts.get("https://a.com/x"), None);
-        assert_eq!(s.url_counts.get("https://a.com/"), Some(&1));
+        assert_eq!(s.url_counts[&0].get("https://a.com/x"), None);
+        assert_eq!(s.url_counts[&0].get("https://a.com/"), Some(&1));
+    }
+
+    const WORK: u64 = 7;
+
+    /// A store with a second profile and visits in both, one address in
+    /// each.
+    fn two_profiles() -> Store {
+        let mut s = Store::default();
+        s.profiles.add("Work", WORK, [7; 16]).unwrap();
+        s.record_visit(0, "https://both.example/", "Both");
+        s.record_visit(0, "https://home.example/bank", "My bank");
+        s.record_visit(WORK, "https://both.example/", "Both");
+        s.record_visit(WORK, "https://work.example/wiki", "The wiki");
+        s.record_visit(0, "https://home.example/news", "News");
+        s
+    }
+
+    #[test]
+    fn a_profiles_history_never_shows_in_another() {
+        let mut s = two_profiles();
+        for (own, other) in [(0, "work"), (WORK, "home")] {
+            let mine = if own == 0 { "home" } else { "work" };
+            // The history page, unfiltered and searched.
+            let page = s.history_page(own, 0, 100, "");
+            assert_eq!(page.total, page.entries.len());
+            assert!(page.entries.iter().all(|e| !e.url.contains(other)));
+            assert_eq!(s.history_page(own, 0, 100, other).total, 0);
+            assert!(s.history_page(own, 0, 100, mine).total > 0);
+            // Suggestions: recent pages, typed text, titles.
+            for query in ["", "example", other] {
+                let rows = s.suggestions(own, query, 20);
+                assert!(rows.iter().all(|r| !r.url.contains(other)), "{query}");
+            }
+            assert!(!s.suggestions(own, mine, 20).is_empty());
+            // Inline completion.
+            assert_eq!(s.suggest(own, &other[..3]), None);
+            assert_eq!(s.suggest(own, &mine[..3]), Some(format!("{mine}.example")),);
+        }
+        // Icons only for what the page lists.
+        s.set_favicon("https://work.example/", "https://work.example/i.png");
+        assert!(s.history_page(0, 0, 100, "").favicons.is_empty());
+        assert_eq!(s.history_page(WORK, 0, 100, "").favicons.len(), 1);
+        // A profile without visits (or that doesn't exist) sees nothing.
+        assert!(s.suggestions(8, "", 20).is_empty());
+        assert_eq!(s.history_page(8, 0, 100, "").total, 0);
+        // Bookmarks are shared.
+        s.add_bookmark("Wiki", "https://work.example/wiki");
+        assert_eq!(s.suggest(0, "wor").as_deref(), Some("work.example"));
+    }
+
+    #[test]
+    fn a_profiles_visits_are_its_own_to_change() {
+        let mut s = two_profiles();
+        // An immediate repeat is skipped per profile, whatever the others
+        // did in between.
+        s.record_visit(WORK, "https://work.example/wiki", "");
+        assert_eq!(s.history.len(), 5);
+        // A late title goes to the profile that visited the page.
+        assert!(s.set_title_for(0, "https://both.example/", "Home's title"));
+        assert_eq!(s.history[2].title, "Both");
+        // Removing and clearing leave the other profile alone.
+        let ts = s.history[1].ts;
+        assert!(!s.remove_visit(WORK, "https://home.example/bank", ts));
+        assert_eq!(s.clear_history_since(0, 0), 3);
+        assert_eq!(s.history_page(0, 0, 100, "").total, 0);
+        assert_eq!(s.history_page(WORK, 0, 100, "").total, 2);
+        assert!(!s.url_counts.contains_key(&0));
+        assert_eq!(s.url_counts[&WORK].len(), 2);
+        // No visits recorded for a profile that is gone.
+        s.profiles.remove(WORK);
+        s.record_visit(WORK, "https://late.example/", "");
+        assert_eq!(s.history.len(), 2);
+        // An import lands in the profile it was asked for in.
+        let entry = |url: &str| HistoryEntry {
+            url: url.into(),
+            ts: 5,
+            ..Default::default()
+        };
+        assert_eq!(s.import_history(0, vec![entry("https://old.example/")]), 1);
+        assert_eq!(s.import_history(0, vec![entry("https://old.example/")]), 0);
+        assert_eq!(s.history_page(0, 0, 10, "").total, 1);
+        // Quitting with "clear history" on clears everyone's.
+        s.clear_history();
+        assert!(s.history.is_empty() && s.url_counts.is_empty());
+    }
+
+    #[test]
+    fn clearing_one_profile_keeps_unwritten_visits_of_another() {
+        let mut s = two_profiles();
+        // Three lines are on disk, two are not: work.example/wiki and
+        // home.example/news.
+        s.history_saved = 3;
+        assert_eq!(s.clear_history_since(0, 0), 3);
+        assert_eq!(s.history_saved, 1, "both.example (Work)");
+        let tail: Vec<&str> = s.history[s.history_saved..]
+            .iter()
+            .map(|e| e.url.as_str())
+            .collect();
+        assert_eq!(tail, ["https://work.example/wiki"], "still to be written");
+        assert!(s.history_rewrite_since.is_some());
+    }
+
+    #[test]
+    fn a_deleted_profile_leaves_no_history() {
+        let mut s = two_profiles();
+        for host in ["home", "work", "both", "marked"] {
+            let url = format!("https://{host}.example/");
+            assert!(s.set_favicon(&url, &format!("{url}icon.png")));
+        }
+        s.record_visit(WORK, "https://marked.example/", "");
+        s.add_bookmark("Marked", "https://marked.example/");
+        assert_eq!(s.drop_profile_history(WORK), 3);
+        assert!(s.history.iter().all(|e| e.profile == 0));
+        assert!(!s.url_counts.contains_key(&WORK));
+        let mut hosts: Vec<&str> = s.favicons.keys().map(String::as_str).collect();
+        hosts.sort();
+        assert_eq!(
+            hosts,
+            ["both.example", "home.example", "marked.example"],
+            "only the icon nobody else has a use for went"
+        );
+        // Killed half-way through a delete: tidied up at the next launch.
+        let mut s = two_profiles();
+        s.profiles.remove(WORK);
+        assert_eq!(s.drop_orphaned_history(), 2);
+        assert_eq!(s.history.len(), 3);
+    }
+
+    #[test]
+    fn files_from_before_profiles_load_and_stay_the_same() {
+        let text = r#"{"settings":{"theme":"light"},"bookmarks":[],"sites":{}}"#;
+        let f: SettingsFile = serde_json::from_str(text).unwrap();
+        assert!(f.profiles.is_plain());
+        assert!(!serde_json::to_string(&f).unwrap().contains("profiles"));
+        // History lines, windows and downloads of the built-in profile are
+        // written as they always were…
+        let line = r#"{"url":"https://a.com/","title":"A","ts":5}"#;
+        let e: HistoryEntry = serde_json::from_str(line).unwrap();
+        assert_eq!(e.profile, 0);
+        assert_eq!(
+            history_lines(std::slice::from_ref(&e)),
+            format!("{line}\n").as_bytes()
+        );
+        for json in [
+            serde_json::to_string(&SessionWindow::default()).unwrap(),
+            serde_json::to_string(&DownloadRecord::default()).unwrap(),
+        ] {
+            assert!(!json.contains("profile"), "{json}");
+        }
+        // …and only another profile's say so.
+        let work = HistoryEntry { profile: WORK, ..e };
+        let line = String::from_utf8(history_lines(&[work])).unwrap();
+        assert!(line.contains(r#""profile":7"#));
+        let back: HistoryEntry = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(back.profile, WORK);
+        // A broken list costs the profiles, not the settings.
+        let text = r#"{"settings":{"theme":"light"},"profiles":[1,2]}"#;
+        let f: SettingsFile = serde_json::from_str(text).unwrap();
+        assert_eq!(f.settings.theme, "light");
+        assert!(f.profiles.is_plain());
     }
 
     #[test]
@@ -1890,7 +2157,7 @@ mod tests {
         assert!(s.sites.contains_key("app.example") && !s.sites.contains_key("b.com"));
         assert_eq!(s.session[0].frame.unwrap().w, 900.0);
         assert!(s.history_off);
-        s.record_visit("https://app.example/", "x");
+        s.record_visit(0, "https://app.example/", "x");
         assert!(s.history.is_empty(), "no history");
         assert!(!s.set_favicon("https://app.example/", "https://app.example/f.ico"));
         assert_eq!(fs::read_to_string(&browser_file).unwrap(), text);

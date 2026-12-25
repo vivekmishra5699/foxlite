@@ -5,7 +5,8 @@
 //! A download started from a private tab (or its pop-up) is listed for the
 //! session but never written to `downloads.json` (`DownloadRecord::private`,
 //! `store.rs`): gone at quit, its address with it. The file itself is saved
-//! where the user chose, like in any browser.
+//! where the user chose, like in any browser. The list is shared by all
+//! profiles, but a retry runs with the logins of the one it started in.
 //!
 //! Progress is polled (twice a second) only while something is downloading;
 //! nothing runs otherwise.
@@ -18,7 +19,8 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::native::{self, DownloadDest, DownloadHooks};
+use crate::native::{self, DownloadDest, DownloadHooks, StoreKind};
+use crate::profiles;
 use crate::store::{self, Dirty, DownloadRecord};
 use crate::tabs;
 
@@ -64,7 +66,7 @@ pub fn init(app: &AppHandle) {
     );
     native::set_download_hooks(DownloadHooks {
         destination: Box::new(move |_id, url, suggested| destination(&a, url, suggested)),
-        started: Box::new(move |id, url, path, private| started(&b, id, url, path, private)),
+        started: Box::new(move |id, url, path, store| started(&b, id, url, path, store)),
         finished: Box::new(move |id| finished(&c, id)),
         failed: Box::new(move |id, resumable| failed(&d, id, resumable)),
         resumed: Box::new(move |id| {
@@ -163,10 +165,14 @@ fn name_of(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-fn started(app: &AppHandle, id: u64, url: String, path: String, private: bool) {
+fn started(app: &AppHandle, id: u64, url: String, path: String, origin: StoreKind) {
     let name = name_of(&path);
     {
         let mut s = store::lock(app);
+        // Whose store is it? Nobody's any more (its profile is being
+        // deleted): like a private one, kept off disk.
+        let owner = s.profiles.of_store(origin.id);
+        let private = origin.private || owner.is_none();
         // A retry reuses its entry.
         if let Some(d) = s.downloads.iter_mut().find(|d| d.id == id) {
             d.state = "active".into();
@@ -186,6 +192,7 @@ fn started(app: &AppHandle, id: u64, url: String, path: String, private: bool) {
                 started: now_secs(),
                 resumable: false,
                 private,
+                profile: owner.unwrap_or(profiles::DEFAULT),
             });
             let excess = s.downloads.len().saturating_sub(KEEP);
             s.downloads.drain(..excess);
@@ -345,14 +352,28 @@ pub fn cancel(id: u64) {
     native::cancel_download(id);
 }
 
+/// Run download `id` again, with the logins it started with: needs an open
+/// tab of its profile (or a private one).
 pub fn retry(app: &AppHandle, id: u64) {
-    let found = store::lock(app)
-        .downloads
-        .iter()
-        .find(|d| d.id == id)
-        .map(|d| (d.url.clone(), d.private));
-    if let Some((url, private)) = found {
-        native::retry_download(id, &url, private);
+    let (url, private, profile, name) = {
+        let s = store::lock(app);
+        let Some(d) = s.downloads.iter().find(|d| d.id == id) else {
+            return;
+        };
+        let name = s.profiles.get(d.profile).map(|p| p.name.clone());
+        (d.url.clone(), d.private, d.profile, name)
+    };
+    let Some(store) = profiles::resolve(app, profile) else {
+        tabs::notice(app, "The profile this was downloaded in is gone");
+        return;
+    };
+    let store = StoreKind { private, id: store };
+    if !native::retry_download(id, &url, store) {
+        let window = match (private, name) {
+            (true, _) => "a private tab".to_string(),
+            (false, name) => format!("a “{}” window", name.unwrap_or_default()),
+        };
+        tabs::notice(app, &format!("Open {window} to retry this download"));
     }
 }
 

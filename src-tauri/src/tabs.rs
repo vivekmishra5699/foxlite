@@ -63,6 +63,8 @@ struct UiState {
     splits: Vec<state::Split>,
     /// Tab groups (their chips; `Tab::group` says who is in which).
     groups: Vec<state::Group>,
+    /// The window's profile, for its badge — only when there are several.
+    profile: Option<crate::profiles::ProfileView>,
 }
 
 /// Settings + bookmarks pushed to the chrome UI (drives theme, the ★ and
@@ -109,6 +111,7 @@ pub fn emit_current(app: &AppHandle) {
 
 /// Push each window's tab list to its chrome UI right now.
 pub fn emit_now(app: &AppHandle) {
+    let profiles = crate::profiles::views_if_several(app);
     let uis: Vec<(String, UiState)> = {
         let state = state::lock(app);
         state
@@ -127,6 +130,7 @@ pub fn emit_now(app: &AppHandle) {
                         active: w.active,
                         splits: w.splits.clone(),
                         groups: w.groups.clone(),
+                        profile: profiles.iter().find(|p| p.id == w.profile).cloned(),
                     },
                 )
             })
@@ -197,6 +201,7 @@ fn session_of(state: &state::BrowserState) -> Vec<SessionWindow> {
                 tabs,
                 active,
                 frame: w.frame,
+                profile: w.profile,
                 splits,
                 groups,
             }
@@ -334,6 +339,7 @@ fn register_tab_with(
     let mut state = state::lock(app);
     let id = state.allocate_id();
     let w = state.win_mut(win)?;
+    let profile = w.profile;
     let mut tab = new_tab_record(zoom, id, url, page, incognito);
     tab.opener = place.opener;
     if place.activate {
@@ -355,7 +361,7 @@ fn register_tab_with(
     // reopen, dropped link) is a visit too — `apply_url` only records URL
     // *changes*, so record the starting page here.
     if record {
-        store::lock(app).record_visit(&url_for_history, "");
+        store::lock(app).record_visit(profile, &url_for_history, "");
         store::touch(app, Dirty::History);
     }
     Some(id)
@@ -442,7 +448,7 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
     let Some((w, h)) = layout::window_size(&window) else {
         return false;
     };
-    let (pos, size, target, incognito, transparent, agent) = {
+    let (pos, size, target, incognito, transparent, agent, profile, store_id) = {
         let state = state::lock(app);
         let (Some(tab), Some(win)) = (state.tab(id), state.win(&win_label)) else {
             return false;
@@ -467,6 +473,8 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
             tab.ephemeral(),
             is_frosted_page(&tab.url, &tab.page),
             agent.then(|| tab.url.clone()),
+            win.profile,
+            win.store_id,
         )
     };
     let (devtools, user_agent, reduce_transparency) = {
@@ -513,14 +521,16 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
                 return NewWindowResponse::Deny;
             }
             if features.size().is_some() && matches!(url.scheme(), "http" | "https" | "about") {
-                return match open_popup(&nw_app, &url, features, incognito, id) {
+                return match open_popup(&nw_app, &url, features, incognito, id, profile) {
                     Some(window) => NewWindowResponse::Create { window },
                     None => NewWindowResponse::Deny,
                 };
             }
             if matches!(url.scheme(), "http" | "https") {
                 // A private tab's pop-ups/links stay private.
-                defer_main(&nw_app, move |app| open_from_tab(app, id, url, incognito));
+                defer_main(&nw_app, move |app| {
+                    open_from_tab(app, id, url, incognito, profile)
+                });
             }
             NewWindowResponse::Deny
         })
@@ -531,6 +541,11 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         .devtools(devtools);
     if incognito {
         builder = builder.incognito(true);
+    } else if let (Some(store), false) = (store_id, agent_tab) {
+        // The window's profile: its own cookies, logins and cache. (An agent
+        // allowed to use the owner's session gets the built-in profile's,
+        // whatever window its tab is in — never another one's logins.)
+        builder = builder.data_store_identifier(store);
     }
     if transparent {
         // Frosted internal page: same translucent under-page tint as the chrome
@@ -844,8 +859,9 @@ pub fn open_after(
 }
 
 /// A page asked for a new tab (`target="_blank"`, `window.open`): open it in
-/// front, in the same window as `opener`, right of it.
-fn open_from_tab(app: &AppHandle, opener: usize, url: Url, incognito: bool) {
+/// front, in the same window as `opener`, right of it (closed meanwhile: in
+/// a window of its `profile`).
+fn open_from_tab(app: &AppHandle, opener: usize, url: Url, incognito: bool, profile: u64) {
     let found = {
         let state = state::lock(app);
         state.windows.iter().find_map(|w| {
@@ -853,7 +869,10 @@ fn open_from_tab(app: &AppHandle, opener: usize, url: Url, incognito: bool) {
             Some((w.label.clone(), w.child_insert_index(opener)))
         })
     };
-    let (win, at) = found.unwrap_or_else(|| (focused_win(app), usize::MAX));
+    let fallback = || Some((crate::windows::window_for(app, profile)?, usize::MAX));
+    let Some((win, at)) = found.or_else(fallback) else {
+        return;
+    };
     let place = Placement {
         at: Some(at),
         opener: Some(opener),
@@ -916,12 +935,20 @@ pub fn open_home_in(app: &AppHandle, win: &str, incognito: bool) {
 }
 
 /// Open a new tab on a bundled internal page (e.g. settings.html, history.html).
-/// If that page is already open in a tab (in any window), switch to it.
+/// If that page is already open in a tab (in any window of the focused
+/// one's profile: the history page shows its window's), switch to it.
 pub fn open_internal(app: &AppHandle, page: &str) {
-    let existing = state::lock(app)
-        .all_tabs()
-        .find(|t| t.is_internal() && t.page == page && !t.incognito)
-        .map(|t| t.id);
+    let existing = {
+        let state = state::lock(app);
+        let profile = state.focused().map(|w| w.profile);
+        state
+            .windows
+            .iter()
+            .filter(|w| Some(w.profile) == profile)
+            .flat_map(|w| &w.tabs)
+            .find(|t| t.is_internal() && t.page == page && !t.incognito)
+            .map(|t| t.id)
+    };
     match existing {
         Some(id) => select_tab(app, id),
         None => {
@@ -1126,9 +1153,10 @@ fn apply_url(app: &AppHandle, id: usize, url: &str) -> bool {
     if !(internal || url.starts_with("http") || url.starts_with("file")) {
         return false;
     }
-    let mut visit: Option<String> = None;
+    let mut visit: Option<(u64, String)> = None;
     let changed = {
         let mut state = state::lock(app);
+        let profile = state.profile_of_tab(id);
         let Some(tab) = state.tab_mut(id) else {
             return false;
         };
@@ -1158,24 +1186,25 @@ fn apply_url(app: &AppHandle, id: usize, url: &str) -> bool {
             tab.url = url.to_string();
             tab.page.clear();
             if tab.owners() {
-                visit = Some(tab.url.clone());
+                visit = profile.map(|p| (p, tab.url.clone()));
             }
             true
         } else {
             false
         }
     };
-    if let Some(u) = visit {
-        store::lock(app).record_visit(&u, "");
+    if let Some((profile, u)) = visit {
+        store::lock(app).record_visit(profile, &u, "");
         store::touch(app, Dirty::History);
     }
     changed
 }
 
 fn on_title(app: &AppHandle, id: usize, title: String) {
-    let mut visit: Option<String> = None;
+    let mut visit: Option<(u64, String)> = None;
     {
         let mut state = state::lock(app);
+        let profile = state.profile_of_tab(id);
         let Some(tab) = state.tab_mut(id) else {
             return;
         };
@@ -1184,11 +1213,11 @@ fn on_title(app: &AppHandle, id: usize, title: String) {
         }
         tab.title = title.clone();
         if !tab.url.is_empty() && tab.owners() {
-            visit = Some(tab.url.clone());
+            visit = profile.map(|p| (p, tab.url.clone()));
         }
     }
-    if let Some(u) = visit {
-        if store::lock(app).set_title_for(&u, &title) {
+    if let Some((profile, u)) = visit {
+        if store::lock(app).set_title_for(profile, &u, &title) {
             store::touch(app, Dirty::History);
         }
     }
@@ -1351,12 +1380,16 @@ fn set_favicon(app: &AppHandle, id: usize, href: String) {
     let mut remember: Option<String> = None;
     let changed = {
         let mut state = state::lock(app);
+        // (An agent's tab never uses another profile's store than the
+        // built-in one; see `build_tab`.)
+        let other_store = state.profile_of_tab(id) != Some(crate::profiles::DEFAULT);
         match state.tab_mut(id) {
             // A private tab's remote icon would be fetched by the chrome —
-            // the normal session's data store (its cookies, its disk
-            // cache). Only an inline `data:` icon is shown; else the
-            // generic one.
-            Some(tab) if tab.ephemeral() && !is_data => false,
+            // the window's own data store (its cookies, its disk cache).
+            // Only an inline `data:` icon is shown; else the generic one.
+            Some(tab) if !is_data && (tab.ephemeral() || (tab.agent.is_some() && other_store)) => {
+                false
+            }
             Some(tab) if !tab.discarded && tab.favicon != href => {
                 tab.favicon = href.clone();
                 if tab.owners() {
@@ -1604,6 +1637,7 @@ fn open_popup(
     features: NewWindowFeatures,
     incognito: bool,
     opener: usize,
+    profile: u64,
 ) -> Option<tauri::WebviewWindow> {
     let label = format!(
         "{POPUP_PREFIX}{}",
@@ -1632,10 +1666,14 @@ fn open_popup(
         let finished = matches!(payload.event(), PageLoadEvent::Finished);
         crate::passwords::on_load(&load_app, &commit_label, finished);
     })
-    // Links a pop-up opens in turn become tabs in the main window.
+    // Links a pop-up opens in turn become tabs in a window of its profile.
     .on_new_window(move |url, _features| {
         if matches!(url.scheme(), "http" | "https") {
-            defer_main(&link_app, move |app| open_external_as(app, url, incognito));
+            defer_main(&link_app, move |app| {
+                if let Some(win) = crate::windows::window_for(app, profile) {
+                    open_url_in(app, &win, url, incognito);
+                }
+            });
         }
         NewWindowResponse::Deny
     });
@@ -1645,6 +1683,13 @@ fn open_popup(
     match builder.build() {
         Ok(window) => {
             crate::dbg_log!("opened pop-up {label} for {url}");
+            state::lock(app).popups.insert(
+                label.clone(),
+                state::Popup {
+                    profile,
+                    private: incognito,
+                },
+            );
             // Hooks that work per web view (HTTPS-first, permissions) know
             // it by its label from now on — before WebKit loads the request
             // into it. It keeps its opener's typed `http://` choices.
@@ -1661,6 +1706,7 @@ fn open_popup(
                     defer_main(&gone_app, move |app| {
                         crate::passwords::popup_closed(app, &label)
                     });
+                    state::lock(&gone_app).popups.remove(&gone);
                 }
             });
             Some(window)
@@ -1681,6 +1727,22 @@ pub fn close_focused_popup(app: &AppHandle) -> bool {
         }
     }
     false
+}
+
+/// Close the pop-ups opened from windows of `profile` (it is being deleted).
+pub fn close_popups_of(app: &AppHandle, profile: u64) {
+    let labels: Vec<String> = state::lock(app)
+        .popups
+        .iter()
+        .filter(|(_, p)| p.profile == profile)
+        .map(|(label, _)| label.clone())
+        .collect();
+    for label in labels {
+        if let Some(window) = app.get_webview_window(&label) {
+            native::abort_sheets(window.as_ref());
+            let _ = window.close();
+        }
+    }
 }
 
 /// A pop-up's page called `window.close()` — `ns_window` is the address of
@@ -2203,33 +2265,29 @@ pub fn open_link_elsewhere(app: &AppHandle, opener_label: &str, url: Url, privat
         crate::webapp::route_link(app, url.as_str());
         return;
     }
-    if private {
-        let win = state::lock(app)
-            .windows
-            .iter()
-            .find(|w| w.tabs.iter().any(|t| t.label() == opener_label))
-            .map(|w| w.label.clone())
-            .unwrap_or_else(|| focused_win(app));
-        open_new_with(
-            app,
-            &win,
-            url.to_string(),
-            String::new(),
-            true,
-            Placement::FRONT,
-        );
-    } else if let Some(win) = crate::windows::create_window(app, None) {
-        let incognito = state::lock(app)
-            .all_tabs()
-            .any(|t| t.label() == opener_label && t.incognito);
-        open_new_with(
-            app,
-            &win,
-            url.to_string(),
-            String::new(),
-            incognito,
-            Placement::FRONT,
-        );
+    // Where it was clicked: a tab's window, or a pop-up of a profile.
+    let (win, profile, was_private) = {
+        let state = state::lock(app);
+        let tab = state.windows.iter().find_map(|w| {
+            let t = w.tabs.iter().find(|t| t.label() == opener_label)?;
+            Some((Some(w.label.clone()), w.profile, t.incognito))
+        });
+        let popup = || {
+            let p = state.popups.get(opener_label)?;
+            Some((None, p.profile, p.private))
+        };
+        match tab.or_else(popup) {
+            Some(found) => found,
+            None => return, // closed meanwhile
+        }
+    };
+    let win = if private {
+        win.or_else(|| crate::windows::window_for(app, profile))
+    } else {
+        crate::windows::create_window_in(app, None, profile)
+    };
+    if let Some(win) = win {
+        open_url_in(app, &win, url, private || was_private);
     }
 }
 
@@ -2243,6 +2301,7 @@ pub fn close_tab_now(app: &AppHandle, id: usize) {
         let Some(w) = state.win_of_tab_mut(id) else {
             return;
         };
+        let profile = w.profile;
         let was_active = w.active_tab().is_some_and(|t| t.id == id);
         let tab = w.remove(id);
         let info = (
@@ -2253,7 +2312,7 @@ pub fn close_tab_now(app: &AppHandle, id: usize) {
             windows > 1,
         );
         tab.map(|tab| {
-            state.remember_closed(&tab);
+            state.remember_closed(&tab, profile);
             (tab.discarded, !tab.is_internal(), tab.ephemeral(), info)
         })
     };
@@ -2405,10 +2464,16 @@ pub fn toggle_muted(app: &AppHandle, id: usize) {
     emit_current(app);
 }
 
-/// Reopen the most recently closed tab (⌘⇧T) — back into its group when
-/// that group is still open in the focused window (at its end).
+/// Reopen the tab most recently closed in the focused window's profile
+/// (⌘⇧T) — back into its group when that group is still open in the focused
+/// window (at its end).
 pub fn reopen_closed(app: &AppHandle) {
-    let Some(closed) = state::lock(app).recently_closed.pop() else {
+    let closed = {
+        let mut state = state::lock(app);
+        let profile = state.focused().map(|w| w.profile);
+        profile.and_then(|p| state.take_closed(p))
+    };
+    let Some(closed) = closed else {
         return;
     };
     let last_of_group = closed.group.and_then(|g| {
@@ -2592,22 +2657,13 @@ pub fn set_user_agent_all(app: &AppHandle, ua: &str) {
     }
 }
 
-/// Wipe cookies, caches and storage of the shared (non-private) session. Any
-/// non-incognito webview shares the default data store — including the chrome
-/// UI's — so clearing through one clears it for all, even when every tab is
-/// private or asleep.
+/// Wipe cookies, caches and storage of the focused window's profile (never
+/// private tabs', nor another profile's). Its chrome UI uses the same data
+/// store as its tabs, so clearing through that clears it for all of them —
+/// even when every tab is private or asleep.
 pub fn clear_site_data(app: &AppHandle) {
-    let incognito: HashSet<String> = state::lock(app)
-        .all_tabs()
-        .filter(|t| t.ephemeral())
-        .map(Tab::label)
-        .collect();
-    let view = tab_webviews(app)
-        .into_iter()
-        .find(|v| !incognito.contains(v.label()))
-        .or_else(|| app.get_webview(state::MAIN_CHROME));
-    if let Some(v) = view {
-        let _ = v.clear_all_browsing_data();
+    if let Some(chrome) = app.get_webview(&focused_chrome_label(app)) {
+        let _ = chrome.clear_all_browsing_data();
     }
 }
 
@@ -2764,10 +2820,11 @@ pub fn zoom_active(app: &AppHandle, delta: f64, reset: bool) {
 /// tab in front (`viewer`)? Private tabs never show up for a normal tab or
 /// page — their titles and addresses stay in the private session — but a
 /// private tab is offered the other private tabs of its own window. Every
-/// normal tab is offered to everyone. (The strip and the ⌃⇥ switcher show
-/// a window's tabs as they are.) Args: (private, window) of each.
-pub fn offers_tab(viewer: (bool, &str), tab: (bool, &str)) -> bool {
-    !tab.0 || (viewer.0 && viewer.1 == tab.1)
+/// normal tab is offered to everyone in its own profile, and no tab outside
+/// it. (The strip and the ⌃⇥ switcher show a window's tabs as they are.)
+/// Args: (private, profile, window) of each.
+pub fn offers_tab(viewer: (bool, u64, &str), tab: (bool, u64, &str)) -> bool {
+    viewer.1 == tab.1 && (!tab.0 || (viewer.0 && viewer.2 == tab.2))
 }
 
 /// Open tabs (any window, not the one in front) whose title or address
@@ -2796,6 +2853,7 @@ pub fn matching_tabs(
     let front = win.active_tab().map(|t| t.id);
     let viewer = (
         win.active_tab().is_some_and(|t| t.incognito),
+        win.profile,
         win.label.as_str(),
     );
     let offered: HashSet<usize> = state
@@ -2804,7 +2862,7 @@ pub fn matching_tabs(
         .flat_map(|w| {
             w.tabs
                 .iter()
-                .filter(move |t| offers_tab(viewer, (t.incognito, w.label.as_str())))
+                .filter(move |t| offers_tab(viewer, (t.incognito, w.profile, w.label.as_str())))
                 .map(|t| t.id)
         })
         .collect();
@@ -2996,14 +3054,24 @@ mod tests {
     #[test]
     fn private_tabs_stay_out_of_other_tabs_suggestions() {
         // Normal tabs are offered to everyone.
-        assert!(offers_tab((false, "main"), (false, "win-1")));
-        assert!(offers_tab((true, "main"), (false, "win-1")));
+        assert!(offers_tab((false, 0, "main"), (false, 0, "win-1")));
+        assert!(offers_tab((true, 0, "main"), (false, 0, "win-1")));
         // A private tab: never to a normal tab or page, in any window…
-        assert!(!offers_tab((false, "main"), (true, "main")));
-        assert!(!offers_tab((false, "win-1"), (true, "main")));
+        assert!(!offers_tab((false, 0, "main"), (true, 0, "main")));
+        assert!(!offers_tab((false, 0, "win-1"), (true, 0, "main")));
         // …but to a private tab of its own window.
-        assert!(offers_tab((true, "main"), (true, "main")));
-        assert!(!offers_tab((true, "win-1"), (true, "main")));
+        assert!(offers_tab((true, 0, "main"), (true, 0, "main")));
+        assert!(!offers_tab((true, 0, "win-1"), (true, 0, "main")));
+    }
+
+    #[test]
+    fn tabs_stay_out_of_other_profiles_suggestions() {
+        for private in [false, true] {
+            assert!(!offers_tab((private, 7, "win-1"), (false, 0, "main")));
+            assert!(!offers_tab((private, 0, "main"), (false, 7, "win-1")));
+            assert!(!offers_tab((private, 0, "main"), (true, 7, "win-1")));
+        }
+        assert!(offers_tab((false, 7, "win-1"), (false, 7, "win-2")));
     }
 
     #[test]

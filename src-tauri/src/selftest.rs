@@ -16,6 +16,8 @@ mod agent;
 /// `FOXLITE_SELFTEST=layouts`: the four layouts, revealing tucked-away
 /// chrome, full screen, the customised toolbar.
 mod layouts;
+/// `FOXLITE_SELFTEST=profiles`: two profiles kept apart, one deleted.
+mod profiles;
 /// `FOXLITE_SELFTEST=system`: links from other apps, shortcuts, translate,
 /// update check.
 mod system;
@@ -2167,7 +2169,7 @@ const DAILY_STEPS: &[Step] = &[
                 .filter(|e| e.ts + 3600 <= now)
                 .count();
             let again = old_before >= 4;
-            let r = crate::import::run(app, "chrome");
+            let r = crate::import::run(app, "chrome", crate::profiles::DEFAULT);
             check(
                 "import from Chrome",
                 r.bookmarks == 2
@@ -2178,7 +2180,7 @@ const DAILY_STEPS: &[Step] = &[
                     r.bookmarks, r.history, r.error
                 ),
             );
-            let r = crate::import::run(app, "firefox");
+            let r = crate::import::run(app, "firefox", crate::profiles::DEFAULT);
             check(
                 "import from Firefox",
                 r.bookmarks == 2
@@ -2189,7 +2191,7 @@ const DAILY_STEPS: &[Step] = &[
                     r.bookmarks, r.history, r.error
                 ),
             );
-            let r = crate::import::run(app, "safari");
+            let r = crate::import::run(app, "safari", crate::profiles::DEFAULT);
             crate::dbg_log!(
                 "selftest: safari import (expected to explain Full Disk Access): {:?}",
                 r.error
@@ -2205,7 +2207,7 @@ const DAILY_STEPS: &[Step] = &[
                 let e = s.history.last().cloned().unwrap_or_default();
                 (e.url, e.ts, s.history.len())
             };
-            crate::commands::delete_history_entry(app.clone(), url, ts);
+            crate::store::lock(app).remove_visit(crate::profiles::DEFAULT, &url, ts);
             let after = crate::store::lock(app).history.len();
             check(
                 "delete one history entry",
@@ -2223,7 +2225,7 @@ const DAILY_STEPS: &[Step] = &[
                 .iter()
                 .filter(|e| e.ts + 3600 < now)
                 .count();
-            let n = crate::commands::clear_history_range(app.clone(), "hour".into());
+            let n = crate::commands::clear_range(app, crate::profiles::DEFAULT, "hour");
             let left = crate::store::lock(app).history.len();
             check(
                 "clear the last hour (imported old history stays)",
@@ -2307,6 +2309,7 @@ enum Mode {
     Daily,
     Frame,
     Tabs2,
+    Profiles,
     System,
     ColdLink,
     Layouts,
@@ -2326,6 +2329,7 @@ const MODES: &[(&str, Mode)] = &[
     ("daily", Mode::Daily),
     ("frame", Mode::Frame),
     ("tabs2", Mode::Tabs2),
+    ("profiles", Mode::Profiles),
     ("system", Mode::System),
     ("coldlink", Mode::ColdLink),
     ("layouts", Mode::Layouts),
@@ -2511,6 +2515,7 @@ fn needs_fresh_start(mode: Mode) -> bool {
             | Mode::Devtools
             | Mode::Daily
             | Mode::Tabs2
+            | Mode::Profiles
             | Mode::System
             | Mode::Layouts
             | Mode::Agent
@@ -2564,6 +2569,7 @@ pub fn maybe_start(app: &AppHandle) {
         Mode::Daily => DAILY_STEPS,
         Mode::Frame => FRAME_STEPS,
         Mode::Tabs2 => tabs2::STEPS,
+        Mode::Profiles => profiles::STEPS,
         Mode::System => system::STEPS,
         Mode::ColdLink => system::COLD_STEPS,
         Mode::Layouts => layouts::STEPS,

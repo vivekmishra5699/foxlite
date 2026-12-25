@@ -153,9 +153,20 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let install = bar_item(app, crate::webapp::MENU_INSTALL, install_text)?;
     install.set_enabled(install_enabled)?;
 
-    let file = SubmenuBuilder::new(app, "File")
+    let mut file = SubmenuBuilder::new(app, "File")
         .item(&bar_item(app, "new-tab", "New Tab")?)
-        .item(&bar_item(app, "new-window", "New Window")?)
+        .item(&bar_item(app, "new-window", "New Window")?);
+    // Only when there is a choice (`profiles.rs`).
+    let profiles = crate::profiles::views_if_several(app);
+    if !profiles.is_empty() {
+        let mut b = SubmenuBuilder::new(app, "New Window in Profile");
+        for p in &profiles {
+            let id = format!("profile-new-{}", p.id);
+            b = b.item(&swatch_item(app, &id, &literal(&p.name), &p.color, false)?);
+        }
+        file = file.item(&b.build()?);
+    }
+    let file = file
         .item(&bar_item(app, "new-incognito", "New Private Tab")?)
         .item(&bar_item(app, "reopen-tab", "Reopen Closed Tab")?)
         .separator()
@@ -394,6 +405,36 @@ fn build_web_app_popup(app: &AppHandle, name: &str) -> tauri::Result<Menu<tauri:
         .build()
 }
 
+/// `text` as a menu shows it: a single `&` would mark a shortcut letter and
+/// vanish.
+fn literal(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+/// The Profiles menu's items: every profile, the focused window's ticked.
+fn profile_items(app: &AppHandle) -> tauri::Result<Vec<CheckMenuItem<tauri::Wry>>> {
+    let current = crate::state::lock(app).focused().map(|w| w.profile);
+    let profiles = crate::store::lock(app).profiles.views();
+    profiles
+        .iter()
+        .map(|p| {
+            let id = format!("profile-go-{}", p.id);
+            check_item(app, &id, &literal(&p.name), current == Some(p.id), false)
+        })
+        .collect()
+}
+
+/// The toolbar badge's menu — the same as ☰ ▸ Profiles.
+pub fn build_profiles_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let mut b = MenuBuilder::new(app);
+    for i in profile_items(app)? {
+        b = b.item(&i);
+    }
+    b.separator()
+        .item(&item(app, "profile-manage", "Manage Profiles…", "")?)
+        .build()
+}
+
 /// Approximate rendered width of the ☰ popup (logical px) — used to
 /// right-align it under the button so it never spills past the window edge.
 /// (Tauri doesn't expose the NSMenu to measure it; the item set is fixed, so
@@ -433,16 +474,31 @@ pub fn build_popup(
     }
     // Layout ▸ the four layouts and their toggles.
     let layouts = add_layout_items(app, SubmenuBuilder::new(app, "Layout"), false)?.build()?;
+    // Profiles ▸ switch window, manage (`profiles.rs`).
+    let profiles = if crate::profiles::available() {
+        let mut p = SubmenuBuilder::new(app, "Profiles");
+        for i in profile_items(app)? {
+            p = p.item(&i);
+        }
+        let manage = item(app, "profile-manage", "Manage Profiles…", "")?;
+        Some(p.separator().item(&manage).build()?)
+    } else {
+        None
+    };
     // "Install Page as App…" — "Open in App" when this site is installed.
     crate::webapp::install::rescan_if_changed();
     let (install_text, install_enabled) = crate::webapp::install_item(app);
     let install = MenuItemBuilder::with_id(crate::webapp::MENU_INSTALL, install_text)
         .enabled(install_enabled)
         .build(app)?;
-    b.item(&item(app, "new-tab", "New Tab", "")?)
+    b = b
+        .item(&item(app, "new-tab", "New Tab", "")?)
         .item(&item(app, "new-incognito", "New Private Tab", "")?)
-        .item(&item(app, "reopen-tab", "Reopen Closed Tab", "")?)
-        .item(&PredefinedMenuItem::separator(app)?)
+        .item(&item(app, "reopen-tab", "Reopen Closed Tab", "")?);
+    if let Some(profiles) = &profiles {
+        b = b.item(profiles);
+    }
+    b.item(&PredefinedMenuItem::separator(app)?)
         .item(&install)
         .item(&PredefinedMenuItem::separator(app)?)
         .item(&item(app, "find", "Find in Page…", "")?)
@@ -1013,6 +1069,8 @@ pub fn handle(app: &AppHandle, id: &str) {
                     "toolbar-action",
                     item,
                 );
+            } else if other.starts_with("profile-") {
+                crate::profiles::handle_menu(app, other);
             } else if other.starts_with("site-") {
                 crate::sites::handle_menu(app, other);
             } else if other.starts_with("bm") {
