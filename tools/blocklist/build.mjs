@@ -19,7 +19,7 @@
 // Rules are grouped into categories the user can toggle separately:
 //   ads         EasyList
 //   privacy     EasyPrivacy, Peter Lowe's, NoCoin (cryptominers)
-//   security    URLhaus malware hosts, phishing hosts (+ uBO badware with --ubo)
+//   security    URLhaus malware and phishing hosts (+ uBO badware with --ubo)
 //   annoyances  EasyList Cookie List (cookie banners / consent pop-ups)
 //
 // Output format: line 1 = meta JSON (with `chunks: [{category, rules}]`);
@@ -57,8 +57,8 @@ const SOURCES = [
     home: "https://pgl.yoyo.org/adservers/", license: "McRae General Public License" },
   { category: "privacy", name: "NoCoin", url: "https://raw.githubusercontent.com/hoshsadiq/adblock-nocoin-list/master/nocoin.txt",
     home: "https://github.com/hoshsadiq/adblock-nocoin-list", license: "MIT" },
-  { category: "security", name: "URLhaus malware hosts", format: "hosts",
-    url: "https://urlhaus.abuse.ch/downloads/hostfile/", license: "CC0" },
+  // (abuse.ch's own host file needs a personal key since October 2026; the
+  // next list is made from the same data.)
   { category: "security", name: "Malicious URL Blocklist (URLhaus)", format: "hosts",
     url: "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter.txt", license: "CC0" },
   { category: "security", name: "Phishing URL Blocklist (OpenPhish/PhishTank)", format: "hosts",
@@ -580,6 +580,14 @@ application, not as part of its code.
 ${ubo}
 
 ${ICONS_NOTICE}
+## Reader
+
+\`src-tauri/src/reader/Readability.js\` and \`Readability-readerable.js\` are
+Mozilla's [Readability](https://github.com/mozilla/readability) (the
+\`@mozilla/readability\` package, 0.6.0), unchanged: Copyright (c) 2010 Arc90 Inc,
+licensed under the Apache License 2.0, the text of which is in
+[\`LICENSE\`](LICENSE).
+
 ## Dependencies
 
 Foxlite's Rust and JavaScript dependencies are permissively licensed

@@ -498,15 +498,23 @@ fn drop_pages(path: &Path) -> std::io::Result<()> {
 /// Does each category have about as many rules as it should (`embedded`:
 /// what this build ships with)? Returns the ones that don't.
 fn odd_categories(meta: &Meta, embedded: &Meta) -> Vec<&'static str> {
-    let fits = |n: usize, usual: usize| n * 100 >= usual * 60 && n <= usual * 4;
+    let within = |n: usize, usual: usize, floor: usize| n * 100 >= usual * floor && n <= usual * 4;
     let rules = |m: &Meta, c: &str| m.categories.get(c).map_or(0, |n| n.rules);
     // Without the exceptions sites break; they come from the big lists.
-    if !fits(meta.exceptions, embedded.exceptions) {
+    if !within(meta.exceptions, embedded.exceptions, 60) {
         return CATEGORIES.to_vec();
     }
     CATEGORIES
         .into_iter()
-        .filter(|c| !fits(rules(meta, c), rules(embedded, c)))
+        .filter(|c| {
+            // Malware and phishing hosts come and go by the ten thousand.
+            let floor = if *c == super::CATEGORY_SECURITY {
+                20
+            } else {
+                60
+            };
+            !within(rules(meta, c), rules(embedded, c), floor)
+        })
         .collect()
 }
 
@@ -1193,6 +1201,16 @@ mod tests {
     }
 
     #[test]
+    fn malware_hosts_may_halve_and_ads_may_not() {
+        let mut s = Setup::new("refresh-halves");
+        let half = |s: &mut Setup, which: usize| {
+            s.prepare(TODAY, |i| list(i, "v1", if i == which { 1 } else { 10 }))
+        };
+        assert!(half(&mut s, 0).is_err());
+        assert!(half(&mut s, 3).is_ok(), "11 of 20 security rules");
+    }
+
+    #[test]
     fn a_refresh_that_fails_changes_nothing() {
         let mut s = Setup::new("refresh-fails");
         // No copy to fall back on: the whole refresh is off.
@@ -1218,7 +1236,9 @@ mod tests {
         let done = s.prepare(TODAY, |i| list(i, "v1", 10)).unwrap();
         s.commit(&done, now());
         let done = s
-            .prepare(TODAY, |i| list(i, "v2", if i == 3 { 1 } else { 10 }))
+            .prepare(TODAY, |i| {
+                list(i, "v2", if matches!(i, 2 | 3) { 1 } else { 10 })
+            })
             .unwrap();
         assert!(done.meta.is_some());
         assert!(

@@ -87,13 +87,14 @@ const SETS = {
       minus: ["minus"],
       // Settings ▸ Agents & automation; the badge on an agent's tab.
       robot: ["robot", "robot-fill"],
-      // Settings ▸ Passwords; the reader.
+      // Settings ▸ Passwords and ▸ Profiles; the reader.
       key: ["key", "key-fill"],
       eye: ["eye"],
       "eye-off": ["eye-slash"],
       copy: ["copy-simple"],
       pencil: ["pencil-simple"],
       reader: ["article", "article-fill"],
+      users: ["users", "users-fill"],
     },
   },
   solar: {
@@ -159,6 +160,7 @@ const SETS = {
       copy: ["copy-linear"],
       pencil: ["pen-2-linear"],
       reader: ["document-text-linear", "document-text-bold"],
+      users: ["users-group-rounded-linear", "users-group-rounded-bold"],
     },
   },
   mingcute: {
@@ -224,6 +226,7 @@ const SETS = {
       copy: ["copy-2-line"],
       pencil: ["edit-2-line"],
       reader: ["document-line", "document-fill"],
+      users: ["group-line", "group-fill"],
     },
   },
   lucide: {
@@ -254,6 +257,7 @@ Object.assign(SETS.lucide.map, {
   copy: ["copy"],
   pencil: ["pencil"],
   reader: ["book-open-text"],
+  users: ["users"],
 });
 
 // Brand marks (Simple Icons). Key → slug; a key whose brand is not in Simple

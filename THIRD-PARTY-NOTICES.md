@@ -14,7 +14,7 @@ derivative work of those lists and stays subject to their licenses — the Apach
 License covers the converter (`tools/blocklist/build.mjs`), not the rules it
 produces.
 
-Generated 2026-08-20 · 183,584 rules.
+Generated 2026-12-25 · 172,225 rules.
 
 | List | Category | License | Source |
 | --- | --- | --- | --- |
@@ -22,7 +22,6 @@ Generated 2026-08-20 · 183,584 rules.
 | EasyPrivacy | privacy | CC BY-SA 3.0 / GPLv3 | [easylist.to](https://easylist.to/easylist/easyprivacy.txt) |
 | Peter Lowe's list | privacy | McRae General Public License | [pgl.yoyo.org](https://pgl.yoyo.org/adservers/) |
 | NoCoin | privacy | MIT | [github.com](https://github.com/hoshsadiq/adblock-nocoin-list) |
-| URLhaus malware hosts | security | CC0 | [urlhaus.abuse.ch](https://urlhaus.abuse.ch/downloads/hostfile/) |
 | Malicious URL Blocklist (URLhaus) | security | CC0 | [malware-filter.gitlab.io](https://malware-filter.gitlab.io/malware-filter/urlhaus-filter.txt) |
 | Phishing URL Blocklist (OpenPhish/PhishTank) | security | CC0 | [malware-filter.gitlab.io](https://malware-filter.gitlab.io/malware-filter/phishing-filter.txt) |
 | EasyList Cookie List | annoyances | CC BY-SA 3.0 / GPLv3 | [secure.fanboy.co.nz](https://secure.fanboy.co.nz/fanboy-cookiemonster.txt) |
@@ -181,6 +180,14 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
+
+## Reader
+
+`src-tauri/src/reader/Readability.js` and `Readability-readerable.js` are
+Mozilla's [Readability](https://github.com/mozilla/readability) (the
+`@mozilla/readability` package, 0.6.0), unchanged: Copyright (c) 2010 Arc90 Inc,
+licensed under the Apache License 2.0, the text of which is in
+[`LICENSE`](LICENSE).
 
 ## Dependencies
 
