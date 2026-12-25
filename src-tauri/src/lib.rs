@@ -151,7 +151,7 @@ pub fn run() {
             passwords::commands::passwords_copy,
             passwords::commands::passwords_add,
             passwords::commands::passwords_edit,
-            passwords::commands::passwords_confirm,
+            passwords::commands::passwords_ask_first,
             passwords::commands::passwords_restore,
             passwords::commands::passwords_delete,
             passwords::commands::passwords_delete_all,

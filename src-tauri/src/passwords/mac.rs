@@ -12,7 +12,7 @@ use objc2_foundation::{ns_string, NSError, NSString};
 use zeroize::Zeroizing;
 
 use super::generate;
-use super::vault::Key;
+use super::vault::{Key, KeyError, KeyId};
 
 #[link(name = "Security", kind = "framework")]
 extern "C" {
@@ -39,32 +39,25 @@ const SERVICE: &str = if cfg!(debug_assertions) {
 };
 
 const NOT_FOUND: i32 = -25300; // errSecItemNotFound
-const DUPLICATE: i32 = -25299; // errSecDuplicateItem
 
-/// Why there is no key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeyError {
-    /// The Keychain has none.
-    Missing,
-    /// The owner said no, or the Keychain is locked (OSStatus).
-    Refused(i32),
-}
-
-unsafe fn item() -> Retained<AnyObject> {
+/// The item of key `id`: its account is the id in hex.
+unsafe fn item(id: &KeyId) -> Retained<AnyObject> {
     let d: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
     let service = NSString::from_str(SERVICE);
     let _: () = msg_send![&*d, setObject: kSecClassGenericPassword, forKey: kSecClass];
     let _: () = msg_send![&*d, setObject: &*service, forKey: kSecAttrService];
-    let _: () = msg_send![&*d, setObject: ns_string!("Foxlite"), forKey: kSecAttrAccount];
+    let account: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let account = NSString::from_str(&account);
+    let _: () = msg_send![&*d, setObject: &*account, forKey: kSecAttrAccount];
     d
 }
 
-/// Read the key. macOS may ask the owner first (after an update of an app
+/// Read key `id`. macOS may ask the owner first (after an update of an app
 /// without a Developer ID signature) and this waits for the answer — call
 /// it off the main thread.
-pub fn read_key() -> Result<Key, KeyError> {
+pub fn read_key(id: &KeyId) -> Result<Key, KeyError> {
     unsafe {
-        let query = item();
+        let query = item(id);
         let yes: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: true];
         let _: () = msg_send![&*query, setObject: &*yes, forKey: kSecReturnData];
         let mut out: *mut AnyObject = std::ptr::null_mut();
@@ -88,16 +81,13 @@ pub fn read_key() -> Result<Key, KeyError> {
     }
 }
 
-/// The key, made on first use. An existing one is never replaced.
-pub fn read_or_make_key() -> Result<Key, KeyError> {
-    match read_key() {
-        Err(KeyError::Missing) => {}
-        other => return other,
-    }
+/// Make a key and keep it as `id`, readable without a question by this app
+/// only. One that is there already is an error, not an answer.
+pub fn make_key(id: &KeyId) -> Result<Key, KeyError> {
     let mut key: Key = Zeroizing::new([0; 32]);
     generate::random(&mut *key).map_err(|_| KeyError::Refused(0))?;
     let status = unsafe {
-        let attrs = item();
+        let attrs = item(id);
         let data: Retained<AnyObject> = msg_send![
             class!(NSData),
             dataWithBytes: key.as_ptr().cast::<c_void>(),
@@ -112,7 +102,6 @@ pub fn read_or_make_key() -> Result<Key, KeyError> {
     };
     match status {
         0 => Ok(key),
-        DUPLICATE => read_key(), // another Foxlite was quicker
         status => Err(KeyError::Refused(status)),
     }
 }

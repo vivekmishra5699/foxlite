@@ -74,8 +74,8 @@ rest of the system, and the app itself is a ~5 MB binary.
   background tabs can't pop them); **"Leave this page?"** before closing or
   leaving a page with unsaved changes; the **link's address shows at the
   bottom-left** on hover; sign-in and payment pop-ups open as real pop-up
-  windows so `window.opener` and `window.close()` work; the page right-click
-  menu says "Open Link in New Tab" and adds "…in New Window" / "…in Private
+  windows so `window.opener` and `window.close()` work, with the site they show
+  first in the title bar; the page right-click menu says "Open Link in New Tab" and adds "…in New Window" / "…in Private
   Tab"; two-finger swipe back/forward, pinch to zoom.
 - **Find in page** — every match highlighted, "3 of 12", as you type; in
   split view it follows the focused pane.
@@ -98,14 +98,14 @@ rest of the system, and the app itself is a ~5 MB binary.
   encrypted with a key that lives in the macOS Keychain, and each belongs to
   its site: other subdomains, other ports and frames of other sites are never
   offered it (`www.` counts as the same site), and a login saved on `https`
-  never goes to `http`. Settings ▸ Passwords: search, show, copy (it leaves
+  is never offered on an `http` page. Settings ▸ Passwords: search, show, copy (it leaves
   the clipboard after 90 seconds, and when you quit), edit, add, bring the
   password before the last change back, **import** a CSV from Chrome,
-  Edge, Brave, Safari, Firefox, 1Password or Bitwarden, and export. Showing,
-  copying and exporting ask for **Touch ID** or your Mac's password; filling
-  can too. A suggested password is saved before it is filled in, so it can't
-  get lost. Private tabs can fill but never save; agents and installed web apps
-  have no access; all profiles share one list.
+  Edge, Brave, Safari, Firefox, 1Password or Bitwarden, and export. Filling,
+  showing, copying and exporting ask for **Touch ID** or your Mac's password
+  (for filling you can switch that off). A suggested password is saved before
+  it is filled in, so it can't get lost. Private tabs can fill but never save;
+  agents and installed web apps have no access; all profiles share one list.
 - **Login prompts** — routers, staging sites and intranets that ask for a name
   and password through HTTP (Basic, Digest, NTLM) get a sheet that says which
   server asks and whether the password travels unencrypted. Cancel is heard:
@@ -653,8 +653,9 @@ mock control socket (`src-tauri/tests/agent_cli.rs`, with
 of who is listening); a release build ignores it.
 
 `cargo test --test webkit` drives the real WebKit hooks — per-site blocking,
-login prompts, what the address bar is told, the isolated world, filling and
-saving logins, the reader and the native panels — in web views that are never
+login prompts, what the address bar is told, who may open Foxlite's own pages,
+the isolated world, filling and saving logins and what a page can try against
+that, the reader and the native panels — in web views that are never
 put on screen, against a server on localhost, with a temporary store and a
 made-up key (never the Keychain). `FOXLITE_PROBE_SHOTS=<folder>` also draws the
 panels to pictures.
@@ -813,11 +814,23 @@ Guardrails (from the 2026-08 audit and since — please keep them):
   (`page_world`, `passwords/site.rs`), never from what the page says, and
   checked again by `page.js` right before it fills. The "Save password?"
   question and the list are AppKit views — never HTML in a page or in the
-  chrome.
+  chrome — and a page can time them to come up under a click: a click counts
+  only after a pause without one (`native_panel::Guard`). The list is for real
+  focus in a field one can see, in the window in front.
 - No password is logged, put in an event or sent to a page of ours, except
   the one the owner asked Settings to show (`passwords_show`); private tabs
   never save or remember; agents' tabs, web apps and the chrome have no
   `page_world` at all.
+- The owner gives Touch ID before a password is filled in. Only the sealed
+  file can say otherwise (`Contents::unasked`), never settings.json, which any
+  program or person at this Mac can edit. What gives away everything at once
+  (export, switching the question off) asks even if they just gave it. The
+  first step of a two-step login gets the name only.
+- A new vault file gets a new key under a new, random Keychain name
+  (`Vault::begin`); a key that was already there is never used for it.
+- Release builds keep the hardened runtime and get no entitlements
+  (`tauri.conf.json`): that is what keeps other programs from loading code
+  into Foxlite or reading its memory, passwords included.
 - The Keychain is touched only when there is something to read or save, and
   never on the main thread (macOS may ask the owner first). The vault file is
   written whole and swapped in; a file that can't be read is kept, never
@@ -829,7 +842,15 @@ Guardrails (from the 2026-08 audit and since — please keep them):
 - The address bar shows where the tab **is**. Where a page or a server's
   redirect is taking it shows only once that page is there; an address the
   owner asked for shows at once — so call `native::owner_goes` (or
-  `owner_reloads`) right before every load that is the owner's doing.
+  `owner_reloads`) right before every load that is the owner's doing. No page
+  is left out: one a site made up (`blob:`, `data:`, `about:`) shows as that
+  (`tabs::show_made_up`), never under the address that was there before. A
+  pop-up has no address bar, so its title starts with the host WebKit
+  committed (`url_util::popup_title`).
+- A login inside an address (`https://name:password@site`) is never shown or
+  written to disk: `url_util::without_login`.
+- A server's redirect never leads to one of Foxlite's own pages, whoever
+  started the load (`url_util::app_navigation_allowed`).
 - Scripts of ours in the owner's pages run in `page_world`'s isolated world
   only, and take what they read from a page as untrusted data.
 - `reader/Readability*.js` are Mozilla's files, unchanged; what they return is

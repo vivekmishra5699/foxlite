@@ -109,7 +109,7 @@ impl Refusals {
 /// A server's text, safe to show in a sentence of ours: one line, no
 /// invisible or direction-changing characters, not endless.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn tame(realm: &str) -> String {
+pub(crate) fn tame(realm: &str) -> String {
     let invisible = |c: char| {
         c.is_control()
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
@@ -178,6 +178,7 @@ mod imp {
     // NSModalResponse of the sheet
     const SIGN_IN: isize = 1000; // the first button
     const CANCEL: isize = 1001;
+    const USE_SAVED: isize = 1002;
     /// Ours: its tab isn't on screen any more.
     const PUT_AWAY: isize = 1999;
 
@@ -203,6 +204,8 @@ mod imp {
         /// the sheet was put away.
         user: String,
         pass: Option<Secret>,
+        /// There is a saved password for this, which needs Touch ID.
+        locked: bool,
         keep: bool,
         handlers: Vec<RcBlock<dyn Fn(isize, *mut AnyObject)>>,
         sheet: Sheet,
@@ -394,6 +397,7 @@ mod imp {
                 failed: failures > 0,
                 user,
                 pass: None,
+                locked: false,
                 keep,
                 handlers: vec![handler.clone()],
                 sheet: Sheet::Soon,
@@ -412,7 +416,7 @@ mod imp {
         {
             Some(site) => {
                 let realm = space.realm.clone();
-                let then = move |app: &AppHandle, found: Option<(String, Secret)>| {
+                let then = move |app: &AppHandle, found: Option<(String, Option<Secret>)>| {
                     // On the main thread, maybe still inside the callout.
                     crate::tabs::defer_main(app, move |_| ready(id, found));
                 };
@@ -427,14 +431,16 @@ mod imp {
         handler.call((USE_CREDENTIAL, std::ptr::null_mut()));
     }
 
-    /// Question `id` can be shown, when its tab is.
-    fn ready(id: u64, saved: Option<(String, Secret)>) {
+    /// Question `id` can be shown, when its tab is — with a `saved` login, or
+    /// just its name while the password needs Touch ID.
+    fn ready(id: u64, saved: Option<(String, Option<Secret>)>) {
         ASKED.with(|a| {
             if let Some(q) = a.borrow_mut().iter_mut().find(|q| q.id == id) {
                 q.sheet = Sheet::Waiting;
                 if let Some((user, pass)) = saved {
                     q.user = user;
-                    q.pass = Some(pass);
+                    q.locked = pass.is_none();
+                    q.pass = pass;
                 }
             }
         });
@@ -532,10 +538,25 @@ mod imp {
         f
     }
 
+    /// Nobody has read a sheet this soon: a page can time its question for
+    /// when the owner is about to press Return or click there.
+    pub(crate) unsafe fn not_at_once(button: Retained<AnyObject>) {
+        let _: () = msg_send![&*button, setEnabled: false];
+        let on = RcBlock::new(move |_: *mut AnyObject| {
+            let _: () = msg_send![&*button, setEnabled: true];
+        });
+        let _: *mut AnyObject = msg_send![
+            class!(NSTimer),
+            scheduledTimerWithTimeInterval: 0.5f64,
+            repeats: false,
+            block: &*on
+        ];
+    }
+
     unsafe fn show(id: u64, view: &WKWebView, window: &Retained<AnyObject>) {
         let private = is_private_view(view);
         let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
-        let Some((space, page, failed, user, pass, keep)) = ASKED.with(|a| {
+        let Some((space, page, failed, user, pass, locked, keep)) = ASKED.with(|a| {
             let mut a = a.borrow_mut();
             let q = a.iter_mut().find(|q| q.id == id)?;
             q.sheet = Sheet::Up {
@@ -548,6 +569,7 @@ mod imp {
                 q.failed,
                 q.user.clone(),
                 q.pass.take(),
+                q.locked,
                 q.keep,
             ))
         }) else {
@@ -556,8 +578,14 @@ mod imp {
         let (title, text) = wording(&space, &page, failed);
         let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str(&title)];
         let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(&text)];
-        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: ns_string!("Sign In")];
+        let sign_in: Retained<AnyObject> =
+            msg_send![&*alert, addButtonWithTitle: ns_string!("Sign In")];
+        not_at_once(sign_in);
         let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: ns_string!("Cancel")];
+        if locked {
+            let title = ns_string!("Use Saved Password…");
+            let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: title];
+        }
 
         let can_save = space.site().is_some()
             && app().is_some_and(|app| passwords::can_remember(&app, private));
@@ -605,7 +633,7 @@ mod imp {
             Zeroizing::new(s.map(|s| s.to_string()).unwrap_or_default())
         };
         let on_end = RcBlock::new(move |response: isize| {
-            let login = matches!(response, SIGN_IN | PUT_AWAY).then(|| {
+            let login = matches!(response, SIGN_IN | PUT_AWAY | USE_SAVED).then(|| {
                 let keep = remember.as_ref().is_some_and(|b| {
                     let state: isize = msg_send![&**b, state];
                     state == 1
@@ -615,6 +643,7 @@ mod imp {
             let _: () = msg_send![&*secret, setStringValue: ns_string!("")];
             match login {
                 Some(typed) if response == PUT_AWAY => put_back(id, typed),
+                Some(typed) if response == USE_SAVED => unlock(id, typed),
                 login => answer(id, login),
             }
         });
@@ -649,6 +678,28 @@ mod imp {
         if let Some(app) = app() {
             crate::tabs::defer_main(&app, |_| present());
         }
+    }
+
+    /// "Use Saved Password": Touch ID, then the sheet comes back with it —
+    /// or as it was.
+    fn unlock(id: u64, (user, pass, keep): (String, Secret, bool)) {
+        let space = ASKED.with(|a| {
+            let mut a = a.borrow_mut();
+            let q = a.iter_mut().find(|q| q.id == id)?;
+            q.sheet = Sheet::Soon;
+            (q.user, q.pass, q.keep) = (user, Some(pass), keep);
+            Some(q.space.clone())
+        });
+        let (Some(app), Some(space)) = (app(), space) else {
+            return;
+        };
+        let Some(site) = space.site() else {
+            return ready(id, None);
+        };
+        let then = move |app: &AppHandle, found: Option<(String, Option<Secret>)>| {
+            crate::tabs::defer_main(app, move |_| ready(id, found));
+        };
+        passwords::unlock_prompt(&app, site, space.realm, Box::new(then));
     }
 
     /// The sheet of question `id` closed: a login, or `None` = Cancel.

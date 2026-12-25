@@ -41,9 +41,14 @@ pub type Pick = Box<dyn Fn(usize)>;
 pub type Answered = Box<dyn FnOnce(Answer)>;
 
 /// Clicks this soon after the list or a question appeared weren't meant for
-/// it (a page can time either to land under the pointer).
+/// it (a page can time either to land under the pointer). One that comes too
+/// soon starts the wait again: fast clicking never gets through.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const TOO_SOON_MS: u128 = 350;
+const TOO_SOON_MS: u64 = 500;
+
+/// The same for one that appears right under the pointer.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const UNDER_POINTER_MS: u64 = 1200;
 
 const GAP: f64 = 4.0;
 
@@ -84,7 +89,8 @@ fn shorten(title: &str, keep: usize) -> String {
 mod imp {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
-    use std::time::Instant;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject};
@@ -94,18 +100,61 @@ mod imp {
     use objc2_web_kit::WKWebView;
     use tauri::Webview;
 
-    use super::{drop_at, shorten, Answer, Answered, Pick, Question, Row, TOO_SOON_MS};
+    use super::{
+        drop_at, shorten, Answer, Answered, Pick, Question, Row, TOO_SOON_MS, UNDER_POINTER_MS,
+    };
     use crate::native::with_view;
 
     const ROW: f64 = 28.0;
     const PAD: f64 = 6.0;
     const ASK_W: f64 = 330.0;
 
+    /// Is a click on a panel meant for it?
+    #[derive(Clone)]
+    struct Guard(Rc<Cell<(Instant, Duration)>>);
+
+    impl Guard {
+        fn new() -> Self {
+            let wait = Duration::from_millis(TOO_SOON_MS);
+            Guard(Rc::new(Cell::new((Instant::now(), wait))))
+        }
+
+        /// The panel `card` came on screen.
+        unsafe fn shown(&self, card: &AnyObject) {
+            let ms = if under_pointer(card) {
+                UNDER_POINTER_MS
+            } else {
+                TOO_SOON_MS
+            };
+            self.0.set((Instant::now(), Duration::from_millis(ms)));
+        }
+
+        fn lets_through(&self) -> bool {
+            let (since, wait) = self.0.get();
+            let ready = since.elapsed() >= wait;
+            if !ready {
+                self.0.set((Instant::now(), wait));
+            }
+            ready
+        }
+    }
+
+    unsafe fn under_pointer(card: &AnyObject) -> bool {
+        let window: Option<Retained<AnyObject>> = msg_send![card, window];
+        window.is_some_and(|window| {
+            let at: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+            let at: NSPoint = msg_send![&*window, convertPointFromScreen: at];
+            let none = std::ptr::null::<AnyObject>();
+            let at: NSPoint = msg_send![card, convertPoint: at, fromView: none];
+            let b: NSRect = msg_send![card, bounds];
+            (0.0..=b.size.width).contains(&at.x) && (0.0..=b.size.height).contains(&at.y)
+        })
+    }
+
     struct Panel {
         view: Retained<AnyObject>,
         page: objc2::rc::Weak<WKWebView>,
-        /// When it came on screen.
-        since: std::rc::Rc<Cell<Instant>>,
+        guard: Guard,
         /// Buttons hold their target weakly.
         _target: Retained<Target>,
     }
@@ -335,7 +384,7 @@ mod imp {
             let ready = LIST.with(|l| {
                 l.borrow()
                     .as_ref()
-                    .is_some_and(|l| l.panel.since.get().elapsed().as_millis() >= TOO_SOON_MS)
+                    .is_some_and(|l| l.panel.guard.lets_through())
             });
             if ready {
                 hide_list_soon();
@@ -347,13 +396,15 @@ mod imp {
         let (card, w, h) = list_card(rows, field[2], &target);
         let (x, y) = drop_at(field, (w, h), page_size(page));
         attach(page, &card, x, y);
+        let guard = Guard::new();
+        guard.shown(&card);
         LIST.with(|l| {
             *l.borrow_mut() = Some(List {
                 label,
                 panel: Panel {
                     view: card,
                     page: objc2::rc::Weak::new(page),
-                    since: std::rc::Rc::new(Cell::new(Instant::now())),
+                    guard,
                     _target: target,
                 },
             })
@@ -475,10 +526,10 @@ mod imp {
         let done = Cell::new(Some(done));
         let field: std::rc::Rc<Read> = std::rc::Rc::default();
         let (read, whose) = (field.clone(), label.clone());
-        let since = std::rc::Rc::new(Cell::new(Instant::now()));
-        let shown = since.clone();
+        let guard = Guard::new();
+        let meant = guard.clone();
         let Some(target) = target(Box::new(move |tag| {
-            if shown.get().elapsed().as_millis() < TOO_SOON_MS {
+            if !meant.lets_through() {
                 return;
             }
             let Some(done) = done.take() else { return };
@@ -504,23 +555,24 @@ mod imp {
         let panel = Panel {
             view: card,
             page: objc2::rc::Weak::new(page),
-            since,
+            guard,
             _target: target,
         };
         place_ask(&panel, page);
+        panel.guard.shown(&panel.view);
         ASKS.with(|a| a.borrow_mut().insert(label, panel));
     }
 
     unsafe fn place_ask(p: &Panel, page: &WKWebView) {
         let hidden: bool = msg_send![page, isHiddenOrHasHiddenAncestor];
         let was_hidden: bool = msg_send![&*p.view, isHidden];
-        if was_hidden && !hidden {
-            p.since.set(Instant::now());
-        }
         let _: () = msg_send![&*p.view, setHidden: hidden];
         if !hidden {
             let (w, _) = page_size(page);
             attach(page, &p.view, (w - ASK_W - 12.0).max(4.0), 10.0);
+            if was_hidden {
+                p.guard.shown(&p.view);
+            }
         }
     }
 

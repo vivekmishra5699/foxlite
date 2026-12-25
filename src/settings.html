@@ -639,10 +639,14 @@
             <div class="row">
               <div>
                 <div class="label">Ask for Touch ID before filling</div>
-                <div class="desc">Or your Mac's login password. Showing, copying and exporting passwords always asks.</div>
+                <div class="desc">
+                  Or your Mac's login password. Without it, anyone at your unlocked
+                  Mac can fill in a password and read it off the page. Showing,
+                  copying and exporting passwords always asks.
+                </div>
               </div>
               <div class="ctl">
-                <label class="switch"><input type="checkbox" id="pw-confirm" /><span class="slider"></span></label>
+                <label class="switch"><input type="checkbox" id="pw-confirm" checked disabled /><span class="slider"></span></label>
               </div>
             </div>
           </div>

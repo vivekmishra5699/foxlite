@@ -2,15 +2,20 @@
 //!
 //! `passwords.enc` in Foxlite's data folder is one sealed blob — sites and
 //! user names are as private as the passwords — under a random 256-bit key
-//! that only exists in the macOS Keychain (`native::storage_key`):
+//! that only exists in the macOS Keychain (`mac.rs`):
 //!
 //! ```text
-//! "FXPW" 0x01 | 24-byte nonce | XChaCha20-Poly1305(JSON) + tag
+//! "FXPW" 0x01 | 8-byte key id | 24-byte nonce | XChaCha20-Poly1305(JSON) + tag
 //! ```
 //!
 //! A new random nonce every time it is written; the header is authenticated
 //! too. A file that can't be opened (wrong key, damaged) is never
 //! overwritten: `open` fails and stays failed until the owner decides.
+//!
+//! The key id names the Keychain item. A new file always gets a new key
+//! under a new id (`begin`), never one that is already there: any program
+//! can put an item into the Keychain, wait for Foxlite to seal the owner's
+//! passwords with it, and read them.
 //!
 //! Two Foxlites can run at once (`open -n`, a copy on a disk image). Every
 //! change therefore takes its turn (a lock on `passwords.lock`), first reads
@@ -38,12 +43,27 @@ pub const FILE: &str = if cfg!(debug_assertions) {
     "passwords.enc"
 };
 const MAGIC: &[u8; 5] = b"FXPW\x01";
+const ID: usize = 8;
 const NONCE: usize = 24;
+/// What is in front of the sealed part.
+const HEAD: usize = MAGIC.len() + ID + NONCE;
 /// How long to wait for another Foxlite's turn to end.
 const TURN: Duration = Duration::from_secs(2);
 
 /// The key of the file (wiped from memory when dropped).
 pub type Key = Zeroizing<[u8; 32]>;
+
+/// Which Keychain item a file's key is in. Not a secret.
+pub type KeyId = [u8; ID];
+
+/// Why there is no key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyError {
+    /// The Keychain has none.
+    Missing,
+    /// The owner said no, or the Keychain is locked (OSStatus).
+    Refused(i32),
+}
 
 /// Text that is wiped from memory when dropped and never shows up in logs.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -151,14 +171,30 @@ struct Contents {
     /// The next login's id: one is never used twice.
     #[serde(default)]
     next: u64,
+    /// Fill in without asking for Touch ID first. Only the owner switches
+    /// that on (`commands::passwords_ask_first`), so it is kept in here and
+    /// not in settings.json, which anyone at this Mac could edit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unasked: bool,
 }
 
 /// Why the file couldn't be opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
-    /// The key isn't the one it was written with, or the file is damaged.
+    /// There is no key for it, or the file is damaged.
     Unreadable,
+    /// macOS didn't hand out the key (OSStatus).
+    Refused(i32),
     Io(String),
+}
+
+impl From<KeyError> for OpenError {
+    fn from(why: KeyError) -> OpenError {
+        match why {
+            KeyError::Missing => OpenError::Unreadable,
+            KeyError::Refused(status) => OpenError::Refused(status),
+        }
+    }
 }
 
 /// What saving a login would do.
@@ -178,7 +214,7 @@ pub enum Change {
 pub struct Vault {
     path: PathBuf,
     /// `None` until the first save when there is no file yet.
-    key: Option<Key>,
+    key: Option<(KeyId, Key)>,
     data: Contents,
     /// The start of the file `data` came from (its nonce tells every write
     /// from the last); `None` = there was no file.
@@ -191,38 +227,46 @@ impl std::fmt::Debug for Vault {
     }
 }
 
-fn seal(key: &Key, plain: &[u8]) -> Result<Vec<u8>, String> {
+fn seal(id: &KeyId, key: &Key, plain: &[u8]) -> Result<Vec<u8>, String> {
     let mut nonce = [0u8; NONCE];
     generate::random(&mut nonce)?;
-    let cipher = XChaCha20Poly1305::new((&**key).into());
-    let sealed = cipher
+    let mut head = Vec::with_capacity(HEAD);
+    head.extend_from_slice(MAGIC);
+    head.extend_from_slice(id);
+    let sealed = XChaCha20Poly1305::new((&**key).into())
         .encrypt(
             XNonce::from_slice(&nonce),
             Payload {
                 msg: plain,
-                aad: MAGIC,
+                aad: &head,
             },
         )
         .map_err(|_| "encryption failed".to_string())?;
-    let mut out = Vec::with_capacity(MAGIC.len() + NONCE + sealed.len());
-    out.extend_from_slice(MAGIC);
+    let mut out = head;
+    out.reserve_exact(NONCE + sealed.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&sealed);
     Ok(out)
 }
 
-fn unseal(key: &Key, bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+/// The id of the key a file (or its start) was sealed with.
+fn key_id(bytes: &[u8]) -> Option<KeyId> {
     let rest = bytes.strip_prefix(MAGIC.as_slice())?;
-    if rest.len() < NONCE {
+    rest.first_chunk::<ID>().copied()
+}
+
+fn unseal(key: &Key, bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    if bytes.len() < HEAD {
         return None;
     }
-    let (nonce, sealed) = rest.split_at(NONCE);
+    let (head, sealed) = bytes.split_at(HEAD);
+    let (head, nonce) = head.split_at(MAGIC.len() + ID);
     XChaCha20Poly1305::new((&**key).into())
         .decrypt(
             XNonce::from_slice(nonce),
             Payload {
                 msg: sealed,
-                aad: MAGIC,
+                aad: head,
             },
         )
         .ok()
@@ -255,7 +299,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// The part of a file that is different after every write.
 fn stamp_of(bytes: &[u8]) -> Vec<u8> {
-    bytes[..bytes.len().min(MAGIC.len() + NONCE)].to_vec()
+    bytes[..bytes.len().min(HEAD)].to_vec()
 }
 
 /// The stamp of the file at `path`; `None` = there is none.
@@ -266,8 +310,7 @@ fn stamp_at(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
         file => file?,
     };
     let mut start = Vec::new();
-    file.take((MAGIC.len() + NONCE) as u64)
-        .read_to_end(&mut start)?;
+    file.take(HEAD as u64).read_to_end(&mut start)?;
     Ok(Some(start))
 }
 
@@ -410,9 +453,14 @@ impl Vault {
         }
     }
 
-    /// Open the file at `path` with `key`.
-    pub fn open(path: PathBuf, key: Key) -> Result<Vault, OpenError> {
+    /// Open the file at `path` with the key `read` finds for it.
+    pub fn open(
+        path: PathBuf,
+        read: impl FnOnce(&KeyId) -> Result<Key, KeyError>,
+    ) -> Result<Vault, OpenError> {
         let bytes = fs::read(&path).map_err(|e| OpenError::Io(e.to_string()))?;
+        let id = key_id(&bytes).ok_or(OpenError::Unreadable)?;
+        let key = read(&id)?;
         let plain = unseal(&key, &bytes).ok_or(OpenError::Unreadable)?;
         let mut data: Contents =
             serde_json::from_slice(&plain).map_err(|_| OpenError::Unreadable)?;
@@ -421,18 +469,48 @@ impl Vault {
         data.next = data.next.max(highest + 1);
         Ok(Vault {
             path,
-            key: Some(key),
+            key: Some((id, key)),
             data,
             stamp: Some(stamp_of(&bytes)),
         })
+    }
+
+    /// The first save: an empty file, with a key `make` makes for it under
+    /// an id nobody has seen before — or the file another Foxlite has made
+    /// meanwhile.
+    pub fn begin(
+        path: PathBuf,
+        read: impl FnOnce(&KeyId) -> Result<Key, KeyError>,
+        make: impl FnOnce(&KeyId) -> Result<Key, KeyError>,
+    ) -> Result<Vault, OpenError> {
+        let _turn = take_turn(&path).map_err(OpenError::Io)?;
+        if stamp_at(&path)
+            .map_err(|e| OpenError::Io(e.to_string()))?
+            .is_some()
+        {
+            return Vault::open(path, read);
+        }
+        let mut id: KeyId = [0; ID];
+        generate::random(&mut id).map_err(OpenError::Io)?;
+        let key = make(&id)?;
+        let mut vault = Vault {
+            key: Some((id, key)),
+            ..Vault::empty(path)
+        };
+        vault.write().map_err(OpenError::Io)?;
+        Ok(vault)
     }
 
     pub fn has_key(&self) -> bool {
         self.key.is_some()
     }
 
-    pub fn set_key(&mut self, key: Key) {
-        self.key = Some(key);
+    /// Is there a file by now that needs another key than this one's?
+    /// (Another running Foxlite made it, or started over.)
+    pub fn outdated(&self) -> bool {
+        let there = stamp_at(&self.path).ok().flatten();
+        let there = there.and_then(|start| key_id(&start));
+        there.is_some_and(|id| self.key.as_ref().is_none_or(|(mine, _)| *mine != id))
     }
 
     /// Take over what another running Foxlite wrote since. Costs a look at
@@ -443,8 +521,9 @@ impl Vault {
         if now.is_none() || now == self.stamp {
             return Ok(());
         }
-        let key = self.key.clone().ok_or("the passwords key is missing")?;
-        let new = Vault::open(self.path.clone(), key)
+        let (mine, key) = self.key.clone().ok_or("the passwords key is missing")?;
+        let same = |id: &KeyId| (*id == mine).then_some(key).ok_or(KeyError::Missing);
+        let new = Vault::open(self.path.clone(), same)
             .map_err(|_| "another Foxlite changed them, and they can't be read now")?;
         self.data = new.data;
         self.stamp = new.stamp;
@@ -452,7 +531,7 @@ impl Vault {
     }
 
     fn write(&mut self) -> Result<(), String> {
-        let key = self.key.as_ref().ok_or("the passwords key is missing")?;
+        let (id, key) = self.key.as_ref().ok_or("the passwords key is missing")?;
         // Room for all of it at once: a buffer that grows leaves pieces of
         // the passwords behind in memory.
         let text = |l: &Login| {
@@ -464,7 +543,7 @@ impl Vault {
         let never: usize = self.data.never.iter().map(|o| 8 + 6 * o.len()).sum();
         let mut plain = Zeroizing::new(Vec::with_capacity(100 + logins + never));
         serde_json::to_writer(&mut *plain, &self.data).map_err(|e| e.to_string())?;
-        let sealed = seal(key, &plain)?;
+        let sealed = seal(id, key, &plain)?;
         write_private(&self.path, &sealed).map_err(|e| e.to_string())?;
         self.stamp = Some(stamp_of(&sealed));
         Ok(())
@@ -714,6 +793,18 @@ impl Vault {
         })
     }
 
+    /// Must the owner give Touch ID before a password is filled in?
+    pub fn asks_first(&self) -> bool {
+        !self.data.unasked
+    }
+
+    pub fn set_asks_first(&mut self, asks: bool) -> Result<(), String> {
+        self.change(|d| {
+            d.unasked = !asks;
+            Ok(())
+        })
+    }
+
     pub fn never(&self) -> &[String] {
         &self.data.never
     }
@@ -754,9 +845,17 @@ mod tests {
 
     fn vault(name: &str) -> (PathBuf, Vault) {
         let path = dir(name).join(FILE);
-        let mut v = Vault::empty(path.clone());
-        v.set_key(key(7));
+        let v = begin(&path);
         (path, v)
+    }
+
+    /// The first save in a Foxlite whose Keychain gives key 7.
+    fn begin(path: &Path) -> Vault {
+        Vault::begin(path.into(), |_| Ok(key(7)), |_| Ok(key(7))).unwrap()
+    }
+
+    fn open(path: &Path, n: u8) -> Result<Vault, OpenError> {
+        Vault::open(path.into(), |_| Ok(key(n)))
     }
 
     #[test]
@@ -779,7 +878,7 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        let v = Vault::open(path, key(7)).unwrap();
+        let v = open(&path, 7).unwrap();
         let found = v.for_page(&page);
         assert_eq!(found.len(), 1);
         assert_eq!(
@@ -796,8 +895,9 @@ mod tests {
         let one = fs::read(&path).unwrap();
         v.set_never("https://a.example", true).unwrap();
         let two = fs::read(&path).unwrap();
-        assert_ne!(one[5..29], two[5..29]);
-        assert_ne!(one[29..], two[29..]);
+        assert_eq!(one[..13], two[..13]);
+        assert_ne!(one[13..37], two[13..37]);
+        assert_ne!(one[37..], two[37..]);
     }
 
     #[test]
@@ -806,21 +906,73 @@ mod tests {
         v.save(&site("https://a.example"), None, "me", Secret::new("pw"), 1)
             .unwrap();
         let good = fs::read(&path).unwrap();
-        assert_eq!(
-            Vault::open(path.clone(), key(8)).unwrap_err(),
-            OpenError::Unreadable
-        );
-        for i in [0, 4, 5, 28, 29, good.len() - 1] {
+        assert_eq!(open(&path, 8).unwrap_err(), OpenError::Unreadable);
+        let none = Vault::open(path.clone(), |_| Err(KeyError::Missing));
+        assert_eq!(none.unwrap_err(), OpenError::Unreadable);
+        let no = Vault::open(path.clone(), |_| Err(KeyError::Refused(-128)));
+        assert_eq!(no.unwrap_err(), OpenError::Refused(-128));
+        for i in [0, 4, 5, 12, 13, 36, 37, good.len() - 1] {
             let mut bad = good.clone();
             bad[i] ^= 1;
             fs::write(&path, &bad).unwrap();
-            assert!(Vault::open(path.clone(), key(7)).is_err(), "byte {i}");
+            assert!(open(&path, 7).is_err(), "byte {i}");
             assert_eq!(fs::read(&path).unwrap(), bad, "opening never writes");
         }
-        for cut in [0, 3, 5, 20, 29, good.len() - 1] {
+        for cut in [0, 3, 5, 12, 13, 20, 37, good.len() - 1] {
             fs::write(&path, &good[..cut]).unwrap();
-            assert!(Vault::open(path.clone(), key(7)).is_err(), "cut at {cut}");
+            assert!(open(&path, 7).is_err(), "cut at {cut}");
         }
+    }
+
+    /// A program that puts its own key into the Keychain first, or in place
+    /// of the real one, never gets a file it can read.
+    #[test]
+    fn a_new_file_never_takes_a_key_that_was_there() {
+        use std::cell::Cell;
+        let made = Cell::new([0; ID]);
+        let start = |path: &Path| {
+            let planted = |_: &KeyId| panic!("looked for a key to use");
+            let make = |id: &KeyId| {
+                assert_ne!(*id, [0; ID]);
+                assert_ne!(*id, made.replace(*id), "an id of its own");
+                Ok(key(7))
+            };
+            Vault::begin(path.into(), planted, make).unwrap()
+        };
+        let path = dir("planted").join(FILE);
+        let mut v = start(&path);
+        v.save(&site("https://a.example"), None, "me", Secret::new("pw"), 1)
+            .unwrap();
+        // The file asks for just that one, and says so if it is another.
+        let ask = |id: &KeyId| {
+            assert_eq!(*id, made.get());
+            Ok(key(9))
+        };
+        assert_eq!(
+            Vault::open(path.clone(), ask).unwrap_err(),
+            OpenError::Unreadable
+        );
+        // Starting over: another id, another key.
+        fs::rename(&path, path.with_extension("aside")).unwrap();
+        start(&path);
+        assert!(v.outdated() && v.catch_up().is_err());
+        assert!(v.set_never("https://a.example", true).is_err());
+        // The name can't be changed to another key's.
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[5..13].copy_from_slice(&[3; ID]);
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(open(&path, 7).unwrap_err(), OpenError::Unreadable);
+    }
+
+    #[test]
+    fn only_the_sealed_file_says_that_filling_need_not_ask() {
+        let (path, mut v) = vault("ask");
+        assert!(v.asks_first() && Vault::empty(path.clone()).asks_first());
+        v.set_asks_first(false).unwrap();
+        assert!(!open(&path, 7).unwrap().asks_first());
+        v.delete_all().unwrap();
+        v.set_asks_first(true).unwrap();
+        assert!(open(&path, 7).unwrap().asks_first());
     }
 
     #[test]
@@ -828,8 +980,11 @@ mod tests {
         let d = dir("readonly");
         // The "folder" is a file: writing must fail.
         fs::write(d.join("x"), b"").unwrap();
-        let mut v = Vault::empty(d.join("x").join(FILE));
-        v.set_key(key(1));
+        let begun = Vault::begin(d.join("x").join(FILE), |_| Ok(key(1)), |_| Ok(key(1)));
+        assert!(matches!(begun, Err(OpenError::Io(_))));
+        let mut v = begin(&d.join("y").join(FILE));
+        fs::remove_dir_all(d.join("y")).unwrap();
+        fs::write(d.join("y"), b"").unwrap();
         assert!(v
             .save(&site("https://a.example"), None, "me", Secret::new("pw"), 1)
             .is_err());
@@ -909,7 +1064,7 @@ mod tests {
         .unwrap()
         .rows;
         assert_eq!(v.import(rows, 3).unwrap(), (1, 2));
-        let v = Vault::open(path, key(7)).unwrap();
+        let v = open(&path, 7).unwrap();
         assert_eq!(v.logins().len(), 3);
         assert_eq!(v.get(a).unwrap().pass.show(), "10");
         assert_eq!(v.for_page(&site("https://c.example"))[0].pass.show(), "z");
@@ -920,10 +1075,11 @@ mod tests {
         let (path, mut a) = vault("two");
         let on = |n: usize| site(&format!("https://s{n}.example"));
         // B started when there was no file at all.
-        let mut b = Vault::empty(path.clone());
-        b.set_key(key(7));
+        let b = Vault::empty(path.clone());
+        assert!(b.outdated());
+        let mut b = Vault::begin(path.clone(), |_| Ok(key(7)), |_| panic!("there is one")).unwrap();
         let first = a.save(&on(0), None, "a", Secret::new("0"), 1).unwrap();
-        let mut c = Vault::open(path.clone(), key(7)).unwrap();
+        let mut c = open(&path, 7).unwrap();
         for n in 1..5 {
             a.save(&on(n), None, "a", Secret::new("pw"), 1).unwrap();
         }
@@ -931,7 +1087,7 @@ mod tests {
         c.used(first, &on(0), 5).unwrap();
         let from_b = b.save(&on(9), None, "b", Secret::new("9"), 2).unwrap();
         a.delete(first).unwrap();
-        let v = Vault::open(path.clone(), key(7)).unwrap();
+        let v = open(&path, 7).unwrap();
         assert_eq!(v.logins().len(), 5);
         assert!(v.get(first).is_none() && v.get(from_b).is_some());
         // Looking is enough to catch up, too.
@@ -951,8 +1107,9 @@ mod tests {
                 });
             }
         });
-        let v = Vault::open(path.clone(), key(7)).unwrap();
+        let v = open(&path, 7).unwrap();
         assert_eq!(v.logins().len(), 5 + 45);
+        assert!(!a.outdated() && !b.outdated() && !c.outdated());
         // One that can't be read any more is left alone.
         fs::write(&path, b"FXPW\x01 something else entirely, long enough").unwrap();
         let there = fs::read(&path).unwrap();
@@ -989,7 +1146,7 @@ mod tests {
         // Saving the same again doesn't push the good one out.
         v.save(&page, None, "me", Secret::new("typo"), 3).unwrap();
         v.edit(id, "me too", None, 4).unwrap();
-        let mut v = Vault::open(path, key(7)).unwrap();
+        let mut v = open(&path, 7).unwrap();
         assert_eq!(v.get(id).unwrap().old.as_ref().unwrap().until, 2);
         v.restore(id, 5).unwrap();
         assert_eq!(v.get(id).unwrap().pass.show(), "good");
@@ -1064,7 +1221,7 @@ mod tests {
         assert_eq!(v.import(same, 5).unwrap(), (0, 0));
         v.delete_all().unwrap();
         assert_eq!(v.import(all, 6).unwrap(), (4, 0));
-        assert_eq!(Vault::open(path, key(7)).unwrap().logins().len(), 4);
+        assert_eq!(open(&path, 7).unwrap().logins().len(), 4);
     }
 
     #[test]
@@ -1076,8 +1233,9 @@ mod tests {
             )
         };
         let json = format!(r#"{{"logins":[{},{}],"never":[]}}"#, login(3), login(8));
-        fs::write(&path, seal(&key(7), json.as_bytes()).unwrap()).unwrap();
-        let mut v = Vault::open(path, key(7)).unwrap();
+        fs::write(&path, seal(&[1; ID], &key(7), json.as_bytes()).unwrap()).unwrap();
+        let mut v = open(&path, 7).unwrap();
+        assert!(v.asks_first());
         v.delete(8).unwrap();
         let page = site("https://b.example");
         assert_eq!(v.save(&page, None, "me", Secret::new("x"), 2), Ok(9));

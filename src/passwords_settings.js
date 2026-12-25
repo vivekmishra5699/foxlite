@@ -14,7 +14,6 @@ const $ = (id) => document.getElementById(id);
 const TOGGLES = [
   ["pw-offer", "offer_passwords"],
   ["pw-fill", "fill_passwords"],
-  ["pw-confirm", "confirm_fill"],
 ];
 
 /// Rows built at once (an import can bring thousands).
@@ -67,26 +66,31 @@ export function initPasswordsSettings({ get, save, toast }) {
   const render = () => {
     const s = get();
     for (const [id, field] of TOGGLES) $(id).checked = !!s[field];
-    $("pw-confirm").disabled = !s.fill_passwords;
   };
   for (const [id, field] of TOGGLES) {
-    $(id).addEventListener("change", async (e) => {
-      const on = e.target.checked;
-      if (field === "confirm_fill" && !on) {
-        // Whoever switches the question off has to answer it first.
-        try {
-          await invoke("passwords_confirm");
-        } catch (err) {
-          render();
-          return failed(err);
-        }
-      }
-      get()[field] = on;
+    $(id).addEventListener("change", (e) => {
+      get()[field] = e.target.checked;
       save();
       render();
     });
   }
   render();
+
+  /// "Ask for Touch ID" isn't one of the settings: it is kept with the
+  /// passwords, encrypted, and whoever switches it off has to answer it first.
+  let asksFirst = true;
+  const confirms = $("pw-confirm");
+  confirms.addEventListener("change", async () => {
+    confirms.disabled = true;
+    try {
+      await invoke("passwords_ask_first", { on: confirms.checked });
+      asksFirst = confirms.checked;
+    } catch (e) {
+      failed(e);
+    }
+    confirms.checked = asksFirst;
+    confirms.disabled = false;
+  });
 
   // ---- one login -----------------------------------------------------------
 
@@ -316,12 +320,15 @@ export function initPasswordsSettings({ get, save, toast }) {
     if (mine !== run) return; // a newer answer is on its way
     if (got) {
       logins = got.logins;
+      asksFirst = got.asks_first;
       drawNever(got.never);
       draw();
     } else {
       drawLocked(why);
     }
     const open = !!got;
+    confirms.checked = asksFirst;
+    confirms.disabled = !open;
     $("pw-find").hidden = !open || logins.length < 6;
     $("pw-add").disabled = $("pw-import").disabled = !open;
     $("pw-export").disabled = $("pw-delete-all").disabled = !logins.length;

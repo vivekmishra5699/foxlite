@@ -183,7 +183,7 @@ fn started(app: &AppHandle, id: u64, url: String, path: String, origin: StoreKin
         } else {
             s.downloads.push(DownloadRecord {
                 id,
-                url,
+                url: crate::url_util::without_login(&url).into_owned(),
                 name: name.clone(),
                 path: path.clone(),
                 state: "active".into(),

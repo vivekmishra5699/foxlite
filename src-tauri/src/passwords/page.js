@@ -37,7 +37,7 @@
   const visible = (el) => {
     if (!el.isConnected) return false;
     const r = el.getBoundingClientRect();
-    return r.width > 4 && r.height > 4 && (!el.checkVisibility || el.checkVisibility({ visibilityProperty: true }));
+    return r.width > 4 && r.height > 4 && (!el.checkVisibility || el.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
   };
   const usable = (el) => !el.disabled && !el.readOnly && visible(el);
 
@@ -124,6 +124,7 @@
   let count = 0;
 
   function describe(el) {
+    if (!usable(el)) return null; // nobody is typing in it
     const form = read(el);
     if (!form) return null;
     field = { token: ++count, el, form };
@@ -163,8 +164,13 @@
   }
 
   let quiet = false;
-  addEventListener("focusin", (e) => { if (!quiet) offer(deepTarget(e)); }, true);
+  // (Only real focus: a page can make up the event.)
+  addEventListener("focusin", (e) => {
+    if (!quiet && e.isTrusted && document.hasFocus()) offer(deepTarget(e));
+  }, true);
   addEventListener("focusout", hide, true);
+  // The owner went to another window or app.
+  addEventListener("blur", (e) => { if (e.target === window) hide(); });
 
   // ---- noticing a login being sent ----------------------------------------
 
@@ -257,7 +263,7 @@
     request() {
       let el = document.activeElement;
       while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
-      if (!el || !(isSecret(el) || isText(el)) || !read(el)) {
+      if (!el || !(isSecret(el) || isText(el)) || !usable(el) || !read(el)) {
         el = Array.from(document.querySelectorAll("input")).find((i) => isSecret(i) && usable(i));
         const form = el && read(el);
         if (!form) return "";

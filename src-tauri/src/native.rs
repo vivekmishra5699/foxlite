@@ -1527,6 +1527,7 @@ mod imp {
             history,
             first_load,
             marked,
+            redirect: is_redirect(action),
         };
         let allowed = crate::url_util::app_navigation_allowed(&nav);
         if !allowed {
@@ -3219,25 +3220,30 @@ mod imp {
                 let wry = m.set_implementation(ours);
                 let _ = WRY_RESPONSE.set(std::mem::transmute::<Imp, ResponseImp>(wry));
             }
-            let method = nav.as_ref().and_then(|nav| {
-                nav.class()
-                    .instance_method(sel!(webView:decidePolicyForNavigationAction:decisionHandler:))
-            });
-            match method {
-                Some(m) => {
-                    let ours = std::mem::transmute::<PolicyImp, Imp>(decide_policy as PolicyImp);
-                    let wry = m.set_implementation(ours);
-                    let _ = WRY_POLICY.set(std::mem::transmute::<Imp, PolicyImp>(wry));
-                    crate::dbg_log!(
-                        "page hooks: link-click policy installed on {}",
-                        nav.as_ref()
-                            .map(|n| n.class().name().to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    );
-                }
-                None => crate::dbg_log!("page hooks: no navigation-policy method to wrap"),
+            match nav.as_ref().map(|nav| nav.class()) {
+                Some(class) if guard_navigations(class) => crate::dbg_log!(
+                    "page hooks: link-click policy installed on {}",
+                    class.name().to_string_lossy()
+                ),
+                _ => crate::dbg_log!("page hooks: no navigation-policy method to wrap"),
             }
         });
+    }
+
+    /// Put `decide_policy` in front of the navigation policy of `class`,
+    /// once. (Also `webkit_probe`'s, for its stand-in for wry's delegate.)
+    ///
+    /// # Safety
+    /// `class` is a live navigation delegate's; nothing was wrapped yet.
+    pub(crate) unsafe fn guard_navigations(class: &AnyClass) -> bool {
+        let method = sel!(webView:decidePolicyForNavigationAction:decisionHandler:);
+        let Some(m) = class.instance_method(method) else {
+            return false;
+        };
+        let ours = std::mem::transmute::<PolicyImp, Imp>(decide_policy as PolicyImp);
+        let wry = m.set_implementation(ours);
+        let _ = WRY_POLICY.set(std::mem::transmute::<Imp, PolicyImp>(wry));
+        true
     }
 
     type OpenPanelImp = unsafe extern "C-unwind" fn(

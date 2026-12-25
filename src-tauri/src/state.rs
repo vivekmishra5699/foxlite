@@ -445,8 +445,11 @@ impl BrowserState {
         if !tab.owners() {
             return;
         }
+        let Some(url) = crate::url_util::lasting(&tab.url) else {
+            return;
+        };
         self.recently_closed.push(ClosedTab {
-            url: tab.url.clone(),
+            url,
             page: tab.page.clone(),
             group: tab.group,
             profile,

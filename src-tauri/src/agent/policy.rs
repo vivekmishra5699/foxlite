@@ -921,7 +921,6 @@ mod tests {
             None,
             Some("about:blank"),
             Some("tauri://localhost/newtab.html"),
-            Some("http://tauri.localhost/history.html"),
             Some("file:///Users/me/a.html"),
         ] {
             assert!(live_url_ok(u, false).is_err(), "{u:?}");

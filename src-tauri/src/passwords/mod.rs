@@ -14,6 +14,8 @@
 //!   Foxlite's own list, and only into the origin it belongs to — decided
 //!   here from what WebKit says the frame's origin is, checked again by the
 //!   script right before it fills;
+//! - the owner gives Touch ID (or the login password) for it first, unless
+//!   they switched that off — which only the encrypted file can say;
 //! - a private tab can fill, but never saves or remembers anything;
 //! - agents' tabs, installed web apps and the chrome never see any of it;
 //! - no password is logged, put in an event, or sent to a page of ours
@@ -45,9 +47,8 @@ use zeroize::Zeroizing;
 use crate::native_panel::{self as panel, Answer, Question, Row};
 use crate::page_world::{self, FromPage};
 use crate::{state, store, tabs};
-use mac::KeyError;
 use site::Site;
-use vault::{Change, OpenError, Secret, Vault};
+use vault::{Change, Key, KeyError, KeyId, OpenError, Secret, Vault};
 
 /// The login script. Empty (nothing injected) while both passwords settings
 /// are off.
@@ -116,14 +117,35 @@ fn file(app: &AppHandle) -> Option<PathBuf> {
     store::data_dir(app).map(|d| d.join(vault::FILE))
 }
 
+impl From<OpenError> for Locked {
+    fn from(why: OpenError) -> Locked {
+        match why {
+            OpenError::Unreadable => Locked::Unreadable,
+            OpenError::Refused(status) => {
+                crate::dbg_log!("passwords: no key (status {status})");
+                Locked::Refused
+            }
+            OpenError::Io(e) => Locked::Disk(e),
+        }
+    }
+}
+
 /// Self-tests must not touch the owner's Keychain.
 #[cfg(debug_assertions)]
-fn test_key() -> Option<vault::Key> {
+fn test_key() -> Option<Key> {
     std::env::var_os("FOXLITE_SELFTEST").map(|_| Zeroizing::new([42; 32]))
 }
 #[cfg(not(debug_assertions))]
-fn test_key() -> Option<vault::Key> {
+fn test_key() -> Option<Key> {
     None
+}
+
+fn read_key(id: &KeyId) -> Result<Key, KeyError> {
+    test_key().map_or_else(|| mac::read_key(id), Ok)
+}
+
+fn make_key(id: &KeyId) -> Result<Key, KeyError> {
+    test_key().map_or_else(|| mac::make_key(id), Ok)
 }
 
 /// Run `then` once the vault is open — or known not to open. `ask`: the
@@ -137,9 +159,9 @@ fn open(app: &AppHandle, ask: bool, then: Then) {
                 waiting.push(then);
                 return;
             }
-            // Nothing was saved when it was opened, but another running
-            // Foxlite has made the file since: that needs the key.
-            State::Open(v) if !v.has_key() && file(app).is_some_and(|f| f.exists()) => None,
+            // Another running Foxlite has made the file since, or started
+            // over: that needs another key.
+            State::Open(v) if v.outdated() => None,
             State::Open(v) => {
                 // (Another running Foxlite may have saved something.)
                 if let Err(e) = v.catch_up() {
@@ -168,34 +190,30 @@ fn open(app: &AppHandle, ask: bool, then: Then) {
     *state_lock() = State::Opening(vec![then]);
     let app = app.clone();
     std::thread::spawn(move || {
-        let opened = match test_key().map_or_else(mac::read_key, Ok) {
-            Ok(key) => Vault::open(path, key).map_err(|e| match e {
-                OpenError::Unreadable => Locked::Unreadable,
-                OpenError::Io(e) => Locked::Disk(e),
-            }),
-            Err(KeyError::Missing) => Err(Locked::Unreadable),
-            Err(KeyError::Refused(status)) => {
-                crate::dbg_log!("passwords: no key (status {status})");
-                Err(Locked::Refused)
-            }
-        };
+        let opened = Vault::open(path, read_key).map_err(Locked::from);
         let inner = app.clone();
         let _ = app.run_on_main_thread(move || {
             let (now, result) = match opened {
                 Ok(v) => (State::Open(Box::new(v)), Ok(())),
                 Err(why) => (State::Locked(why.clone()), Err(why)),
             };
-            let before = std::mem::replace(&mut *state_lock(), now);
-            if let State::Opening(waiting) = before {
-                for then in waiting {
-                    then(&inner, result.clone());
-                }
+            let waiting = match &mut *state_lock() {
+                state @ State::Opening(_) => match std::mem::replace(state, now) {
+                    State::Opening(waiting) => waiting,
+                    _ => Vec::new(),
+                },
+                // `open_to_write` was quicker.
+                _ => Vec::new(),
+            };
+            for then in waiting {
+                then(&inner, result.clone());
             }
         });
     });
 }
 
-/// Like `open`, and with a key to write with: the first save makes one.
+/// Like `open`, and with a key to write with: the first save makes one, and
+/// the file with it.
 fn open_to_write(app: &AppHandle, then: Then) {
     open(
         app,
@@ -205,23 +223,30 @@ fn open_to_write(app: &AppHandle, then: Then) {
                 then(app, opened);
                 return;
             }
+            let Some(path) = file(app) else {
+                then(app, Err(Locked::Disk("no data folder".into())));
+                return;
+            };
             let app = app.clone();
             std::thread::spawn(move || {
-                let key = test_key().map_or_else(mac::read_or_make_key, Ok);
+                let begun = Vault::begin(path, read_key, make_key).map_err(Locked::from);
                 let inner = app.clone();
                 let _ = app.run_on_main_thread(move || {
-                    let result = match key {
-                        Ok(key) => {
-                            with(|v| {
-                                if !v.has_key() {
-                                    v.set_key(key)
-                                }
-                            });
-                            Ok(())
+                    let mut waiting = Vec::new();
+                    let result = begun.map(|new| {
+                        let mut state = state_lock();
+                        // (Unless somebody else was quicker, with the same file.)
+                        if !matches!(&*state, State::Open(v) if v.has_key()) {
+                            let new = State::Open(Box::new(new));
+                            if let State::Opening(w) = std::mem::replace(&mut *state, new) {
+                                waiting = w;
+                            }
                         }
-                        Err(_) => Err(Locked::Refused),
-                    };
+                    });
                     then(&inner, result);
+                    for then in waiting {
+                        then(&inner, Ok(()));
+                    }
                 });
             });
         }),
@@ -323,7 +348,6 @@ fn locked<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 struct Prefs {
     offer: bool,
     fill: bool,
-    confirm: bool,
 }
 
 fn prefs(app: &AppHandle) -> Prefs {
@@ -331,8 +355,12 @@ fn prefs(app: &AppHandle) -> Prefs {
     Prefs {
         offer: s.settings.offer_passwords,
         fill: s.settings.fill_passwords,
-        confirm: s.settings.confirm_fill,
     }
+}
+
+/// Must the owner give Touch ID before a password is filled in?
+fn asks_first() -> bool {
+    with(|v| v.asks_first()).unwrap_or(true)
 }
 
 /// The script the owner's pages get, for the settings as they are.
@@ -572,7 +600,8 @@ fn choose(app: &AppHandle, field: Field, choice: Choice) {
         Choice::Manage => crate::profiles::open_settings_at(app, "passwords"),
         Choice::New(pass) => fill_made(app, field, pass),
         Choice::Login(id) => {
-            if !prefs(app).confirm {
+            // (The first step of a two-step login gets no password.)
+            if field.kind == Kind::User || !asks_first() {
                 fill_login(app, field, id);
                 return;
             }
@@ -598,7 +627,10 @@ fn fill_login(app: &AppHandle, field: Field, id: u64) {
         v.for_page(&field.site)
             .into_iter()
             .find(|l| l.id == id)
-            .map(|l| (l.user.clone(), l.pass.clone()))
+            .map(|l| match field.kind {
+                Kind::User => (l.user.clone(), Secret::default()),
+                _ => (l.user.clone(), l.pass.clone()),
+            })
     });
     if let Some((user, pass)) = login.flatten() {
         fill(app, field, Filling::Saved(id), user, pass);
@@ -728,13 +760,7 @@ fn fill(app: &AppHandle, field: Field, what: Filling, user: String, pass: Secret
 /// Edit ▸ Fill Password: the same choice as a menu at the login field, for
 /// the keyboard — also when the lists are switched off.
 pub fn fill_from_menu(app: &AppHandle) {
-    let Some((label, private)) = ({
-        let state = state::lock(app);
-        state
-            .active_tab()
-            .filter(|t| t.agent.is_none() && !t.discarded)
-            .map(|t| (t.label(), t.incognito))
-    }) else {
+    let Some((label, private)) = tabs::front_page(app) else {
         return;
     };
     let Some(view) = app.get_webview(&label) else {
@@ -1000,15 +1026,14 @@ pub fn popup_closed(app: &AppHandle, label: &str) {
 
 // ---- browser login prompts (`http_auth`) ---------------------------------------------------
 
-/// Gets the saved user name and password, if there are any.
-pub type Found = Box<dyn FnOnce(&AppHandle, Option<(String, Secret)>) + Send>;
+/// Gets the saved user name and password, if there are any. No password =
+/// there is one, for Touch ID (`unlock_prompt`).
+pub type Found = Box<dyn FnOnce(&AppHandle, Option<(String, Option<Secret>)>) + Send>;
 
 /// The saved login for a browser prompt of `site` / `realm`, once the vault
-/// is open. Not while filling needs the owner's Touch ID: a prompt is
-/// answered by typing then.
+/// is open.
 pub fn for_prompt(app: &AppHandle, site: Site, realm: String, then: Found) {
-    let p = prefs(app);
-    if !p.fill || p.confirm || crate::webapp::active() {
+    if !prefs(app).fill || crate::webapp::active() {
         then(app, None);
         return;
     }
@@ -1017,10 +1042,35 @@ pub fn for_prompt(app: &AppHandle, site: Site, realm: String, then: Found) {
         false,
         Box::new(move |app, _| {
             let found = with(|v| {
+                let ask = v.asks_first();
                 v.for_realm(&site, &realm)
-                    .map(|l| (l.user.clone(), l.pass.clone()))
+                    .map(|l| (l.user.clone(), (!ask).then(|| l.pass.clone())))
             });
             then(app, found.flatten());
+        }),
+    );
+}
+
+/// The owner wants the saved login in a browser prompt: after Touch ID.
+/// `then` gets `None` when they didn't give it.
+pub fn unlock_prompt(app: &AppHandle, site: Site, realm: String, then: Found) {
+    let h = app.clone();
+    let reason = format!("fill in your password for {}", site.name());
+    let then = Mutex::new(Some(then));
+    mac::confirm_owner(
+        &reason,
+        Box::new(move |ok| {
+            let Some(then) = then.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return;
+            };
+            let (inner, site, realm) = (h.clone(), site.clone(), realm.clone());
+            let _ = h.run_on_main_thread(move || {
+                let found = with(|v| {
+                    v.for_realm(&site, &realm)
+                        .map(|l| (l.user.clone(), Some(l.pass.clone())))
+                });
+                then(&inner, found.flatten().filter(|_| ok));
+            });
         }),
     );
 }
@@ -1094,11 +1144,7 @@ mod tests {
 
     #[test]
     fn the_script_is_only_there_while_it_is_needed() {
-        let p = |offer, fill| Prefs {
-            offer,
-            fill,
-            confirm: false,
-        };
+        let p = |offer, fill| Prefs { offer, fill };
         assert!(script(p(false, false)).is_empty());
         assert!(!script(p(true, false)).is_empty());
         assert!(!script(p(false, true)).is_empty());

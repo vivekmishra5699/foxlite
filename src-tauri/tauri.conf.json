@@ -28,6 +28,7 @@
     ],
     "macOS": {
       "signingIdentity": "-",
+      "hardenedRuntime": true,
       "minimumSystemVersion": "12.0"
     },
     "copyright": "Copyright 2026 Vivek Mishra. Licensed under the Apache License 2.0.",

@@ -2,9 +2,10 @@
 //! directly; anything else becomes a web search with the chosen engine.
 //! Also: internal-page detection (is this URL one of our bundled pages?).
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 
-use url::Url;
+use url::{Origin, Url};
 
 /// Internal home/new-tab page (bundled, loaded via `WebviewUrl::App`).
 pub const NEW_TAB_PAGE: &str = "newtab.html";
@@ -179,26 +180,109 @@ pub struct AppNav {
     /// Foxlite itself is loading one of its pages in this tab
     /// (`native::expect_app_load`: Home, a bookmark of a page of ours).
     pub marked: bool,
+    /// A server's redirect led here, whoever started the load.
+    pub redirect: bool,
 }
 
 /// May it go ahead? Only when Foxlite did it — never because a web page
 /// asked (a link, `location = …`, a form, a meta refresh, a redirect, an
 /// `<iframe>`): a web page must not be able to put one of Foxlite's pages,
-/// with their access to the app, in its tab or inside itself.
+/// with their access to the app, in its tab or inside itself. A redirect is
+/// always a server's doing: a new tab, a reload and a link on one of our
+/// pages can all end in one.
 pub fn app_navigation_allowed(n: &AppNav) -> bool {
-    n.from_app_page || n.history || n.first_load || n.marked
+    !n.redirect && (n.from_app_page || n.history || n.first_load || n.marked)
 }
 
-/// Path component of `url` if (and only if) it is on the app origin.
+/// Path component of `url` if (and only if) it is on the app origin. Each
+/// system has its own; elsewhere `tauri.localhost` is a web address like any
+/// other (whatever listens on this Mac's port 80).
 fn app_path(url: &str) -> Option<String> {
     let u = Url::parse(url).ok()?;
-    let local = matches!(
-        (u.scheme(), u.host_str()),
-        ("tauri", Some("localhost"))
-            | ("http", Some("tauri.localhost"))
-            | ("https", Some("tauri.localhost"))
-    );
+    let local = match (u.scheme(), u.host_str()) {
+        ("tauri", Some("localhost")) => !cfg!(windows),
+        ("http" | "https", Some("tauri.localhost")) => cfg!(windows),
+        _ => false,
+    };
     local.then(|| u.path().to_string())
+}
+
+/// A page that a site made up in the tab (`blob:`, `data:`, a blank one it
+/// wrote into) rather than one that came from an address.
+pub fn made_up(url: &str) -> bool {
+    !(url.starts_with("http:")
+        || url.starts_with("https:")
+        || url.starts_with("file:")
+        || is_internal(url))
+}
+
+/// `url` as it is shown and kept: without the login that may be in it
+/// (`https://name:password@site/`).
+pub fn without_login(url: &str) -> Cow<'_, str> {
+    if !url.contains('@') {
+        return Cow::Borrowed(url);
+    }
+    match Url::parse(url) {
+        Ok(mut u)
+            if matches!(u.scheme(), "http" | "https")
+                && (!u.username().is_empty() || u.password().is_some()) =>
+        {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            Cow::Owned(u.into())
+        }
+        _ => Cow::Borrowed(url),
+    }
+}
+
+/// The address that brings a tab at `url` back later (session, Reopen
+/// Closed Tab). A made-up page is gone with its tab: then its site's front
+/// page, if it is a site's.
+pub fn lasting(url: &str) -> Option<String> {
+    if !made_up(url) {
+        return Some(without_login(url).into_owned());
+    }
+    match Url::parse(url).ok()?.origin() {
+        o @ Origin::Tuple(..) => Some(format!("{}/", o.ascii_serialization())),
+        Origin::Opaque(_) => None,
+    }
+}
+
+/// How much of whose page it is fits in a pop-up's title bar.
+const POPUP_WHO: usize = 32;
+
+/// What the title bar of a pop-up says. A pop-up has no address bar, so
+/// whose page it is always comes first; what the page calls itself follows.
+pub fn popup_title(url: &str, title: &str) -> String {
+    let who = match Url::parse(url) {
+        Ok(u) => match u.origin() {
+            Origin::Tuple(scheme, host, port) => {
+                let (start, usual) = match scheme.as_str() {
+                    "https" => (String::new(), 443),
+                    "http" => ("http://".to_string(), 80),
+                    s => (format!("{s}://"), 0),
+                };
+                let mut host = host.to_string();
+                if port != usual {
+                    host = format!("{host}:{port}");
+                }
+                // The end of a long name says whose it is.
+                let (len, room) = (host.chars().count(), POPUP_WHO - start.len());
+                if len > room {
+                    let end: String = host.chars().skip(len - room + 1).collect();
+                    host = format!("…{end}");
+                }
+                format!("{start}{host}")
+            }
+            Origin::Opaque(_) if u.scheme() == "about" => "about:blank".to_string(),
+            Origin::Opaque(_) => format!("{}:", u.scheme()),
+        },
+        Err(_) => "about:blank".to_string(),
+    };
+    match crate::http_auth::tame(title) {
+        t if t.is_empty() => who,
+        t => format!("{who} — {t}"),
+    }
 }
 
 /// If `url` is a results page of a search engine we know, the search terms
@@ -357,6 +441,14 @@ mod tests {
         }
         // A web page's link, script, form, refresh, redirect or frame.
         assert!(!app_navigation_allowed(&AppNav::default()));
+        // A server's redirect, also when the load it is part of was fine.
+        assert!(!app_navigation_allowed(&AppNav {
+            from_app_page: true,
+            history: true,
+            first_load: true,
+            marked: true,
+            redirect: true,
+        }));
         for ok in [
             AppNav {
                 from_app_page: true,
@@ -383,7 +475,10 @@ mod tests {
     fn internal_only_on_app_origin() {
         assert!(is_internal(""));
         assert!(is_internal("tauri://localhost/settings.html?x=1"));
-        assert!(is_internal("http://tauri.localhost/history.html"));
+        // Windows' form of it is a web address anywhere else.
+        for u in ["http", "https"].map(|s| format!("{s}://tauri.localhost/history.html")) {
+            assert_eq!(is_internal(&u), cfg!(windows), "{u}");
+        }
         assert!(!is_internal("https://example.com/settings.html"));
         assert!(!is_internal("https://example.com/?ref=tauri.localhost"));
         assert!(!is_internal("https://tauri.localhost.evil.com/newtab.html"));
@@ -397,5 +492,87 @@ mod tests {
         );
         assert_eq!(page_of("https://example.com/settings.html"), None);
         assert_eq!(page_of("tauri://localhost/other.html"), None);
+    }
+
+    #[test]
+    fn a_login_in_an_address_is_left_out() {
+        let w = |u: &str| without_login(u).into_owned();
+        assert_eq!(
+            w("https://me:secret@a.example/x?y#z"),
+            "https://a.example/x?y#z"
+        );
+        assert_eq!(w("http://me@a.example:8080/"), "http://a.example:8080/");
+        assert_eq!(w("https://:secret@a.example/"), "https://a.example/");
+        // An @ elsewhere is part of the address.
+        for u in [
+            "https://social.example/@me",
+            "https://a.example/?to=me@b.example",
+            "mailto:me@a.example",
+            "https://a.example/",
+            "",
+        ] {
+            assert_eq!(w(u), u);
+        }
+    }
+
+    #[test]
+    fn made_up_pages_come_back_as_their_site() {
+        for u in [
+            "blob:https://a.example/1-2",
+            "data:text/html,x",
+            "about:blank",
+        ] {
+            assert!(made_up(u), "{u}");
+        }
+        for u in ["", "https://a.example/", "file:///x", "tauri://localhost/a"] {
+            assert!(!made_up(u), "{u}");
+            assert_eq!(lasting(u).as_deref(), Some(u));
+        }
+        assert_eq!(
+            lasting("blob:https://a.example:8443/1-2").as_deref(),
+            Some("https://a.example:8443/")
+        );
+        assert_eq!(lasting("blob:null/1-2"), None);
+        assert_eq!(lasting("data:text/html,x"), None);
+        assert_eq!(
+            lasting("https://me:secret@a.example/").as_deref(),
+            Some("https://a.example/")
+        );
+    }
+
+    #[test]
+    fn a_popup_says_whose_it_is() {
+        let t = popup_title;
+        assert_eq!(
+            t("https://accounts.google.com/o/oauth2?x", "Sign in"),
+            "accounts.google.com — Sign in"
+        );
+        assert_eq!(t("https://a.example/", " "), "a.example");
+        assert_eq!(t("http://a.example/", "Bank"), "http://a.example — Bank");
+        assert_eq!(t("https://a.example:8443/", ""), "a.example:8443");
+        // Nothing there yet, or written into it by the page that opened it.
+        assert_eq!(t("", "google.com"), "about:blank — google.com");
+        assert_eq!(t("about:blank", "Google"), "about:blank — Google");
+        assert_eq!(t("data:text/html,x", "Google"), "data: — Google");
+        assert_eq!(
+            t("blob:https://evil.example/1", "Bank"),
+            "evil.example — Bank"
+        );
+        assert_eq!(t("https://google.com@evil.example/", ""), "evil.example");
+        // A long name keeps the end that counts.
+        let long = t(
+            "https://accounts.google.com.signin.secure.evil.example/",
+            "",
+        );
+        assert!(long.starts_with('…') && long.ends_with(".secure.evil.example"));
+        assert_eq!(long.chars().count(), POPUP_WHO);
+        let long = t("http://a.very.long.name.of.a.host.evil.example/", "");
+        assert!(long.starts_with("http://…") && long.ends_with(".evil.example"));
+        // Lookalike letters and text that turns the line around.
+        assert!(t("https://аpple.com/", "").starts_with("xn--"));
+        assert_eq!(
+            t("https://a.example/", "x\u{202e}y\nz"),
+            "a.example — x y z"
+        );
     }
 }

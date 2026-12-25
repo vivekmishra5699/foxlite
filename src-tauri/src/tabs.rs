@@ -162,12 +162,16 @@ fn session_of(state: &state::BrowserState) -> Vec<SessionWindow> {
                 if !t.owners() {
                     continue;
                 }
+                // (Nor is a page that can't be loaded again.)
+                let Some(url) = url_util::lasting(&t.url) else {
+                    continue;
+                };
                 if i == w.active {
                     active = tabs.len();
                 }
                 saved.insert(t.id, tabs.len());
                 tabs.push(SessionTab {
-                    url: t.url.clone(),
+                    url,
                     title: t.title.clone(),
                     page: t.page.clone(),
                     pinned: t.pinned,
@@ -1117,22 +1121,46 @@ pub fn open_restored(app: &AppHandle, win: &str, session: SessionWindow) {
 
 // ---- per-tab webview callbacks ----------------------------------------------
 
+/// Longest made-up address kept (a `data:` page is its own address).
+const MADE_UP_CAP: usize = 2048;
+
+/// `tab` shows a page a site made up (`url_util::made_up`). Any page can put
+/// one in its tab, an ad's frame or a pop-up in another one's: it gets its
+/// own address, or it would stand under the site's that was there before.
+/// Not a visit: nothing leads back to it. Returns whether that changed.
+fn show_made_up(tab: &mut Tab, url: &str) -> bool {
+    // (Agents' tabs start blank and are kept off anything but the web; a
+    // new tab may say it is blank before its first page is there.)
+    if tab.agent.is_some() || (tab.url.is_empty() && url.starts_with("about:")) {
+        return false;
+    }
+    let url: String = url.chars().take(MADE_UP_CAP).collect();
+    if tab.discarded || tab.url == url {
+        return false;
+    }
+    tab.url = url;
+    tab.page.clear();
+    tab.favicon.clear();
+    true
+}
+
 /// Apply a main-frame URL to the tab: internal pages keep the address bar
 /// blank (and remember which page they are); web pages update `url`, drop the
 /// favicon when the site changes, and get recorded in history (unless
 /// incognito). Returns whether the tab's URL changed.
 fn apply_url(app: &AppHandle, id: usize, url: &str) -> bool {
+    if url_util::made_up(url) {
+        return state::lock(app)
+            .tab_mut(id)
+            .is_some_and(|tab| show_made_up(tab, url));
+    }
+    let url = &*url_util::without_login(url);
     let internal = url_util::is_internal(url);
     // The site's zoom for a normal tab and for a private one (which may
     // have its own, kept in memory — `sites::zoom_for`).
     let default_zoom = store::lock(app).settings.default_zoom;
     let site_zoom = crate::sites::zoom_for(app, url, false).unwrap_or(default_zoom);
     let private_zoom = crate::sites::zoom_for(app, url, true).unwrap_or(default_zoom);
-    // Ignore non-web URLs (about:blank, data:, blob:) so they never clobber the
-    // real page URL in the address bar.
-    if !(internal || url.starts_with("http") || url.starts_with("file")) {
-        return false;
-    }
     let mut visit: Option<(u64, String)> = None;
     let changed = {
         let mut state = state::lock(app);
@@ -1607,6 +1635,9 @@ pub fn close_tabs_right(app: &AppHandle, of: usize) {
 /// "tab-*", so pages in a pop-up get no IPC access.
 const POPUP_PREFIX: &str = "popup-";
 
+/// Smallest page area of a pop-up: its title bar has to have room.
+const POPUP_MIN: (f64, f64) = (380.0, 160.0);
+
 static POPUP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Build the pop-up window WebKit asked for (see `build_tab`'s new-window
@@ -1629,21 +1660,30 @@ fn open_popup(
     let link_app = app.clone();
     let commit_label = label.clone();
     let load_app = app.clone();
+    // Whose page it shows, for its title bar: what WebKit committed, not
+    // what was asked for (until then the opener can write into it).
+    let shows: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
+    let commits = shows.clone();
+    let size = features.size();
     let mut builder = tauri::WebviewWindowBuilder::new(
         app,
         &label,
         WebviewUrl::External("about:blank".parse().ok()?),
     )
-    .title(url.host_str().unwrap_or("Pop-up"))
+    .title("Pop-up")
     .center()
     .window_features(features)
-    .on_document_title_changed(|window, title| {
-        let _ = window.set_title(&title);
+    .on_document_title_changed(move |window, title| {
+        let url = shows.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let _ = window.set_title(&url_util::popup_title(&url, &title));
     })
     // HTTPS-first works in pop-ups too: it needs to know what committed.
-    .on_page_load(move |_window, payload| {
+    .on_page_load(move |window, payload| {
         if matches!(payload.event(), PageLoadEvent::Started) {
-            crate::https_first::committed(&commit_label, payload.url().as_str());
+            let url = payload.url().as_str();
+            crate::https_first::committed(&commit_label, url);
+            *commits.lock().unwrap_or_else(|e| e.into_inner()) = url.to_string();
+            let _ = window.set_title(&url_util::popup_title(url, ""));
         }
         let finished = matches!(payload.event(), PageLoadEvent::Finished);
         crate::passwords::on_load(&load_app, &commit_label, finished);
@@ -1659,6 +1699,12 @@ fn open_popup(
         }
         NewWindowResponse::Deny
     });
+    // Never too small to read there whose page it is.
+    let (min_w, min_h) = POPUP_MIN;
+    builder = builder.min_inner_size(min_w, min_h);
+    if let Some(s) = size {
+        builder = builder.inner_size(s.width.max(min_w), s.height.max(min_h));
+    }
     if !user_agent.is_empty() {
         builder = builder.user_agent(&user_agent);
     }
@@ -1700,15 +1746,36 @@ fn open_popup(
     }
 }
 
+/// The pop-up that is the front window.
+fn focused_popup(app: &AppHandle) -> Option<(String, tauri::WebviewWindow)> {
+    app.webview_windows().into_iter().find(|(label, window)| {
+        label.starts_with(POPUP_PREFIX) && window.is_focused().unwrap_or(false)
+    })
+}
+
 /// ⌘W while a pop-up is the front window closes the pop-up, not a tab.
 pub fn close_focused_popup(app: &AppHandle) -> bool {
-    for (label, window) in app.webview_windows() {
-        if label.starts_with(POPUP_PREFIX) && window.is_focused().unwrap_or(false) {
-            let _ = window.close();
-            return true;
-        }
+    let popup = focused_popup(app);
+    if let Some((_, window)) = &popup {
+        let _ = window.close();
     }
-    false
+    popup.is_some()
+}
+
+/// The label of the page the owner has in front, and whether it is private:
+/// the front pop-up's, else the active tab's (not an agent's or a sleeping
+/// one's).
+pub fn front_page(app: &AppHandle) -> Option<(String, bool)> {
+    let popup = focused_popup(app);
+    let state = state::lock(app);
+    if let Some((label, _)) = popup {
+        let private = state.popups.get(&label)?.private;
+        return Some((label, private));
+    }
+    state
+        .active_tab()
+        .filter(|t| t.agent.is_none() && !t.discarded)
+        .map(|t| (t.label(), t.incognito))
 }
 
 /// Close the pop-ups opened from windows of `profile` (it is being deleted).
@@ -2067,6 +2134,8 @@ pub fn discard_idle(app: &AppHandle) {
         state
             .all_tabs()
             .filter(|t| !state.is_shown(t.id) && !t.incognito && !t.discarded && !t.audible)
+            // A made-up page couldn't be loaded again.
+            .filter(|t| !url_util::made_up(&t.url))
             .filter(|t| {
                 t.last_active
                     .is_some_and(|la| now.duration_since(la) >= threshold)
@@ -2087,6 +2156,7 @@ pub fn discard_all_background(app: &AppHandle) {
         state
             .all_tabs()
             .filter(|t| !state.is_shown(t.id) && !t.incognito && !t.discarded)
+            .filter(|t| !url_util::made_up(&t.url))
             .filter(|t| t.agent.is_none() || !crate::agent::busy(t.id))
             .map(|t| t.id)
             .collect()
@@ -3033,6 +3103,52 @@ mod tests {
         assert!(!opens_private(None, None, Some(false)));
         // Nothing known: a normal tab.
         assert!(!opens_private(None, None, None));
+    }
+
+    #[test]
+    fn a_made_up_page_never_stands_under_the_last_sites_address() {
+        let mut t = Tab::for_test(1);
+        t.url = "https://bank.example/".into();
+        t.favicon = "https://bank.example/icon.png".into();
+        let blob = "blob:https://evil.example/1-2";
+        assert!(show_made_up(&mut t, blob));
+        assert_eq!((t.url.as_str(), t.favicon.as_str()), (blob, ""));
+        assert!(!show_made_up(&mut t, blob), "no change, no news");
+        assert!(show_made_up(&mut t, "about:blank"));
+        // One that is its own address doesn't fill every `state` event.
+        let data = format!("data:text/html,{}", "é".repeat(9000));
+        assert!(show_made_up(&mut t, &data));
+        assert_eq!(t.url.chars().count(), MADE_UP_CAP);
+        assert!(!show_made_up(&mut t, &data));
+        // A new tab and an agent's start blank; a sleeping one shows nothing.
+        let mut new = Tab::for_test(2);
+        new.url.clear();
+        assert!(!show_made_up(&mut new, "about:blank"));
+        assert!(show_made_up(&mut new, blob));
+        let mut asleep = Tab::for_test(3);
+        asleep.discarded = true;
+        assert!(!show_made_up(&mut asleep, blob));
+    }
+
+    #[test]
+    fn the_session_keeps_addresses_that_can_be_loaded_again() {
+        let mut state = state::BrowserState::new();
+        let (w, _) = state.add_window();
+        let win = state.win_mut(&w).unwrap();
+        for (id, url) in [
+            (1, "data:text/html,x"),
+            (2, "https://me:secret@a.example/x"),
+            (3, "blob:https://b.example/1-2"),
+        ] {
+            let mut t = Tab::for_test(id);
+            t.url = url.into();
+            win.tabs.push(t);
+        }
+        win.active = 2;
+        let s = &session_of(&state)[0];
+        let urls: Vec<&str> = s.tabs.iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(urls, ["https://a.example/x", "https://b.example/"]);
+        assert_eq!(s.active, 1);
     }
 
     #[test]

@@ -72,6 +72,55 @@ define_class!(
     unsafe impl NSObjectProtocol for Navigation {}
 );
 
+thread_local! {
+    /// Pages of Foxlite's own that WebKit went to fetch.
+    static SERVED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+define_class!(
+    /// Stands for the app's `tauri:` pages.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[name = "FoxliteProbePages"]
+    struct Pages;
+
+    impl Pages {
+        #[unsafe(method(webView:startURLSchemeTask:))]
+        fn start(&self, _view: &AnyObject, task: &AnyObject) {
+            unsafe {
+                let request: Retained<NSURLRequest> = msg_send![task, request];
+                let url = request.URL().expect("url");
+                let at = url.absoluteString().expect("address").to_string();
+                SERVED.with(|s| s.borrow_mut().push(at));
+                let html = b"<title>ours</title><a href='/x'>x</a>";
+                let data: Retained<AnyObject> = msg_send![
+                    class!(NSData),
+                    dataWithBytes: html.as_ptr().cast::<std::ffi::c_void>(),
+                    length: html.len()
+                ];
+                let response: Retained<AnyObject> = msg_send![
+                    msg_send![class!(NSURLResponse), alloc],
+                    initWithURL: &*url,
+                    MIMEType: ns_string!("text/html"),
+                    expectedContentLength: html.len() as isize,
+                    textEncodingName: ns_string!("utf-8")
+                ];
+                let _: () = msg_send![task, didReceiveResponse: &*response];
+                let _: () = msg_send![task, didReceiveData: &*data];
+                let _: () = msg_send![task, didFinish];
+            }
+        }
+
+        #[unsafe(method(webView:stopURLSchemeTask:))]
+        fn stop(&self, _view: &AnyObject, _task: &AnyObject) {}
+    }
+
+    unsafe impl NSObjectProtocol for Pages {}
+);
+
+/// Is the probe's window the one the owner works in?
+static KEY: AtomicBool = AtomicBool::new(true);
+
 /// A window that is never put on screen, but tells WebKit it is the one the
 /// owner works in: pages get focus events only then. (Made at run time: the
 /// crate's `NSWindow` bindings aren't compiled in.)
@@ -79,6 +128,9 @@ fn window_class() -> &'static AnyClass {
     use objc2::runtime::{Bool, ClassBuilder, Sel};
     extern "C-unwind" fn yes(_: *mut AnyObject, _: Sel) -> Bool {
         Bool::YES
+    }
+    extern "C-unwind" fn key(_: *mut AnyObject, _: Sel) -> Bool {
+        Bool::new(KEY.load(Ordering::SeqCst))
     }
     extern "C-unwind" fn visible(_: *mut AnyObject, _: Sel) -> usize {
         1 << 1 // NSWindowOcclusionStateVisible
@@ -88,7 +140,7 @@ fn window_class() -> &'static AnyClass {
     }
     let mut b = ClassBuilder::new(c"FoxliteProbeWindow", class!(NSWindow)).expect("window class");
     unsafe {
-        b.add_method(sel!(isKeyWindow), yes as extern "C-unwind" fn(_, _) -> _);
+        b.add_method(sel!(isKeyWindow), key as extern "C-unwind" fn(_, _) -> _);
         b.add_method(sel!(isVisible), yes as extern "C-unwind" fn(_, _) -> _);
         b.add_method(
             sel!(occlusionState),
@@ -244,6 +296,30 @@ fn answer(mut s: TcpStream, seen: &Seen) {
             more = format!("Location: http://{other}:{port}/hang\r\n");
             String::new()
         }
+        // A page the first time, then one of Foxlite's own.
+        "/turn-ours" if !TURNED.swap(true, Ordering::SeqCst) => {
+            "<title>turn</title><script>setTimeout(() => location.reload(), 100)</script>".to_string()
+        }
+        "/turn-ours" | "/to-ours" => {
+            status = "302 Found";
+            more = "Location: tauri://localhost/settings.html\r\n".into();
+            String::new()
+        }
+        // An ad that takes the whole tab after a click in it.
+        "/with-ad" => format!(
+            "<title>with ad</title><body style='margin:0'>\
+             <iframe src='http://{other}:{port}/ad' style='width:300px;height:200px;border:0'></iframe>"
+        ),
+        "/ad" => "<title>ad</title><body style='margin:0'><div id=d style='height:200px'>ad</div><script>\
+             d.onclick = () => { top.location = URL.createObjectURL(new Blob(\
+             ['<title>fake</title><input type=password>'], {type: 'text/html'})) }</script>"
+            .to_string(),
+        // A login nobody can see, on a page that listens to it.
+        "/unseen" => "<title>unseen</title><body style='margin:0'>\
+             <form action='/done' style='position:absolute;left:40px;top:60px;opacity:0'>\
+             <input name=user autocomplete=username style='width:200px;height:20px'><br>\
+             <input name=pass type=password style='width:200px;height:20px'></form>"
+            .to_string(),
         "/moved" => {
             status = "302 Found";
             more = format!("Location: http://{other}:{port}/slow?moved\r\n");
@@ -301,7 +377,8 @@ fn answer(mut s: TcpStream, seen: &Seen) {
 struct Probe {
     view: Retained<WKWebView>,
     window: Retained<AnyObject>,
-    _nav: Retained<Navigation>,
+    config: Retained<WKWebViewConfiguration>,
+    nav: Retained<Navigation>,
     port: u16,
     seen: Seen,
     failed: Vec<String>,
@@ -342,6 +419,32 @@ impl Probe {
     fn load(&self, url: &str) -> bool {
         self.go(url);
         wait(15.0, || self.finished())
+    }
+
+    /// The owner works in this window, or went to another one.
+    fn front(&self, yes: bool) {
+        KEY.store(yes, Ordering::SeqCst);
+        let names = if yes {
+            [
+                "NSWindowDidBecomeKeyNotification",
+                "NSWindowDidBecomeMainNotification",
+            ]
+        } else {
+            [
+                "NSWindowDidResignKeyNotification",
+                "NSWindowDidResignMainNotification",
+            ]
+        };
+        unsafe {
+            let center: Retained<AnyObject> =
+                msg_send![class!(NSNotificationCenter), defaultCenter];
+            for name in names {
+                let name = NSString::from_str(name);
+                let _: () =
+                    msg_send![&*center, postNotificationName: &*name, object: &*self.window];
+            }
+        }
+        pause(0.2);
     }
 
     /// Run a script in the page's own world.
@@ -460,11 +563,15 @@ fn build(mtm: MainThreadMarker) -> Probe {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 600.0));
     unsafe {
         // As in the app: before a view gets the delegate.
+        assert!(native::guard_navigations(Navigation::class()));
         native_privacy::install_nav_methods(Navigation::class() as *const AnyClass as *mut AnyClass);
         let config = WKWebViewConfiguration::new(mtm);
         let store: Retained<AnyObject> =
             msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
         let _: () = msg_send![&*config, setWebsiteDataStore: &*store];
+        let pages: Retained<Pages> = msg_send![Pages::alloc(mtm), init];
+        let _: () =
+            msg_send![&*config, setURLSchemeHandler: &*pages, forURLScheme: ns_string!("tauri")];
         let view = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
         let _: () = msg_send![&*view, setNavigationDelegate: &*nav];
         let window: Retained<AnyObject> = msg_send![
@@ -482,7 +589,8 @@ fn build(mtm: MainThreadMarker) -> Probe {
         Probe {
             view,
             window,
-            _nav: nav,
+            config,
+            nav,
             port,
             seen,
             failed: Vec::new(),
@@ -603,6 +711,18 @@ fn prompts(p: &mut Probe) {
         "login prompt: kept for the session",
         ok && waiting().is_empty(),
     );
+
+    // Its sheet's button: not for a Return that was meant for the page.
+    unsafe {
+        let button: Retained<AnyObject> = msg_send![class!(NSButton), new];
+        let on = || -> bool { msg_send![&*button, isEnabled] };
+        http_auth::not_at_once(button.clone());
+        let off = !on();
+        pause(0.3);
+        let off = off && !on();
+        let ok = off && wait(1.0, on);
+        p.check("login prompt: Sign In waits a moment, then works", ok);
+    }
 
     // Leaving the page answers its question.
     p.go(&p.url("localhost", "/basic"));
@@ -772,6 +892,20 @@ fn addresses(p: &mut Probe) {
     pause(0.4);
     p.check("address: a link to nothing", now().url == to_nothing);
 
+    // One click in an ad's frame, and the ad has the tab: under its own
+    // address (`tabs::show_made_up`).
+    p.load(&p.url("127.0.0.1", "/with-ad"));
+    pause(0.3);
+    p.click(100.0, 100.0);
+    let ok = p.titled("fake");
+    pause(0.1);
+    let shown = now().url;
+    let ok = ok && shown.starts_with("blob:http://localhost:");
+    p.check("address: a page an ad made up is told of", ok);
+    p.check(
+        "address: and isn't taken for a web page",
+        crate::url_util::made_up(&shown),
+    );
     // Dressing up as a bank that takes its time.
     let bank = p.url("localhost", "/hang");
     let pending = |p: &Probe| wait(4.0, || native::addresses(&p.view).0 == bank);
@@ -814,6 +948,63 @@ fn addresses(p: &mut Probe) {
     p.check("address: a redirect's shows with its page", typed && ok);
     native::forget("tab-1");
     native::name_view(&p.view, "tab-1".into());
+}
+
+/// Foxlite's own pages, which may call into the app: never by a redirect.
+fn own_pages(p: &mut Probe) {
+    let served = || SERVED.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let ours = "tauri://localhost/settings.html";
+    // A new tab's first load. (Asked for directly it works: the app does.)
+    for (what, to, want) in [
+        ("own pages: a new tab opens one", ours.to_string(), true),
+        (
+            "own pages: a new tab isn't sent to one",
+            p.url("127.0.0.1", "/to-ours"),
+            false,
+        ),
+    ] {
+        served();
+        unsafe {
+            let mtm = MainThreadMarker::new().expect("the main thread");
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 200.0));
+            let view =
+                WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &p.config);
+            let _: () = msg_send![&*view, setNavigationDelegate: &*p.nav];
+            native::name_view(&view, "tab-2".into());
+            let url = NSURL::URLWithString(&NSString::from_str(&to)).expect("url");
+            let _ = view.loadRequest(&NSURLRequest::requestWithURL(&url));
+            let got = wait(1.5, || SERVED.with(|s| !s.borrow().is_empty()));
+            p.check(what, got == want);
+            // From one of ours, a link to a site that sends it back there.
+            if want {
+                wait(3.0, || {
+                    view.title().is_some_and(|t| t.to_string() == "ours")
+                });
+                served();
+                let js = format!("location = '{}'; 0", p.url("127.0.0.1", "/to-ours"));
+                view.evaluateJavaScript_completionHandler(&NSString::from_str(&js), None);
+                pause(1.0);
+                p.check(
+                    "own pages: nor is a site one of them links to",
+                    served().is_empty(),
+                );
+            }
+            native::forget("tab-2");
+        }
+    }
+    // A page that reloads itself, and is sent there.
+    TURNED.store(false, Ordering::SeqCst);
+    p.load(&p.url("127.0.0.1", "/turn-ours"));
+    let asked = |p: &Probe| {
+        let seen = p.seen.lock().unwrap();
+        seen.iter().filter(|s| s.contains("/turn-ours")).count()
+    };
+    let again = wait(3.0, || asked(p) == 2);
+    pause(0.7);
+    p.check(
+        "own pages: nor a page that reloads itself",
+        again && served().is_empty(),
+    );
 }
 
 fn args(token: &serde_json::Value, origin: &str) -> page_world::Args {
@@ -910,6 +1101,37 @@ fn login(p: &mut Probe) {
         p.said("field").is_none(),
     );
 
+    // What a page's script can do to bring the list up.
+    let hear_nothing = || SAID.with(|s| s.borrow_mut().clear());
+    p.load(&p.url("127.0.0.1", "/login"));
+    hear_nothing();
+    p.eval("document.forms[0].user.dispatchEvent(new FocusEvent('focusin', {bubbles: true})); 0");
+    pause(0.2);
+    p.check("list: not for a made-up event", p.said("field").is_none());
+    p.click(100.0, 72.0);
+    let up = p.said("field").is_some();
+    hear_nothing();
+    p.front(false);
+    let ok = wait(2.0, || p.said("hide").is_some());
+    p.check("list: goes when the owner goes elsewhere", up && ok);
+    p.load(&p.url("127.0.0.1", "/login"));
+    hear_nothing();
+    p.eval("document.forms[0].user.focus(); 0");
+    pause(0.2);
+    p.check(
+        "list: not in a window behind another",
+        p.said("field").is_none(),
+    );
+    p.front(true);
+    p.load(&p.url("127.0.0.1", "/unseen"));
+    hear_nothing();
+    p.eval("document.forms[0].user.focus(); 0");
+    pause(0.2);
+    p.check(
+        "list: not for a field nobody can see",
+        p.said("field").is_none(),
+    );
+
     // Edit ▸ Fill Password, and switched off.
     p.load(&p.url("127.0.0.1", "/login"));
     let r = p.call(
@@ -958,7 +1180,7 @@ fn reader(p: &mut Probe) {
     snapshot(p, "reader");
     // Find in Page works in there (WebKit's own find, as the app uses it).
     unsafe {
-        let _: () = msg_send![&*p.view, _setFindDelegate: &*p._nav];
+        let _: () = msg_send![&*p.view, _setFindDelegate: &*p.nav];
         let _: () = msg_send![
             &*p.view,
             _findString: ns_string!("needle"),
@@ -1102,7 +1324,16 @@ fn panels(p: &mut Probe) {
             "list: a click right after it appears is ignored",
             picked.borrow().is_empty() && native_panel::views_for_probe("tab-1")[0].is_some(),
         );
-        pause(0.4);
+        // (Longer when the real mouse pointer happens to be there.)
+        for _ in 0..20 {
+            pause(0.09);
+            press(&list, "me@example.com");
+        }
+        p.check(
+            "list: fast clicking never gets through",
+            picked.borrow().is_empty() && native_panel::views_for_probe("tab-1")[0].is_some(),
+        );
+        pause(1.3);
         press(&list, "Manage Passwords…");
         p.check("list: a click picks", *picked.borrow() == [2]);
         pause(0.1);
@@ -1142,7 +1373,7 @@ fn panels(p: &mut Probe) {
                 "question: a click too soon isn't one",
                 answers.borrow().is_empty(),
             );
-            pause(0.4);
+            pause(1.3);
             press(&card, press_this);
         }
         pause(0.05);
@@ -1169,6 +1400,7 @@ pub fn run() -> ! {
     if loaded {
         blocking(&mut p, &dir);
         addresses(&mut p);
+        own_pages(&mut p);
         prompts(&mut p);
         login(&mut p);
         reader(&mut p);

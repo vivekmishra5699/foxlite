@@ -641,8 +641,6 @@ pub fn set_settings(
             return Ok(());
         }
         let old = &s.settings;
-        settings.confirm_fill =
-            crate::passwords::commands::confirm_fill(old.confirm_fill, settings.confirm_fill);
         let protections = old.block_ads != settings.block_ads
             || old.block_malware != settings.block_malware
             || old.block_annoyances != settings.block_annoyances

@@ -149,8 +149,6 @@ pub struct Settings {
     pub offer_passwords: bool,
     /// List a site's saved logins under its login fields.
     pub fill_passwords: bool,
-    /// Ask for Touch ID / the login password before filling one in.
-    pub confirm_fill: bool,
     /// The reader's text size (px), font ("serif" | "sans") and colours
     /// ("auto" | "light" | "sepia" | "dark"), set in the reader itself.
     pub reader_size: u8,
@@ -224,7 +222,6 @@ impl Default for Settings {
             update_checked_at: 0,
             offer_passwords: true,
             fill_passwords: true,
-            confirm_fill: false,
             reader_size: 19,
             reader_font: "serif".into(),
             reader_theme: "auto".into(),
@@ -506,6 +503,7 @@ impl Store {
     /// last entry so reloads/redirects don't pile up, and visits of a profile
     /// that is being deleted.
     pub fn record_visit(&mut self, profile: u64, url: &str, title: &str) {
+        let url = &*crate::url_util::without_login(url);
         let last = self.history.iter().rfind(|e| e.profile == profile);
         if self.history_off
             || last.map(|e| e.url.as_str()) == Some(url)
@@ -677,6 +675,10 @@ impl Store {
         self.history.extend(
             entries
                 .into_iter()
+                .map(|mut e| {
+                    drop_login(&mut e);
+                    e
+                })
                 .filter(|e| !e.url.is_empty() && !have.contains(&(e.url.clone(), e.ts)))
                 .map(|e| HistoryEntry { profile, ..e }),
         );
@@ -1157,6 +1159,17 @@ fn write_atomic(path: &PathBuf, bytes: &[u8]) {
     }
 }
 
+/// Leave the login in `e`'s address out. Was there one?
+fn drop_login(e: &mut HistoryEntry) -> bool {
+    match crate::url_util::without_login(&e.url) {
+        std::borrow::Cow::Owned(url) => {
+            e.url = url;
+            true
+        }
+        std::borrow::Cow::Borrowed(_) => false,
+    }
+}
+
 fn read_history(path: &PathBuf) -> Vec<HistoryEntry> {
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
@@ -1243,7 +1256,13 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
         store.history = read_history(&paths.history());
         store.favicons = read_json(&paths.favicons());
         store.downloads = read_json(&paths.downloads());
+        // Earlier versions kept logins that were part of an address.
+        let logins = store.history.iter_mut().map(drop_login);
+        let logins = logins.filter(|had| *had).count();
         store.reindex();
+        if logins > 0 {
+            store.flag_rewrite();
+        }
         // (Not when the settings were corrupt and moved aside: the profile
         // list may yet be recovered from there.)
         if paths.settings().exists() {
@@ -2014,6 +2033,27 @@ mod tests {
         s.profiles.remove(WORK);
         assert_eq!(s.drop_orphaned_history(), 2);
         assert_eq!(s.history.len(), 3);
+    }
+
+    #[test]
+    fn history_never_holds_a_login() {
+        let mut s = Store::default();
+        s.record_visit(0, "https://me:secret@a.example/x", "");
+        s.record_visit(0, "https://a.example/x", ""); // the same page
+        let entry = |url: &str, ts| HistoryEntry {
+            url: url.into(),
+            title: String::new(),
+            ts,
+            profile: 0,
+        };
+        s.import_history(0, vec![entry("http://me:secret@b.example/", 5)]);
+        let mut urls: Vec<&str> = s.history.iter().map(|e| e.url.as_str()).collect();
+        urls.sort();
+        assert_eq!(urls, ["http://b.example/", "https://a.example/x"]);
+        // One from before is cleaned when it is read.
+        let mut old = entry("https://me:secret@c.example/", 6);
+        assert!(drop_login(&mut old) && !drop_login(&mut old));
+        assert_eq!(old.url, "https://c.example/");
     }
 
     #[test]

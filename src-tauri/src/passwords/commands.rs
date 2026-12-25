@@ -5,7 +5,7 @@
 
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Webview};
@@ -21,7 +21,8 @@ const GRACE: Duration = Duration::from_secs(60);
 /// A copied password leaves the clipboard after this.
 const CLIPBOARD_KEPT: Duration = Duration::from_secs(90);
 
-static CONFIRMED: Mutex<Option<Instant>> = Mutex::new(None);
+/// By both clocks: `Instant` stands still while the Mac sleeps.
+static CONFIRMED: Mutex<Option<(Instant, SystemTime)>> = Mutex::new(None);
 /// The clipboard's change count after the last password was copied.
 static COPIED: Mutex<Option<isize>> = Mutex::new(None);
 
@@ -45,6 +46,8 @@ pub struct Listed {
 pub struct List {
     logins: Vec<Listed>,
     never: Vec<String>,
+    /// Touch ID before a password is filled in.
+    asks_first: bool,
 }
 
 /// Why there is no list: what to say, and whether starting over is a way
@@ -122,23 +125,28 @@ async fn answer<T: Send + 'static>(
         .map_err(|_| "cancelled".to_string())
 }
 
-/// Did the owner give Touch ID or the login password a moment ago?
-fn confirmed_lately() -> bool {
-    let at = *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner());
-    at.is_some_and(|t| t.elapsed() < GRACE)
-}
-
-/// "Ask for Touch ID before filling" goes off only for who can give it: the
-/// setting to keep when a page asks for `new` (`commands::set_settings`).
-pub fn confirm_fill(old: bool, new: bool) -> bool {
-    new || (old && !confirmed_lately())
+/// Is what the owner did at `at` less than `GRACE` ago?
+fn lately(at: (Instant, SystemTime)) -> bool {
+    // (A clock that was set back says nothing: ask.)
+    at.0.elapsed() < GRACE && at.1.elapsed().is_ok_and(|t| t < GRACE)
 }
 
 /// Touch ID or the login password, unless given a moment ago.
 async fn owner(app: &AppHandle, reason: &'static str) -> Result<(), String> {
-    if confirmed_lately() {
+    let at = *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner());
+    if at.is_some_and(lately) {
         return Ok(());
     }
+    owner_anew(app, reason).await?;
+    let now = (Instant::now(), SystemTime::now());
+    *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    Ok(())
+}
+
+/// Touch ID or the login password in any case: for what gives away every
+/// password at once, or for good. Looking at one a moment ago isn't a yes to
+/// that.
+async fn owner_anew(app: &AppHandle, reason: &'static str) -> Result<(), String> {
     let ok = answer(app, move |_, tx| {
         mac::confirm_owner(
             reason,
@@ -148,11 +156,7 @@ async fn owner(app: &AppHandle, reason: &'static str) -> Result<(), String> {
         );
     })
     .await?;
-    if !ok {
-        return Err("cancelled".into());
-    }
-    *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-    Ok(())
+    ok.then_some(()).ok_or("cancelled".into())
 }
 
 /// Change the vault (opened, and with a key) and tell open settings pages.
@@ -201,6 +205,7 @@ pub async fn passwords_list(app: AppHandle, webview: Webview) -> Result<List, Cl
                         List {
                             logins,
                             never: v.never().to_vec(),
+                            asks_first: v.asks_first(),
                         }
                     })
                 });
@@ -255,11 +260,15 @@ pub fn on_exit() {
     }
 }
 
-/// Before the settings page switches "Ask for Touch ID" off.
+/// "Ask for Touch ID before filling": only who can give it switches it off.
 #[tauri::command]
-pub async fn passwords_confirm(app: AppHandle, webview: Webview) -> Result<(), String> {
+pub async fn passwords_ask_first(app: AppHandle, webview: Webview, on: bool) -> Result<(), String> {
     guard(&webview)?;
-    owner(&app, "fill in passwords without asking").await
+    if !on {
+        owner_anew(&app, "fill in passwords without asking").await?;
+        guard(&webview)?;
+    }
+    write(&app, move |v| v.set_asks_first(on)).await
 }
 
 /// Back to the password before the last change (after Touch ID).
@@ -386,7 +395,8 @@ pub async fn passwords_import(
 #[tauri::command]
 pub async fn passwords_export(app: AppHandle, webview: Webview) -> Result<bool, String> {
     guard(&webview)?;
-    owner(&app, "export your saved passwords").await?;
+    owner_anew(&app, "export all your saved passwords").await?;
+    guard(&webview)?;
     answer(&app, |_, tx| {
         let Some(path) = native::save_file_dialog("Foxlite Passwords.csv") else {
             let _ = tx.send(Ok(false));
@@ -435,14 +445,15 @@ mod tests {
     }
 
     #[test]
-    fn asking_for_touch_id_is_not_switched_off_by_anyone() {
-        assert!(confirm_fill(false, true));
-        assert!(confirm_fill(true, true));
-        assert!(!confirm_fill(false, false));
-        assert!(confirm_fill(true, false), "nobody confirmed");
-        *CONFIRMED.lock().unwrap() = Some(Instant::now());
-        assert!(!confirm_fill(true, false));
-        *CONFIRMED.lock().unwrap() = None;
+    fn touch_id_counts_for_a_minute_also_across_sleep() {
+        let (now, clock) = (Instant::now(), SystemTime::now());
+        let ago = Duration::from_secs(61);
+        assert!(lately((now, clock)));
+        assert!(!lately((now, clock - ago)), "the Mac slept");
+        assert!(!lately((now, clock + ago)), "the clock was set back");
+        if let Some(before) = now.checked_sub(ago) {
+            assert!(!lately((before, clock)));
+        }
     }
 
     #[test]
