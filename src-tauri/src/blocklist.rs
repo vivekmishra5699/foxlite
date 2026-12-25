@@ -586,7 +586,8 @@ mod tests {
             // but no list can excuse a malware or phishing host.
             let exceptions = arr
                 .iter()
-                .filter(|r| r["action"]["type"] == "ignore-previous-rules")
+                .rev()
+                .take_while(|r| r["action"]["type"] == "ignore-previous-rules")
                 .count();
             let security = chunk.category == super::CATEGORY_SECURITY;
             assert_eq!(exceptions, if security { 0 } else { meta.exceptions });
@@ -597,7 +598,7 @@ mod tests {
                 assert!(r["action"]["type"].is_string());
             }
         }
-        // `meta.rules` counts block+hide rules.
+        // `meta.rules` counts all others.
         assert_eq!(total, meta.rules);
         assert!(set.identifier.starts_with("foxlite-rules-"));
         assert_eq!(set.categories.len(), chunks.len());

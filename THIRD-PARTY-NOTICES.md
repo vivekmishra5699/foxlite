@@ -14,7 +14,7 @@ derivative work of those lists and stays subject to their licenses — the Apach
 License covers the converter (`tools/blocklist/build.mjs`), not the rules it
 produces.
 
-Generated 2026-12-25 · 172,225 rules.
+Generated 2026-12-25 · 201,313 rules.
 
 | List | Category | License | Source |
 | --- | --- | --- | --- |

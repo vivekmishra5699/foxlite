@@ -134,19 +134,6 @@ pub const LISTS: [List; 7] = [
     },
 ];
 
-/// The one the app can't download (see `LISTS`); builds from before that
-/// have it.
-#[cfg(test)]
-pub(super) const URLHAUS_HOSTS: List = List {
-    category: super::CATEGORY_SECURITY,
-    name: "URLhaus malware hosts",
-    url: "https://urlhaus.abuse.ch/downloads/hostfile/",
-    home: "",
-    license: "CC0",
-    hosts: true,
-    min_bytes: 600,
-};
-
 impl List {
     /// File name of its copy ("Peter_Lowe_s_list"), as the build script's
     /// cache names it.
@@ -977,9 +964,7 @@ mod tests {
     #[test]
     fn same_lists_as_the_build_script() {
         let ours: Vec<Source> = LISTS.iter().map(List::source).collect();
-        let mut theirs = super::super::meta().sources.clone();
-        theirs.retain(|s| *s != URLHAUS_HOSTS.source());
-        assert_eq!(ours, theirs);
+        assert_eq!(ours, super::super::meta().sources);
         assert!(LISTS.iter().all(|l| l.url.starts_with("https://")));
         assert_eq!(LISTS[2].slug(), "Peter_Lowe_s_list");
         assert_eq!(LISTS[4].slug(), "Malicious_URL_Blocklist_URLhaus_");

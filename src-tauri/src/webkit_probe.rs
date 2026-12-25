@@ -1080,9 +1080,14 @@ fn https_first(p: &mut Probe) {
 
 // ---- the checks ----------------------------------------------------------------------
 
-/// A rule list blocking `path`, compiled in a folder of the test's own.
+/// A rule list blocking `path`.
 fn rules(name: &str, path: &str, dir: &std::path::Path) -> Option<Retained<WKContentRuleList>> {
     let json = format!(r#"[{{"trigger":{{"url-filter":"{path}"}},"action":{{"type":"block"}}}}]"#);
+    compiled(name, &json, dir)
+}
+
+/// A rule list, compiled in a folder of the test's own.
+fn compiled(name: &str, json: &str, dir: &std::path::Path) -> Option<Retained<WKContentRuleList>> {
     let out: Rc<RefCell<Option<Option<Retained<WKContentRuleList>>>>> = Rc::default();
     let set = out.clone();
     let done = RcBlock::new(move |list: *mut WKContentRuleList, _e: *mut NSError| {
@@ -1097,7 +1102,7 @@ fn rules(name: &str, path: &str, dir: &std::path::Path) -> Option<Retained<WKCon
             msg_send![class!(WKContentRuleListStore), storeWithURL: &*url];
         store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
             Some(&NSString::from_str(name)),
-            Some(&NSString::from_str(&json)),
+            Some(&NSString::from_str(json)),
             Some(&done),
         );
     }
@@ -1136,6 +1141,31 @@ fn blocking(p: &mut Probe, dir: &std::path::Path) {
         let ok = p.load(&p.url(host, "/ads")) && p.eval("window.got") == want;
         p.check(&format!("blocking: {host} loads “{}”", want.trim()), ok);
     }
+    // What a filter list hides: on every site, but not on a page it names;
+    // on one site, there too.
+    let list = "##.fx-box\n127.0.0.1##.fx-own\n@@||127.0.0.1^*page?bare$generichide\n";
+    let mut converter = crate::blocklist::convert::Converter::new();
+    let _ = converter.add("ads", false, list.as_bytes());
+    let mut json = Vec::new();
+    if let Ok(rules) = converter.finish("", Vec::new()) {
+        let _ = rules.write_chunk(0, &mut json);
+    }
+    let Some(hides) = compiled("hides", &String::from_utf8_lossy(&json), dir) else {
+        p.check("blocking: hiding rules compile", false);
+        return;
+    };
+    let ucc: Retained<AnyObject> = unsafe {
+        let config: Retained<AnyObject> = msg_send![&*p.view, configuration];
+        msg_send![&*config, userContentController]
+    };
+    let _: () = unsafe { msg_send![&*ucc, addContentRuleList: &*hides] };
+    let shown = "['fx-box', 'fx-own'].map(c => { const d = document.createElement('div'); \
+                 d.className = c; document.body.append(d); return getComputedStyle(d).display; }) + ''";
+    for (path, want) in [("/page", "none,none"), ("/page?bare", "block,none")] {
+        let ok = p.load(&p.url("127.0.0.1", path)) && p.eval(shown) == want;
+        p.check(&format!("blocking: boxes on {path}: {want}"), ok);
+    }
+    let _: () = unsafe { msg_send![&*ucc, removeContentRuleList: &*hides] };
 }
 
 fn prompts(p: &mut Probe) {

@@ -564,7 +564,8 @@ tools/agent-tests/            page-helper tests in headless WebKit (saved fixtur
 ## How it stays light
 
 - **Blocked requests never leave the network layer** — no RAM, CPU or
-  bandwidth; element-hiding rules remove empty ad slots and consent overlays.
+  bandwidth; element-hiding rules remove empty ad slots and consent overlays
+  (the 28 000 that count on every site cost about 10 MB and 15–20 ms a page).
   Rules are embedded brotli-compressed (~1.7 MB) and compiled once by WebKit.
 - **Background tabs are hidden, not parked off-screen** — WebKit gives them
   `document.hidden`, throttled timers, no rAF and no compositing.

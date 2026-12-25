@@ -27,7 +27,9 @@
 // compiled list at 150 000). Every chunk carries ALL exception rules at its
 // end: `ignore-previous-rules` only sees rules in the same compiled list, and
 // exceptions are what keep sites working. Only the security chunks have none:
-// an ad list has no say in which hosts are dangerous.
+// an ad list has no say in which hosts are dangerous. What is hidden on every
+// site comes first, followed by the pages it breaks ($generichide): those
+// exceptions must not reach the rules after them.
 //
 // What is converted:
 //   ||host^ / |http:… / plain patterns, * and ^ wildcards, $third-party,
@@ -100,6 +102,9 @@ const UNSUPPORTED = new Set(["csp", "redirect", "redirect-rule", "removeparam", 
   "specifichide", "shide", "badfilter", "replace", "permissions", "urltransform", "cookie", "inline-script",
   "inline-font", "object", "object-subrequest", "webrtc", "empty", "mp4", "rewrite", "strict1p", "strict3p",
   "to", "from", "ipaddress", "reason"]);
+
+// `@@page$generichide`: nothing is hidden there by a rule for every site.
+const NO_GENERIC_HIDES = new Set(["generichide", "ghide", "elemhide", "ehide"]);
 
 const RE_SPECIAL = /[.?+[\]{}()\\$/]/g;
 function escapeLiteral(s) {
@@ -332,6 +337,7 @@ const stats = { lines: 0, network: 0, exceptions: 0, hide: 0, skipped: 0 };
 // Per category: block rules and selector -> { generic, ifDomains, unlessDomains }.
 const perCat = Object.fromEntries(CATEGORIES.map((c) => [c, { blockRules: [], hides: new Map() }]));
 const exceptionRules = []; // global (appended to every chunk but security's)
+const hideExceptions = []; // pages without the hiding rules for every site
 let cur = perCat.ads;
 
 function addNetwork(line) {
@@ -349,6 +355,11 @@ function addNetwork(line) {
   }
   const re = patternToRegex(pattern);
   if (!re) return false;
+  if (exception && opts.length === 1 && NO_GENERIC_HIDES.has(opts[0])) {
+    hideExceptions.push({ trigger: { "url-filter": re, "resource-type": ["document"] }, action: { type: "ignore-previous-rules" } });
+    stats.exceptions++;
+    return true;
+  }
   const { ok, trigger } = parseOptions(opts);
   if (!ok) return false;
   trigger["url-filter"] = re;
@@ -410,7 +421,8 @@ function ingest(text, src) {
   for (let line of text.split("\n")) {
     line = line.trim();
     stats.lines++;
-    if (!line || line.startsWith("!") || line.startsWith("[") || line.startsWith("#")) continue;
+    // Comments — but `##selector` hides it on every site.
+    if (!line || line.startsWith("!") || line.startsWith("[") || /^#(?!@?#)/.test(line)) continue;
     if (line.includes("$$") || line.includes("##+js") || line.includes("#%#") || line.includes("#$#")) {
       stats.skipped++;
       continue;
@@ -443,33 +455,37 @@ for (const src of SOURCES) {
   console.error(`✓ ${src.name}`);
 }
 
-// Materialise hide rules per category.
+// Materialise hide rules per category: for every site, and for some.
 function hideRulesOf(hides) {
-  const out = [];
+  const everywhere = [];
+  const some = [];
   for (const [selector, rec] of hides) {
     const base = { action: { type: "css-display-none", selector } };
     if (rec.generic) {
       const trigger = { "url-filter": ".*" };
       if (rec.unlessDomains.size) trigger["unless-domain"] = [...rec.unlessDomains];
-      out.push({ trigger, ...base });
+      everywhere.push({ trigger, ...base });
     } else if (rec.ifDomains.size) {
       // Domain-specific hide; per-domain exceptions can't combine with if-domain
       // in WebKit, so drop those (very rare).
       const ifDomains = [...rec.ifDomains].filter((d) => !rec.unlessDomains.has(d));
-      if (ifDomains.length) out.push({ trigger: { "url-filter": ".*", "if-domain": ifDomains }, ...base });
+      if (ifDomains.length) some.push({ trigger: { "url-filter": ".*", "if-domain": ifDomains }, ...base });
     }
   }
-  return out;
+  return { everywhere, some };
 }
 
 // Dedupe exceptions once (they are appended to every chunk but security's).
-const exSeen = new Set();
-const exceptions = exceptionRules.filter((r) => {
-  const k = JSON.stringify(r);
-  if (exSeen.has(k)) return false;
-  exSeen.add(k);
-  return true;
-});
+function distinct(rules) {
+  const seen = new Set();
+  return rules.filter((r) => {
+    const k = JSON.stringify(r);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+const exceptions = distinct(exceptionRules);
 
 const chunkMeta = [];
 const chunkLines = [];
@@ -479,20 +495,15 @@ let totalHide = 0;
 let totalBlock = 0;
 for (const cat of CATEGORIES) {
   const { blockRules, hides } = perCat[cat];
-  const hideRules = hideRulesOf(hides);
-  // Order: blocks, then hides, then exceptions (ignore-previous-rules must
-  // follow what it exempts). Dedupe within the category.
-  const seen = new Set();
-  const rules = [];
-  for (const r of [...blockRules, ...hideRules]) {
-    const key = JSON.stringify(r);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    rules.push(r);
-  }
-  catCounts[cat] = { block: blockRules.length, hide: hideRules.length, rules: rules.length };
+  const { everywhere, some } = hideRulesOf(hides);
+  // Order: hides for every site and the pages without them, blocks, other
+  // hides, then exceptions (ignore-previous-rules must follow what it
+  // exempts). Dedupe within the category.
+  const rules = distinct([...everywhere, ...(everywhere.length ? hideExceptions : []), ...blockRules, ...some]);
+  const hidden = everywhere.length + some.length;
+  catCounts[cat] = { block: blockRules.length, hide: hidden, rules: rules.length };
   totalBlock += blockRules.length;
-  totalHide += hideRules.length;
+  totalHide += hidden;
   totalRules += rules.length;
   if (rules.length === 0) continue;
   const after = cat === "security" ? [] : exceptions;

@@ -37,6 +37,10 @@ pub struct Converter {
     /// because WebKit's `ignore-previous-rules` only sees rules of its own
     /// compiled list.
     exceptions: Rules,
+    /// Global, too: the pages where nothing is hidden by a rule for every
+    /// site (`$generichide`). They come right after those rules, so that
+    /// they don't reach the others.
+    unhidden: Rules,
     /// Rules per chunk (`CHUNK`; smaller in tests).
     chunk: usize,
     /// `MAX_RULES` reached: the rest was not read.
@@ -78,6 +82,7 @@ impl Converter {
         Converter {
             categories: Default::default(),
             exceptions: Rules::default(),
+            unhidden: Rules::default(),
             chunk: CHUNK,
             full: false,
         }
@@ -115,6 +120,7 @@ impl Converter {
             .map(|c| c.rules.len() + c.hides.len())
             .sum::<usize>()
             + self.exceptions.len()
+            + self.unhidden.len()
     }
 
     /// `0.0.0.0 host` / `host` → block that host.
@@ -132,8 +138,9 @@ impl Converter {
     }
 
     fn filter_line(&mut self, category: usize, line: &str) {
-        // Comments, `[Adblock Plus 2.0]`.
-        if line.is_empty() || line.starts_with(['!', '[', '#']) {
+        // Comments, `[Adblock Plus 2.0]`. (`##selector` hides everywhere.)
+        let hides = line.starts_with("##") || line.starts_with("#@#");
+        if line.is_empty() || line.starts_with(['!', '[', '#']) && !hides {
             return;
         }
         // Scriptlets, HTML filters, style injection: nothing in WebKit.
@@ -175,6 +182,17 @@ impl Converter {
         let Some(filter) = url_filter(pattern) else {
             return;
         };
+        if exception && ["generichide", "ghide", "elemhide", "ehide"].contains(&options) {
+            if filter.is_ascii() {
+                self.unhidden.push(|out| {
+                    out.push_str("{\"trigger\":{\"url-filter\":");
+                    json_string(out, &filter);
+                    out.push_str(",\"resource-type\":[\"document\"]},");
+                    out.push_str("\"action\":{\"type\":\"ignore-previous-rules\"}}");
+                });
+            }
+            return;
+        }
         let Some(options) = Options::parse(options) else {
             return;
         };
@@ -240,13 +258,14 @@ impl Converter {
         hide.generic |= anywhere && !exception;
     }
 
-    /// Put the chunks together: per category its block rules, then its
-    /// hiding rules, then — in every chunk that `takes_exceptions` — all of
-    /// those.
+    /// Put the chunks together: per category what it hides on every site and
+    /// the pages without that, its block rules, its other hiding rules, then
+    /// — in every chunk that `takes_exceptions` — all of those.
     pub fn finish(self, generated: &str, sources: Vec<Source>) -> Result<Converted, String> {
         let Converter {
             categories,
             mut exceptions,
+            unhidden,
             chunk,
             full,
         } = self;
@@ -254,7 +273,7 @@ impl Converter {
             return Err("too many rules".into());
         }
         exceptions.seen = HashMap::new();
-        if exceptions.len() > chunk / 2 {
+        if exceptions.len().max(unhidden.len()) > chunk / 2 {
             return Err(format!("too many exceptions ({})", exceptions.len()));
         }
         let mut meta = Meta {
@@ -266,13 +285,16 @@ impl Converter {
         let mut all = Vec::with_capacity(categories.len());
         let mut chunks = Vec::new();
         for (i, c) in categories.into_iter().enumerate() {
-            let Category {
-                mut rules,
-                blocks,
-                hides,
-                ..
-            } = c;
-            let hidden = hides.into_iter().filter(|h| rules.push_hide(h)).count();
+            let (everywhere, some): (Vec<_>, Vec<_>) = c.hides.into_iter().partition(|h| h.generic);
+            let (mut rules, blocks) = (Rules::default(), c.blocks);
+            let mut hidden = everywhere.iter().filter(|h| rules.push_hide(h)).count();
+            if hidden > 0 {
+                rules.append(&unhidden);
+                rules.append(&c.rules);
+            } else {
+                rules = c.rules;
+            }
+            hidden += some.iter().filter(|h| rules.push_hide(h)).count();
             rules.seen = HashMap::new();
             meta.network += blocks;
             meta.hide += hidden;
@@ -389,6 +411,13 @@ impl Rules {
         self.rule.push(',');
         self.json.push_str(&self.rule);
         self.ends.push(self.json.len());
+    }
+
+    /// Add all of `others`, none of which is there yet.
+    fn append(&mut self, others: &Rules) {
+        let start = self.json.len();
+        self.json.push_str(&others.json);
+        self.ends.extend(others.ends.iter().map(|end| start + end));
     }
 
     /// Rules `range`, separated by commas.
@@ -802,8 +831,9 @@ fn matches_at(pattern: &[u8], url: &[u8], end: bool) -> bool {
     }
 }
 
-/// A selector made of element names alone (`*`, `body`, `html > body`,
-/// `div:not(.x)`): fine on a named site, but everywhere it would blank pages.
+/// A selector made of HTML's own element names alone (`*`, `body`,
+/// `html > body`, `div:not(.x)`): fine on a named site, but everywhere it
+/// would blank pages. (`amp-ad`, `topadblock` are names somebody made up.)
 fn hides_pages(selector: &str) -> bool {
     let mut rest = selector;
     while let Some(at) = rest.find(":not(") {
@@ -812,8 +842,149 @@ fn hides_pages(selector: &str) -> bool {
         }
         rest = rest[at..].split_once(')').map_or("", |(_, r)| r);
     }
-    !rest.contains(['.', '#', '['])
+    !rest.contains(['.', '#', '[']) && !names_its_own(selector)
 }
+
+/// Does a selector without classes, ids and attributes name an element that
+/// isn't HTML's?
+fn names_its_own(selector: &str) -> bool {
+    let mut inside = 0;
+    let outside = selector.replace(
+        |c: char| {
+            inside += i32::from(c == '(');
+            let in_brackets = inside > 0;
+            inside -= i32::from(c == ')');
+            in_brackets
+        },
+        "",
+    );
+    outside
+        .split([' ', '>', '+', '~'])
+        .filter_map(|part| part.split(':').next())
+        .any(|name| !name.is_empty() && name != "*" && !HTML.contains(&&*lower(name)))
+}
+
+/// The elements of HTML that pages are made of.
+const HTML: &[&str] = &[
+    "a",
+    "abbr",
+    "address",
+    "area",
+    "article",
+    "aside",
+    "audio",
+    "b",
+    "base",
+    "bdi",
+    "bdo",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "canvas",
+    "caption",
+    "center",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "data",
+    "datalist",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "dialog",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "font",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "i",
+    "iframe",
+    "img",
+    "input",
+    "ins",
+    "kbd",
+    "label",
+    "legend",
+    "li",
+    "link",
+    "main",
+    "map",
+    "mark",
+    "menu",
+    "meta",
+    "meter",
+    "nav",
+    "noscript",
+    "object",
+    "ol",
+    "optgroup",
+    "option",
+    "output",
+    "p",
+    "param",
+    "picture",
+    "pre",
+    "progress",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "script",
+    "search",
+    "section",
+    "select",
+    "slot",
+    "small",
+    "source",
+    "span",
+    "strong",
+    "style",
+    "sub",
+    "summary",
+    "sup",
+    "svg",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "title",
+    "tr",
+    "track",
+    "u",
+    "ul",
+    "var",
+    "video",
+    "wbr",
+];
 
 // ---- selectors ------------------------------------------------------------------
 
@@ -974,7 +1145,7 @@ mod tests {
     use std::fs::File;
     use std::path::Path;
 
-    use super::super::refresh::{List, LISTS, URLHAUS_HOSTS};
+    use super::super::refresh::LISTS;
     use super::*;
 
     fn convert(lists: &[(&str, bool, &str)]) -> Converted {
@@ -999,17 +1170,14 @@ mod tests {
     /// Convert the real or made-up lists in `dir`, named like the build
     /// script's cache.
     fn convert_dir(dir: &Path) -> Converted {
-        // The script's lists: ours, and one its publisher took down.
-        let mut lists: Vec<&List> = LISTS.iter().collect();
-        lists.insert(4, &URLHAUS_HOSTS);
         let mut c = Converter::new();
-        for list in &lists {
+        for list in LISTS {
             let path = dir.join(list.slug() + ".txt");
             let file = File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let file = io::BufReader::new(file);
             c.add(list.category, list.hosts, file).unwrap();
         }
-        let sources = lists.iter().map(|l| l.source()).collect();
+        let sources = LISTS.iter().map(|l| l.source()).collect();
         c.finish("2026-08-20", sources).unwrap()
     }
 
@@ -1117,6 +1285,72 @@ mod tests {
         let exceptions: String = (0..6).map(|i| format!("@@||ok{i}.example^\n")).collect();
         c.add("ads", false, exceptions.as_bytes()).unwrap();
         assert!(c.finish("2026-08-20", Vec::new()).is_err());
+    }
+
+    #[test]
+    fn what_is_hidden_everywhere_comes_first_then_the_pages_without_it() {
+        let list = "||ad.example^\n@@||good.example^\n@@||broken.example^$generichide\n\
+                    ##.box\nsite.example##.own\nkept.example#@#.box\n###top\n# ##.comment\n";
+        let kinds: Vec<String> = rules(list)
+            .iter()
+            .map(|r| {
+                let what = &r["action"]["selector"];
+                let what = what
+                    .as_str()
+                    .unwrap_or(r["action"]["type"].as_str().unwrap());
+                format!(
+                    "{what} {}",
+                    r["trigger"]["url-filter"].as_str().unwrap().len() > 2
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ".box false",
+                "#top false",
+                "ignore-previous-rules true",
+                "block true",
+                ".own false",
+                "ignore-previous-rules true"
+            ]
+        );
+        assert_eq!(
+            rules(list)[0]["trigger"]["unless-domain"][0],
+            "*kept.example"
+        );
+        // No rule for every site: no pages without them.
+        let none = rules("||ad.example^\n@@||broken.example^$generichide\n");
+        assert_eq!(none.len(), 1);
+    }
+
+    #[test]
+    fn nothing_hides_whole_pages() {
+        for s in [
+            "*",
+            "body",
+            "HTML > BODY",
+            "div:not(.x)",
+            "div:nth-child(2n + 1)",
+            "main ~ section:first-child",
+            "p:not(:first-child)",
+        ] {
+            assert!(hides_pages(s), "{s}");
+            assert!(rules(&format!("##{s}")).is_empty(), "{s}");
+        }
+        for s in [
+            "amp-ad",
+            "COOKIE-HEADER",
+            "topadblock",
+            "div > ad-slot:first-child",
+            "div.ad",
+            "#ad",
+            "[ad]",
+            "body > .ad",
+        ] {
+            assert!(!hides_pages(s), "{s}");
+            assert_eq!(rules(&format!("##{s}")).len(), 1, "{s}");
+        }
     }
 
     #[test]

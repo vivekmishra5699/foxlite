@@ -67,7 +67,21 @@ trailing$
 @@
 @@|
 ! Element hiding
-##.a-line-that-starts-with-a-hash-is-a-comment-to-both
+# a comment
+#.a-comment-too
+##.hidden-on-every-site
+###hidden-by-id
+##.hidden-on-every-site
+kept.example#@#.hidden-on-every-site
+#@#.nowhere-in-particular
+##made-up-element
+##.x:has(.y)
+@@||plain.example^$generichide
+@@||plain.example^$generichide
+@@|https://plain2.example/page|$ghide
+@@||plain3.example^$elemhide
+@@||not-this.example^$generichide,script
+||not-that.example^$generichide
 ~nothere.example##.generic-elsewhere
 ~nothere.example,~nor.example,~nothere.example##.generic-elsewhere
 ,##.generic-odd
