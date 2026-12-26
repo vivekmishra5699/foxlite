@@ -463,14 +463,14 @@ fn store_of(env: &ICoreWebView2Environment) -> Option<StoreId> {
 /// the switch is named after Chromium's own test of a web without them.
 ///
 /// For less memory, tabs of the same site share a process (different sites
-/// never do, and neither do profiles, private tabs and agents' tabs), and
-/// V8 keeps its heaps small. Both cost nothing in Speedometer 3.1;
-/// `--optimize-for-size` saves a little more, for scripts a tenth slower.
+/// never do, and neither do profiles, private tabs and agents' tabs). V8's
+/// own switches for it (`--memory-saver-mode`, `--optimize-for-size`) aren't
+/// here: they save next to nothing, and scripts get 10 to 20% slower.
 const BROWSER_ARGS: &str =
     "--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,msEdgeEnableNurturingFramework \
      --test-third-party-cookie-phaseout \
      --disable-background-networking --no-first-run \
-     --process-per-site --js-flags=--memory-saver-mode";
+     --process-per-site";
 
 /// `BROWSER_ARGS`, and what Settings adds. It stays as it was when Foxlite
 /// started, for the reason above.
