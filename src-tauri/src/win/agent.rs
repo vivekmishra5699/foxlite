@@ -795,13 +795,18 @@ pub fn set_unthrottled(webview: &Webview, on: bool) {
             }
         });
         let _ = unsafe { v.controller.SetIsVisible(on || v.on_screen()) };
+        super::memory::check(v);
     });
+}
+
+/// Does an agent work in the tab right now?
+pub fn working(label: &str) -> bool {
+    TABS.with(|t| t.borrow().get(label).is_some_and(|t| t.working))
 }
 
 /// `layout` has taken the tab off the screen.
 pub fn hidden(webview: &Webview) {
-    let working = TABS.with(|t| t.borrow().get(webview.label()).is_some_and(|t| t.working));
-    if working {
+    if working(webview.label()) {
         set_unthrottled(webview, true);
     }
 }

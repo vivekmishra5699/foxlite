@@ -599,7 +599,7 @@ fn add_chrome(app: &AppHandle, window: &Window, chrome: &str, look: Look) -> tau
         // Profiles are folders here (`win::data_folder`).
         builder = builder
             .data_directory(crate::win::data_folder(app, store_id))
-            .additional_browser_args(crate::win::BROWSER_ARGS)
+            .additional_browser_args(crate::win::browser_args(app))
             // (In a window that starts minimised it can't take the keyboard,
             // and wouldn't be made at all.)
             .focused(!crate::win::system::is_minimised(window));
@@ -628,6 +628,8 @@ fn watch_window(app: &AppHandle, window: &Window) {
     let w = window.clone();
     window.on_window_event(move |event| match event {
         tauri::WindowEvent::Resized(_) => {
+            #[cfg(windows)]
+            crate::win::memory::check_all();
             // Entering / leaving native full screen arrives as a resize.
             layout::note_fullscreen(&h, &w);
             layout::relayout(&h);

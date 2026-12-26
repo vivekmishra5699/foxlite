@@ -141,6 +141,7 @@ shared. The main files:
 | `nav.rs` | Loads: progress, the address, errors, Foxlite's own pages |
 | `cdp.rs`, `world.rs`, `*.js` | Foxlite's scripts in pages, in an isolated world |
 | `adblock.rs`, `matcher.rs` | Blocking, from the same rules as on the Mac |
+| `memory.rs` | Less memory for tabs nobody sees |
 | `requests.rs`, `privacy.rs` | What pages may ask for, HTTPS-first, cookies |
 | `downloads.rs`, `closing.rs` | Downloads, and closing a tab that has one |
 | `panel.rs`, `pane.rs`, `split.rs`, `full_screen.rs` | Views Foxlite draws itself |

@@ -12,12 +12,15 @@
 //! character that ends a word" and `$`. They are kept in that form, and
 //! found by the host they name (most of them) or by four characters that
 //! have to be in the address.
+//!
+//! There are some 200,000 of them, in memory for as long as Foxlite runs: so
+//! no rule has an allocation of its own. A list is a few long arrays.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
-use serde::Deserialize;
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 // ---- what a request is ------------------------------------------------------------
 
@@ -100,26 +103,59 @@ fn hash(bytes: &[u8]) -> u64 {
     h
 }
 
-/// The keys are hashes already.
+/// Which rules to look at for a key: pairs, sorted once all are in.
+///
+/// The key is 32 bits of whatever is looked for. Two may share them, so what
+/// is found is a rule that *may* be meant; whoever asks compares.
 #[derive(Default)]
-struct Same(u64);
+struct Index {
+    pairs: Vec<(u32, u32)>,
+    /// A bit for the keys there are: most of those asked for aren't.
+    known: Vec<u64>,
+}
 
-impl Hasher for Same {
-    fn finish(&self) -> u64 {
-        self.0
+/// Bits in `Index::known` (8 KB).
+const KNOWN: u32 = 1 << 16;
+
+impl Index {
+    fn add(&mut self, key: u32, id: u32) {
+        self.pairs.push((key, id));
     }
-    fn write(&mut self, bytes: &[u8]) {
-        self.0 = hash(bytes);
+
+    fn bit(key: u32) -> (usize, u64) {
+        let bit = key.wrapping_mul(0x9e37_79b1) >> (32 - KNOWN.ilog2());
+        ((bit / 64) as usize, 1 << (bit % 64))
     }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = n;
+
+    fn finish(&mut self) {
+        self.pairs.sort_unstable();
+        self.pairs.dedup();
+        self.pairs.shrink_to_fit();
+        if self.pairs.is_empty() {
+            return;
+        }
+        self.known = vec![0; KNOWN as usize / 64];
+        for (key, _) in &self.pairs {
+            let (at, bit) = Self::bit(*key);
+            self.known[at] |= bit;
+        }
     }
-    fn write_u32(&mut self, n: u32) {
-        self.0 = u64::from(n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+
+    fn get(&self, key: u32) -> impl Iterator<Item = u32> + '_ {
+        let (at, bit) = Self::bit(key);
+        let from = match self.known.get(at) {
+            Some(known) if known & bit != 0 => self.pairs.partition_point(|(k, _)| *k < key),
+            _ => self.pairs.len(),
+        };
+        let found = self.pairs[from..].iter();
+        found.take_while(move |(k, _)| *k == key).map(|(_, id)| *id)
     }
 }
 
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Same>>;
+/// A hash as the key of an `Index`.
+fn short(hash: u64) -> u32 {
+    (hash ^ (hash >> 32)) as u32
+}
 
 // ---- filters ----------------------------------------------------------------------
 
@@ -269,7 +305,9 @@ const NOWHERE: u32 = u32::MAX;
 struct Rule {
     /// Its place in the list.
     order: u32,
-    text: (u32, u16),
+    /// Its pattern in `List::text`: where, how long.
+    at: u32,
+    len: u16,
     kinds: u16,
     /// Into `List::domains`.
     domains: u32,
@@ -284,52 +322,60 @@ const EXACT_CASE: u8 = 16;
 const ONLY_FIRST: u8 = 32;
 const ONLY_THIRD: u8 = 64;
 
-/// Hashes of host names.
+/// Host names, as hashes in `List::hosts`: from `at` on those that stand for
+/// everything below them, too; from `exact` to `end` those that don't.
+#[derive(Clone, Copy)]
 struct Domains {
+    at: u32,
+    exact: u32,
+    end: u32,
     /// Not on these, rather than only on these.
     unless: bool,
-    /// These and everything below them.
-    all: Vec<u64>,
-    /// These alone.
-    exact: Vec<u64>,
-}
-
-impl Domains {
-    fn allow(&self, page: &[u64]) -> bool {
-        let on = page.iter().any(|h| self.all.contains(h))
-            || page.first().is_some_and(|h| self.exact.contains(h));
-        on != self.unless
-    }
 }
 
 /// A rule that hides what a selector finds.
 struct Hide {
     order: u32,
-    selector: Box<str>,
+    /// In `List::selectors`: where, how long.
+    at: u32,
+    len: u32,
     domains: u32,
 }
 
 /// The rules of one list.
+#[derive(Default)]
 pub struct List {
     pub category: String,
     rules: Vec<Rule>,
     text: Vec<u8>,
     domains: Vec<Domains>,
+    hosts: Vec<u64>,
     /// By the host their filter starts with.
-    by_host: Map<u64, Vec<u32>>,
+    by_host: Index,
     /// By four characters of their filter.
-    by_text: Map<u32, Vec<u32>>,
+    by_text: Index,
     /// By neither: always looked at.
     rest: Vec<u32>,
     hide: Vec<Hide>,
+    selectors: String,
     /// Hiding rules of one site, by host.
-    hide_at: Map<u64, Vec<u32>>,
+    hide_at: Index,
     /// For every site: by the class (`.x`) or id (`#x`) the selector is,
-    hide_simple: HashMap<Box<str>, u32>,
+    hide_simple: Index,
     /// and those that are more than that.
     hide_other: Vec<u32>,
     /// Rules that couldn't be read.
     pub skipped: usize,
+}
+
+/// What is only needed while a list is read.
+#[derive(Default)]
+struct Reading {
+    list: List,
+    /// How many rules `by_text` has for these four characters.
+    grams: HashMap<u32, u32>,
+    /// The sets of hosts so far: a site's rules share one.
+    sets: HashMap<(bool, Vec<u64>, Vec<u64>), u32>,
 }
 
 /// Four characters as a number.
@@ -368,32 +414,54 @@ fn kinds_of(names: &[Cow<str>]) -> Option<u16> {
 impl List {
     /// From a chunk of a rules file.
     pub fn read(category: &str, json: &str) -> Result<List, String> {
-        let raw: Vec<RawRule> = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        let mut list = List {
-            category: category.to_string(),
-            rules: Vec::new(),
-            text: Vec::new(),
-            domains: Vec::new(),
-            by_host: Map::default(),
-            by_text: Map::default(),
-            rest: Vec::new(),
-            hide: Vec::new(),
-            hide_at: Map::default(),
-            hide_simple: HashMap::new(),
-            hide_other: Vec::new(),
-            skipped: 0,
-        };
-        for (order, rule) in raw.into_iter().enumerate() {
-            if list.add(order as u32, rule).is_none() {
-                list.skipped += 1;
-            }
-        }
-        list.text.shrink_to_fit();
-        list.rules.shrink_to_fit();
-        list.hide.shrink_to_fit();
+        let mut from = serde_json::Deserializer::from_str(json);
+        let mut list = from
+            .deserialize_seq(Reading::default())
+            .and_then(|list| from.end().map(|()| list))
+            .map_err(|e| e.to_string())?;
+        list.category = category.to_string();
         Ok(list)
     }
+}
 
+/// Rule by rule: all of them at once would take many times the room of the
+/// list they become.
+impl<'a> Visitor<'a> for Reading {
+    type Value = List;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list of rules")
+    }
+
+    fn visit_seq<A: SeqAccess<'a>>(mut self, mut rules: A) -> Result<List, A::Error> {
+        let mut order = 0;
+        while let Some(rule) = rules.next_element::<RawRule>()? {
+            if self.add(order, rule).is_none() {
+                self.list.skipped += 1;
+            }
+            order += 1;
+        }
+        let mut l = self.list;
+        for index in [
+            &mut l.by_host,
+            &mut l.by_text,
+            &mut l.hide_at,
+            &mut l.hide_simple,
+        ] {
+            index.finish();
+        }
+        l.rules.shrink_to_fit();
+        l.text.shrink_to_fit();
+        l.domains.shrink_to_fit();
+        l.hosts.shrink_to_fit();
+        l.hide.shrink_to_fit();
+        l.selectors.shrink_to_fit();
+        l.hide_other.shrink_to_fit();
+        Ok(l)
+    }
+}
+
+impl Reading {
     fn add(&mut self, order: u32, rule: RawRule) -> Option<()> {
         let t = &rule.trigger;
         let domains = self.domains_of(t);
@@ -435,13 +503,14 @@ impl List {
         if flags & (ONLY_FIRST | ONLY_THIRD) == ONLY_FIRST | ONLY_THIRD {
             flags &= !(ONLY_FIRST | ONLY_THIRD);
         }
-        let id = self.rules.len() as u32;
-        self.index(id, &p, t.url_filter_is_case_sensitive);
-        let at = self.text.len() as u32;
-        self.text.extend(&p.text);
-        self.rules.push(Rule {
+        let len = u16::try_from(p.text.len()).ok()?;
+        self.index(&p, t.url_filter_is_case_sensitive);
+        let at = self.list.text.len() as u32;
+        self.list.text.extend(&p.text);
+        self.list.rules.push(Rule {
             order,
-            text: (at, u16::try_from(p.text.len()).ok()?),
+            at,
+            len,
             kinds,
             domains,
             flags,
@@ -455,22 +524,35 @@ impl List {
             (false, _) => (&t.if_domain, false),
             (true, false) => (&t.unless_domain, true),
         };
-        let mut d = Domains {
-            unless,
-            all: Vec::new(),
-            exact: Vec::new(),
-        };
+        let (mut all, mut exact) = (Vec::new(), Vec::new());
         for name in names {
             match name.strip_prefix('*') {
-                Some(n) => d.all.push(hash(n.trim_start_matches('.').as_bytes())),
-                None => d.exact.push(hash(name.as_bytes())),
+                Some(n) => all.push(hash(n.trim_start_matches('.').as_bytes())),
+                None => exact.push(hash(name.as_bytes())),
             }
         }
-        self.domains.push(d);
-        self.domains.len() as u32 - 1
+        let l = &mut self.list;
+        *self
+            .sets
+            .entry((unless, all, exact))
+            .or_insert_with_key(|(_, all, exact)| {
+                let at = l.hosts.len() as u32;
+                l.hosts.extend(all);
+                let middle = l.hosts.len() as u32;
+                l.hosts.extend(exact);
+                l.domains.push(Domains {
+                    at,
+                    exact: middle,
+                    end: l.hosts.len() as u32,
+                    unless,
+                });
+                l.domains.len() as u32 - 1
+            })
     }
 
-    fn index(&mut self, id: u32, p: &Pattern, exact_case: bool) {
+    /// Where to find the rule that comes next.
+    fn index(&mut self, p: &Pattern, exact_case: bool) {
+        let id = self.list.rules.len() as u32;
         if p.anchor == Anchor::Host {
             let host = p
                 .text
@@ -479,7 +561,7 @@ impl List {
             // (Without an end the name may go on: `ads.` fits `ads.x.org`.)
             let ends = host.filter(|i| matches!(p.text[*i], BREAK | b'/' | b':') && *i > 0);
             if let Some(i) = ends {
-                self.by_host.entry(hash(&p.text[..i])).or_default().push(id);
+                self.list.by_host.add(short(hash(&p.text[..i])), id);
                 return;
             }
         }
@@ -492,59 +574,82 @@ impl List {
         let best = text
             .windows(4)
             .filter(|w| w.iter().all(|b| *b > BREAK) && !COMMON.iter().any(|c| *w == *c))
-            .min_by_key(|w| self.by_text.get(&gram(w)).map_or(0, Vec::len));
+            .map(gram)
+            .min_by_key(|g| self.grams.get(g).copied().unwrap_or(0));
         match best {
-            Some(w) => self.by_text.entry(gram(w)).or_default().push(id),
-            None => self.rest.push(id),
+            Some(g) => {
+                *self.grams.entry(g).or_default() += 1;
+                self.list.by_text.add(g, id);
+            }
+            None => self.list.rest.push(id),
         }
     }
 
     fn add_hide(&mut self, order: u32, selector: &str, domains: u32, at_sites: bool) {
-        let id = self.hide.len() as u32;
-        self.hide.push(Hide {
+        let l = &mut self.list;
+        let id = l.hide.len() as u32;
+        l.hide.push(Hide {
             order,
-            selector: selector.into(),
+            at: l.selectors.len() as u32,
+            len: selector.len() as u32,
             domains,
         });
+        l.selectors.push_str(selector);
         if at_sites {
-            let d = &self.domains[domains as usize];
-            for h in d.all.iter().chain(&d.exact) {
-                self.hide_at.entry(*h).or_default().push(id);
+            let d = l.domains[domains as usize];
+            for h in &l.hosts[d.at as usize..d.end as usize] {
+                l.hide_at.add(short(*h), id);
             }
             return;
         }
         // One with several selectors is several to look up.
         let simple = |s: &str| {
-            let s = s.trim();
             let name = s.strip_prefix(['.', '#'])?;
             let plain =
                 |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii();
-            (!name.is_empty() && name.chars().all(plain)).then(|| Box::<str>::from(s))
+            (!name.is_empty() && name.chars().all(plain)).then(|| short(hash(s.as_bytes())))
         };
-        let all: Option<Vec<_>> = selector.split(',').map(simple).collect();
+        let all: Option<Vec<_>> = parts_of(selector).map(simple).collect();
         match all {
-            // (The same twice: rare, and then the first will do.)
             Some(names) => {
                 for n in names {
-                    self.hide_simple.entry(n).or_insert(id);
+                    l.hide_simple.add(n, id);
                 }
             }
-            None => self.hide_other.push(id),
+            None => l.hide_other.push(id),
         }
+    }
+}
+
+/// The selectors in one with commas.
+fn parts_of(selector: &str) -> impl Iterator<Item = &str> {
+    selector.split(',').map(str::trim)
+}
+
+impl List {
+    /// Do rules for these domains count on a page there?
+    fn allows(&self, domains: u32, page: &[u64]) -> bool {
+        if domains == NOWHERE {
+            return true;
+        }
+        let d = self.domains[domains as usize];
+        let all = &self.hosts[d.at as usize..d.exact as usize];
+        let exact = &self.hosts[d.exact as usize..d.end as usize];
+        let on =
+            page.iter().any(|h| all.contains(h)) || page.first().is_some_and(|h| exact.contains(h));
+        on != d.unless
     }
 
     fn rule_fits(&self, rule: &Rule, r: &Request) -> bool {
         if rule.kinds & r.kind == 0
             || (rule.flags & ONLY_THIRD != 0 && !r.third)
             || (rule.flags & ONLY_FIRST != 0 && r.third)
+            || !self.allows(rule.domains, &r.page)
         {
             return false;
         }
-        if rule.domains != NOWHERE && !self.domains[rule.domains as usize].allow(&r.page) {
-            return false;
-        }
-        let (at, len) = rule.text;
-        let text = &self.text[at as usize..at as usize + usize::from(len)];
+        let at = rule.at as usize;
+        let text = &self.text[at..at + usize::from(rule.len)];
         let url = if rule.flags & EXACT_CASE != 0 {
             r.url.as_bytes()
         } else {
@@ -564,30 +669,26 @@ impl List {
         }
     }
 
+    /// Every rule that may fit (some more than once).
+    fn candidates<'a>(&'a self, r: &'a Request) -> impl Iterator<Item = &'a Rule> {
+        let hosts = r
+            .hosts
+            .iter()
+            .flat_map(|(_, h)| self.by_host.get(short(*h)));
+        let texts = r.lower.as_bytes().windows(4);
+        let texts = texts.flat_map(|w| self.by_text.get(gram(w)));
+        let ids = hosts.chain(texts).chain(self.rest.iter().copied());
+        ids.map(|id| &self.rules[id as usize])
+    }
+
     /// The last rule that fits: (its place, does it excuse?).
     fn last(&self, r: &Request) -> Option<(u32, bool)> {
         let mut best: Option<&Rule> = None;
-        let mut try_all = |ids: &[u32]| {
-            for id in ids {
-                let rule = &self.rules[*id as usize];
-                if best.is_none_or(|b| rule.order > b.order) && self.rule_fits(rule, r) {
-                    best = Some(rule);
-                }
-            }
-        };
-        for (_, h) in &r.hosts {
-            if let Some(ids) = self.by_host.get(h) {
-                try_all(ids);
+        for rule in self.candidates(r) {
+            if best.is_none_or(|b| rule.order > b.order) && self.rule_fits(rule, r) {
+                best = Some(rule);
             }
         }
-        if !self.by_text.is_empty() {
-            for w in r.lower.as_bytes().windows(4) {
-                if let Some(ids) = self.by_text.get(&gram(w)) {
-                    try_all(ids);
-                }
-            }
-        }
-        try_all(&self.rest);
         best.map(|b| (b.order, b.flags & EXCUSES != 0))
     }
 
@@ -600,23 +701,15 @@ impl List {
     /// the last rule that excuses it.
     fn hides_from(&self, page: &Request) -> u32 {
         // (Only excuses matter here, not the last rule of any kind.)
-        let excuses = |ids: &[u32]| {
-            ids.iter()
-                .map(|id| &self.rules[*id as usize])
-                .filter(|r| r.flags & EXCUSES != 0 && self.rule_fits(r, page))
-                .map(|r| r.order + 1)
-                .max()
-                .unwrap_or(0)
-        };
-        let hosts = page.hosts.iter().filter_map(|(_, h)| self.by_host.get(h));
-        let texts = page.lower.as_bytes().windows(4);
-        let texts = texts.filter_map(|w| self.by_text.get(&gram(w)));
-        hosts
-            .chain(texts)
-            .chain([&self.rest])
-            .map(|ids| excuses(ids))
+        self.candidates(page)
+            .filter(|r| r.flags & EXCUSES != 0 && self.rule_fits(r, page))
+            .map(|r| r.order + 1)
             .max()
             .unwrap_or(0)
+    }
+
+    fn selector(&self, h: &Hide) -> &str {
+        &self.selectors[h.at as usize..(h.at + h.len) as usize]
     }
 
     /// The selectors to hide on this page whatever is in it.
@@ -625,11 +718,11 @@ impl List {
             return;
         }
         let from = self.hides_from(page);
-        let sites = page.page.iter().filter_map(|h| self.hide_at.get(h));
-        for id in sites.flatten().chain(&self.hide_other) {
-            let h = &self.hide[*id as usize];
-            if h.order >= from && self.hide_fits(h, page) {
-                into.push(&h.selector);
+        let sites = page.page.iter().flat_map(|h| self.hide_at.get(short(*h)));
+        for id in sites.chain(self.hide_other.iter().copied()) {
+            let h = &self.hide[id as usize];
+            if h.order >= from && self.allows(h.domains, &page.page) {
+                into.push(self.selector(h));
             }
         }
     }
@@ -637,24 +730,15 @@ impl List {
     /// Those of the names (`.class`, `#id`) in the page that are to be
     /// hidden on it.
     pub fn hide_named<'a>(&'a self, page: &Request, names: &[String], into: &mut Vec<&'a str>) {
-        if self.hide_simple.is_empty() {
-            return;
-        }
         let mut from = None;
         for name in names {
-            let Some((name, id)) = self.hide_simple.get_key_value(name.as_str()) else {
-                continue;
-            };
-            let h = &self.hide[*id as usize];
-            let from = *from.get_or_insert_with(|| self.hides_from(page));
-            if h.order >= from && self.hide_fits(h, page) {
-                into.push(name);
-            }
+            let rules = self.hide_simple.get(short(hash(name.as_bytes())));
+            into.extend(rules.map(|id| &self.hide[id as usize]).find_map(|h| {
+                let name = parts_of(self.selector(h)).find(|s| s == name)?;
+                let from = *from.get_or_insert_with(|| self.hides_from(page));
+                (h.order >= from && self.allows(h.domains, &page.page)).then_some(name)
+            }));
         }
-    }
-
-    fn hide_fits(&self, h: &Hide, page: &Request) -> bool {
-        h.domains == NOWHERE || self.domains[h.domains as usize].allow(&page.page)
     }
 
     pub fn len(&self) -> usize {
@@ -689,6 +773,21 @@ mod tests {
         for odd in ["a|b", "(x)", "x+", "a?", "[abc]", "a.b"] {
             assert_eq!(parse(odd), None, "{odd}");
         }
+    }
+
+    #[test]
+    fn an_index_finds_what_was_added() {
+        let mut index = Index::default();
+        assert_eq!(index.get(1).count(), 0);
+        for (key, id) in [(7, 3), (0, 1), (7, 2), (u32::MAX, 5), (7, 3)] {
+            index.add(key, id);
+        }
+        index.finish();
+        let found = |key| index.get(key).collect::<Vec<_>>();
+        assert_eq!(found(7), [2, 3]);
+        assert_eq!(found(0), [1]);
+        assert_eq!(found(u32::MAX), [5]);
+        assert!((1..7).all(|key| found(key).is_empty()));
     }
 
     #[test]

@@ -317,6 +317,10 @@ impl Nav {
         self.0.borrow().page.clone()
     }
 
+    pub fn audible(&self) -> bool {
+        self.0.borrow().audible
+    }
+
     pub fn own(&self) -> Option<Own> {
         self.0.borrow().own
     }
@@ -531,6 +535,7 @@ unsafe fn handlers(v: &Rc<View>) -> windows::core::Result<()> {
                         flag(|p| c.IsDocumentPlayingAudio(p))
                     });
                     v.nav.0.borrow_mut().audible = playing;
+                    super::memory::check(&v);
                     tell(&v);
                 }
             }

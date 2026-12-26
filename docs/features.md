@@ -202,7 +202,9 @@ Everything Foxlite does, in detail. The short version is in the
   where you had scrolled to. Pinned and private tabs never sleep, nor does a
   tab that uses the camera or microphone, has a download running, or has
   something typed in it that wasn't sent. Per-tab memory in the tab tooltip and
-  Settings ▸ Performance.
+  Settings ▸ Performance. On Windows, tabs you can't see also make do with less
+  memory after a few seconds, and more is done there: see
+  [memory on Windows](windows.md#memory).
 - **Appearance** — light / dark / system, seven colour themes (each with a
   light and a dark version), accent colour, frosted-glass window (or
   "reduce transparency" for an opaque frame). Geist type, Phosphor icons.
