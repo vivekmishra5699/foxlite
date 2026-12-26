@@ -223,6 +223,17 @@ pub fn may_load(url: &Url, own_store: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Does this request of a page (a picture, a script, a socket) go to this
+/// computer or the local network? On a Mac [`local_network_rules`] ask the
+/// same of WebKit.
+#[cfg(any(windows, test))]
+pub fn is_local_request(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https" | "ws" | "wss")
+            && u.host_str().is_none_or(is_private_host)
+    })
+}
+
 /// What a tool wants to do with a tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -496,9 +507,14 @@ impl Covers {
             .ok()
             .filter(|c: &Covers| c.all)
             .ok_or_else(|| {
-                "Foxlite can't find every form field of the owner's page (it is zoomed with \
-                 the trackpad, or this macOS is too old), so it takes no picture of it"
-                    .into()
+                if cfg!(windows) {
+                    "Foxlite can't find every form field of the owner's page (it is pinched \
+                     larger), so it takes no picture of it"
+                } else {
+                    "Foxlite can't find every form field of the owner's page (it is zoomed with \
+                     the trackpad, or this macOS is too old), so it takes no picture of it"
+                }
+                .into()
             })
     }
 
@@ -572,6 +588,7 @@ pub fn agent_navigation(url: &str, main_frame: bool, owner_session: bool) -> Res
 /// local names, and single-label hosts is blocked. (WebKit's rule syntax has
 /// no alternation, so one rule per pattern.) A public name that resolves to
 /// a private address (DNS rebinding) is not caught by any rule.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn local_network_rules() -> String {
     const HEAD: &str = r"^[a-z][-a-z0-9+.]*://([^/@]*@)?";
     const END: &str = r"\.?[:/]";
@@ -633,15 +650,26 @@ pub fn local_network_rules() -> String {
 
 /// How a client is identified for approvals (`procinfo::Identity::key`):
 /// `sig:<team>:<signing identifier>` for validly signed code (`apple` for
-/// Apple's own), `file:<code hash>:<path>` for anything else. Only those
+/// Apple's own; the publisher and what it calls the program on Windows),
+/// `file:<code hash>:<path>` for anything else. Only those
 /// may be remembered ("Always Allow"); saved entries of any other shape —
 /// the bare paths earlier builds saved — are dropped.
 pub fn is_trust_key(key: &str) -> bool {
     let mut parts = key.splitn(3, ':');
     match (parts.next(), parts.next(), parts.next()) {
         (Some("sig"), Some(team), Some(ident)) => !team.is_empty() && !ident.is_empty(),
-        (Some("file"), Some(hash), Some(path)) => !hash.is_empty() && path.starts_with('/'),
+        (Some("file"), Some(hash), Some(path)) => !hash.is_empty() && is_full_path(path),
         _ => false,
+    }
+}
+
+/// `/Users/a/bin/agent`; on Windows `C:\Users\a\agent.exe`,
+/// `\\server\share\agent.exe`.
+fn is_full_path(path: &str) -> bool {
+    if cfg!(windows) {
+        std::path::Path::new(path).is_absolute()
+    } else {
+        path.starts_with('/')
     }
 }
 
@@ -651,6 +679,11 @@ pub fn trust_key_label(key: &str) -> (String, String) {
     match (parts.next(), parts.next(), parts.next()) {
         (Some("sig"), Some("apple"), Some(ident)) => {
             (ident.to_string(), "signed by Apple".to_string())
+        }
+        (Some("sig"), Some(publisher), Some(ident)) if cfg!(windows) => {
+            // ("Claude Code / claude.exe": the first is its name.)
+            let name = ident.split(" / ").next().unwrap_or(ident);
+            (name.to_string(), format!("signed by {publisher}"))
         }
         (Some("sig"), Some(team), Some(ident)) => (
             ident.to_string(),
@@ -1083,7 +1116,12 @@ mod tests {
     fn only_pinned_down_identities_are_remembered() {
         assert!(is_trust_key("sig:Q6L2SF6YDW:com.anthropic.claude-code"));
         assert!(is_trust_key("sig:apple:com.apple.Terminal"));
-        assert!(is_trust_key("file:0a1b2c:/Users/a/bin/agent"));
+        let agent = if cfg!(windows) {
+            r"file:0a1b2c:C:\Users\a\bin\agent"
+        } else {
+            "file:0a1b2c:/Users/a/bin/agent"
+        };
+        assert!(is_trust_key(agent));
         for bad in [
             "/bin/zsh",
             "/Users/a/.local/share/claude/versions/2.1.3",
@@ -1105,6 +1143,28 @@ mod tests {
         // Names shown to the owner: one line, no controls, bounded.
         let shown = display_text("a\u{202e}b\nc\u{1b}[31m", 5);
         assert_eq!(shown, "ab c…");
+    }
+
+    #[test]
+    fn requests_to_the_local_network_are_known() {
+        for local in [
+            "http://localhost:3000/a.js",
+            "https://127.0.0.1/",
+            "http://192.168.1.1/admin",
+            "ws://10.0.0.5:8080/socket",
+            "wss://[::1]/",
+        ] {
+            assert!(is_local_request(local), "{local}");
+        }
+        for other in [
+            "https://example.com/?to=http://127.0.0.1/",
+            "wss://example.com/",
+            "data:text/plain,127.0.0.1",
+            "blob:http://127.0.0.1/1",
+            "not an address",
+        ] {
+            assert!(!is_local_request(other), "{other}");
+        }
     }
 
     #[test]

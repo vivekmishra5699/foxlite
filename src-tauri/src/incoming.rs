@@ -160,7 +160,7 @@ pub fn bring_forward(app: &AppHandle, win: &str) {
             let _ = w.unminimize();
         }
         let _ = w.show();
-        let _ = w.set_focus();
+        crate::windows::to_front(&w);
     }
 }
 
@@ -170,14 +170,14 @@ pub fn bring_forward(app: &AppHandle, win: &str) {
 #[derive(Serialize, Clone)]
 pub struct DefaultBrowserStatus {
     /// Foxlite opens http(s) links.
-    is_default: bool,
+    pub(crate) is_default: bool,
     /// Running from an app bundle (an un-bundled debug binary can't be the
     /// default).
-    bundled: bool,
+    pub(crate) bundled: bool,
     /// Name of the app macOS opens web links with now ("" if unknown).
-    current: String,
+    pub(crate) current: String,
     /// Something to tell the user ("" = nothing).
-    hint: String,
+    pub(crate) hint: String,
 }
 
 #[tauri::command]
@@ -350,7 +350,10 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::incoming as imp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     use super::DefaultBrowserStatus;
 

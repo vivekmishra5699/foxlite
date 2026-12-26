@@ -3,16 +3,17 @@
 //! - Chromium family (Chrome, Brave, Edge, Arc, Vivaldi, Chromium):
 //!   `Bookmarks` (JSON) and `History` (SQLite).
 //! - Firefox: `places.sqlite` of the most recently used profile.
-//! - Safari: `Bookmarks.plist` and `History.db` (macOS only lets apps read
+//! - Safari (on a Mac): `Bookmarks.plist` and `History.db` (macOS only lets apps read
 //!   these with Full Disk Access — the error says so).
 //! - Any browser's exported bookmarks file (HTML).
 //!
-//! SQLite files are read with macOS's own `/usr/bin/sqlite3` from a copy
-//! (the browser may be running and holding locks) — no database library in
-//! the app. Imported bookmarks land in an "Imported from …" folder on the
+//! SQLite files are read with macOS's own `/usr/bin/sqlite3` (Windows: its
+//! own `winsqlite3.dll`) from a copy (the browser may be running and holding
+//! locks) — no database library in the app. Imported bookmarks land in an "Imported from …" folder on the
 //! bookmarks bar; history merges into ours.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 
 use serde::Serialize;
@@ -29,7 +30,7 @@ const SAFARI_EPOCH_OFFSET: f64 = 978_307_200.0;
 /// At most this many history entries per import.
 const HISTORY_LIMIT: usize = 5000;
 
-/// A browser found on this Mac.
+/// A browser found on this computer.
 #[derive(Serialize, Clone)]
 pub struct Source {
     pub id: &'static str,
@@ -45,6 +46,7 @@ pub struct ImportResult {
 }
 
 /// (id, name, profile dir under ~/Library/Application Support)
+#[cfg(not(windows))]
 const CHROMIUM: [(&str, &str, &str); 6] = [
     ("chrome", "Google Chrome", "Google/Chrome/Default"),
     ("brave", "Brave", "BraveSoftware/Brave-Browser/Default"),
@@ -54,17 +56,58 @@ const CHROMIUM: [(&str, &str, &str); 6] = [
     ("chromium", "Chromium", "Chromium/Default"),
 ];
 
+/// (id, name, profile dir under %LOCALAPPDATA%)
+#[cfg(windows)]
+const CHROMIUM: [(&str, &str, &str); 6] = [
+    (
+        "chrome",
+        "Google Chrome",
+        r"Google\Chrome\User Data\Default",
+    ),
+    (
+        "edge",
+        "Microsoft Edge",
+        r"Microsoft\Edge\User Data\Default",
+    ),
+    (
+        "brave",
+        "Brave",
+        r"BraveSoftware\Brave-Browser\User Data\Default",
+    ),
+    ("vivaldi", "Vivaldi", r"Vivaldi\User Data\Default"),
+    (
+        "opera",
+        "Opera",
+        r"..\Roaming\Opera Software\Opera Stable\Default",
+    ),
+    ("chromium", "Chromium", r"Chromium\User Data\Default"),
+];
+
 fn home(app: &AppHandle) -> PathBuf {
+    // (Self-tests: a pretend one, `store::root_dir`.)
+    #[cfg(all(windows, debug_assertions))]
+    if let Some(dir) = crate::store::scratch_home() {
+        return dir;
+    }
     app.path().home_dir().unwrap_or_else(|_| PathBuf::from("/"))
 }
 
+/// Where other apps keep their data.
 fn app_support(app: &AppHandle) -> PathBuf {
-    home(app).join("Library/Application Support")
+    if cfg!(windows) {
+        home(app).join(r"AppData\Local")
+    } else {
+        home(app).join("Library/Application Support")
+    }
 }
 
 /// The most recently used Firefox profile's `places.sqlite`.
 fn firefox_places(app: &AppHandle) -> Option<PathBuf> {
-    let dir = app_support(app).join("Firefox/Profiles");
+    let dir = if cfg!(windows) {
+        home(app).join(r"AppData\Roaming\Mozilla\Firefox\Profiles")
+    } else {
+        app_support(app).join("Firefox/Profiles")
+    };
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
@@ -90,7 +133,7 @@ pub fn sources(app: &AppHandle) -> Vec<Source> {
             name: "Firefox",
         });
     }
-    if home(app).join("Library/Safari").exists() {
+    if cfg!(target_os = "macos") && home(app).join("Library/Safari").exists() {
         out.push(Source {
             id: "safari",
             name: "Safari",
@@ -173,7 +216,7 @@ fn add_nodes(s: &mut Store, folder: u64, nodes: Vec<Imported>) -> usize {
 
 type Loaded = (&'static str, Vec<Imported>, Vec<HistoryEntry>);
 
-// ---- SQLite via /usr/bin/sqlite3 -------------------------------------------
+// ---- SQLite ----------------------------------------------------------------
 
 /// Run `sql` on a copy of the database at `db` (plus its WAL, so recent
 /// changes are in), as JSON rows.
@@ -182,7 +225,9 @@ fn sqlite_rows(db: &Path, sql: &str) -> Result<Vec<Value>, String> {
     let _ = std::fs::create_dir_all(&tmp);
     let copy = tmp.join("db.sqlite");
     std::fs::copy(db, &copy).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
+        if cfg!(windows) {
+            format!("Another program has {} open. Close that browser and try again.", db.display())
+        } else if e.kind() == std::io::ErrorKind::PermissionDenied {
             "macOS doesn't let Foxlite read this browser's data. Allow it in System Settings ▸ Privacy & Security ▸ Full Disk Access, or export bookmarks from that browser and import the file.".to_string()
         } else {
             format!("Couldn't read {}: {e}", db.display())
@@ -194,14 +239,24 @@ fn sqlite_rows(db: &Path, sql: &str) -> Result<Vec<Value>, String> {
             let _ = std::fs::copy(&side, tmp.join(format!("db.sqlite{ext}")));
         }
     }
+    let rows = query(&copy, sql);
+    let _ = std::fs::remove_dir_all(&tmp);
+    rows
+}
+
+#[cfg(windows)]
+fn query(db: &Path, sql: &str) -> Result<Vec<Value>, String> {
+    crate::win::sqlite::rows(db, sql)
+}
+
+#[cfg(not(windows))]
+fn query(db: &Path, sql: &str) -> Result<Vec<Value>, String> {
     let out = Command::new("/usr/bin/sqlite3")
         .arg("-json")
-        .arg(&copy)
+        .arg(db)
         .arg(sql)
         .output()
-        .map_err(|e| format!("Couldn't run sqlite3: {e}"));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let out = out?;
+        .map_err(|e| format!("Couldn't run sqlite3: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }

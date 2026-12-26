@@ -81,6 +81,7 @@ pub enum NavKind {
 impl NavKind {
     /// From `WKNavigationType` (LinkActivated 0, FormSubmitted 1,
     /// BackForward 2, Reload 3, FormResubmitted 4, Other -1).
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn from_wk(t: isize) -> NavKind {
         match t {
             0 => NavKind::Link,

@@ -102,7 +102,7 @@ impl StoreKind {
     /// private one, which has no logins at all. Never one with another
     /// profile's.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    fn retry_in(self, views: &[StoreKind]) -> Option<usize> {
+    pub(crate) fn retry_in(self, views: &[StoreKind]) -> Option<usize> {
         let same = views.iter().position(|v| *v == self);
         if self != StoreKind::default() {
             return same;
@@ -160,6 +160,7 @@ pub type PermissionRemember = Box<dyn Fn(&str, &str, Permission, bool, bool)>;
 /// What the page-level WebKit hooks call back into (see
 /// `install_page_hooks`). Both run on the main thread, inside a WebKit
 /// delegate callout — so they must defer any real work to a later turn.
+#[cfg_attr(windows, allow(dead_code))]
 pub struct PageHooks {
     /// A link in the tab webview `label` was ⌘- or middle-clicked: open the
     /// URL in a new tab — in front when the flag is set (⇧⌘-click), else
@@ -4992,7 +4993,10 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::native as imp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     use super::{BlockerStatus, KeyHandler, NavHandler, PageHooks};
     use tauri::{AppHandle, Webview};
@@ -5216,8 +5220,8 @@ mod imp {
         false
     }
     #[cfg(debug_assertions)]
-    pub fn store_of(_webview: &Webview) -> StoreKind {
-        StoreKind::default()
+    pub fn store_of(_webview: &Webview) -> super::StoreKind {
+        super::StoreKind::default()
     }
     pub fn system_reduce_transparency() -> bool {
         false

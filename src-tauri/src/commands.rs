@@ -137,8 +137,10 @@ pub fn open_downloads_folder(app: AppHandle) {
 }
 
 /// Settings ▸ General ▸ Downloads: pick the folder (native panel). Returns the chosen
-/// path, or null when cancelled.
-#[tauri::command]
+/// path, or null when cancelled. (On Windows a dialog doesn't belong inside
+/// one of WebView2's calls, so it gets a thread of its own.)
+#[cfg_attr(windows, tauri::command(async))]
+#[cfg_attr(not(windows), tauri::command)]
 pub fn choose_download_dir() -> Option<String> {
     native::choose_folder()
 }
@@ -434,11 +436,7 @@ pub fn reveal_path(path: String) {
             .spawn();
     }
     #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{path}"))
-            .spawn();
-    }
+    crate::win::links::reveal(path.into());
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(dir) = std::path::Path::new(&path).parent() {
@@ -559,9 +557,22 @@ pub fn request_state(app: AppHandle, webview: tauri::Webview) {
 
 // ---- memory -----------------------------------------------------------------
 
+#[cfg(not(windows))]
 #[tauri::command]
 pub fn memory_report(app: AppHandle) -> tabs::MemoryReport {
     tabs::memory_report(&app)
+}
+
+/// (WebView2 takes a moment to say which processes are whose.)
+#[cfg(windows)]
+#[tauri::command(async)]
+pub fn memory_report(app: AppHandle) -> Option<tabs::MemoryReport> {
+    crate::win::system::learn_processes();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::win::post(move || {
+        let _ = tx.send(tabs::memory_report(&app));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
 }
 
 /// Put every background tab to sleep right now.
@@ -938,7 +949,8 @@ pub fn show_bookmark_menu(app: AppHandle, webview: tauri::Webview, id: u64, x: f
 }
 
 /// Settings ▸ Bookmarks ▸ Export… → the path written (null if cancelled).
-#[tauri::command]
+#[cfg_attr(windows, tauri::command(async))]
+#[cfg_attr(not(windows), tauri::command)]
 pub fn export_bookmarks(app: AppHandle) -> Option<String> {
     crate::bookmarks::export(&app)
 }
@@ -952,7 +964,8 @@ pub fn import_sources(app: AppHandle) -> Vec<crate::import::Source> {
 /// Settings ▸ Bookmarks ▸ Import: bring in bookmarks + history from `source` ("html" =
 /// pick an exported bookmarks file); the history into the profile of the
 /// window that asks.
-#[tauri::command]
+#[cfg_attr(windows, tauri::command(async))]
+#[cfg_attr(not(windows), tauri::command)]
 pub fn import_browser_data(
     app: AppHandle,
     webview: tauri::Webview,

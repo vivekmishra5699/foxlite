@@ -50,6 +50,17 @@ const fn act(
     }
 }
 
+/// A default that isn't the same everywhere: Windows' browsers have keys of
+/// their own for some things, and there is no ⌥⌘ (Ctrl+Alt is AltGr, which
+/// types characters).
+const fn or(mac: &'static str, windows: &'static str) -> &'static str {
+    if cfg!(windows) {
+        windows
+    } else {
+        mac
+    }
+}
+
 /// Every menu-bar item with a (possible) shortcut, in menu order. The menu
 /// takes its accelerators from here (`menu::build`).
 pub const ACTIONS: &[Action] = &[
@@ -124,7 +135,12 @@ pub const ACTIONS: &[Action] = &[
         "Shift+CmdOrCtrl+KeyB",
     ),
     // ⌥⌘L as in Safari.
-    act("downloads", "Downloads", "View", "Alt+CmdOrCtrl+KeyL"),
+    act(
+        "downloads",
+        "Downloads",
+        "View",
+        or("Alt+CmdOrCtrl+KeyL", "CmdOrCtrl+KeyJ"),
+    ),
     act(
         "toggle-vertical-tabs",
         "Toggle Vertical Tabs",
@@ -148,25 +164,45 @@ pub const ACTIONS: &[Action] = &[
         "toggle-sidebar-collapse",
         "Collapse Sidebar",
         "View",
-        "Alt+CmdOrCtrl+KeyS",
+        or("Alt+CmdOrCtrl+KeyS", "Shift+CmdOrCtrl+KeyL"),
     ),
     // Split view (`split.rs`): ⌃⌘S, S for split. Not ⌃⇧= as in Arc: AppKit
     // matches a menu key equivalent against the typed character with Shift
     // applied ("+"), so muda's "=" + Shift never fires. Not ⌘\ either (1Password's
     // global fill key), nor ⌃⌥ (VoiceOver's keys).
-    act("toggle-split", "Split View", "View", "Ctrl+CmdOrCtrl+KeyS"),
+    act(
+        "toggle-split",
+        "Split View",
+        "View",
+        or("Ctrl+CmdOrCtrl+KeyS", "Shift+CmdOrCtrl+KeyE"),
+    ),
     act("swap-split", "Swap Split Sides", "View", ""),
     act("focus-other-pane", "Focus Other Pane", "View", ""),
     // (Safari's ⇧⌘R is Reload Ignoring Cache here.)
-    act("reader", "Toggle Reader", "View", "Alt+CmdOrCtrl+KeyR"),
+    act(
+        "reader",
+        "Toggle Reader",
+        "View",
+        or("Alt+CmdOrCtrl+KeyR", "F9"),
+    ),
     act("translate", "Translate Page", "View", ""),
-    act("back", "Back", "History", "CmdOrCtrl+BracketLeft"),
-    act("forward", "Forward", "History", "CmdOrCtrl+BracketRight"),
+    act(
+        "back",
+        "Back",
+        "History",
+        or("CmdOrCtrl+BracketLeft", "Alt+ArrowLeft"),
+    ),
+    act(
+        "forward",
+        "Forward",
+        "History",
+        or("CmdOrCtrl+BracketRight", "Alt+ArrowRight"),
+    ),
     act(
         "show-history",
         "Show All History",
         "History",
-        "CmdOrCtrl+KeyY",
+        or("CmdOrCtrl+KeyY", "CmdOrCtrl+KeyH"),
     ),
     act("reopen-session", "Reopen Last Session", "History", ""),
     act(
@@ -179,13 +215,13 @@ pub const ACTIONS: &[Action] = &[
         "devtools",
         "Toggle Web Inspector",
         "Develop",
-        "Alt+CmdOrCtrl+KeyI",
+        or("Alt+CmdOrCtrl+KeyI", "Shift+CmdOrCtrl+KeyI"),
     ),
     act(
         "view-source",
         "View Page Source",
         "Develop",
-        "Alt+CmdOrCtrl+KeyU",
+        or("Alt+CmdOrCtrl+KeyU", "CmdOrCtrl+KeyU"),
     ),
     act(
         "reload-nocache",
@@ -206,13 +242,13 @@ pub const ACTIONS: &[Action] = &[
         "strip-next",
         "Select Next Tab",
         "Window",
-        "Shift+CmdOrCtrl+BracketRight",
+        or("Shift+CmdOrCtrl+BracketRight", "CmdOrCtrl+PageDown"),
     ),
     act(
         "strip-prev",
         "Select Previous Tab",
         "Window",
-        "Shift+CmdOrCtrl+BracketLeft",
+        or("Shift+CmdOrCtrl+BracketLeft", "CmdOrCtrl+PageUp"),
     ),
     // Tab groups (`groups.rs`).
     act("new-tab-group", "New Tab Group", "Window", ""),
@@ -231,6 +267,7 @@ pub const ACTIONS: &[Action] = &[
 /// Combinations macOS or the text system already uses: they're refused, so
 /// a Foxlite shortcut never shadows Quit, Copy, Spotlight… (The standard
 /// items of our own Edit / app / Window menus are among them.)
+#[cfg(not(windows))]
 const RESERVED: &[(&str, &str)] = &[
     ("CmdOrCtrl+KeyQ", "Quit"),
     ("CmdOrCtrl+KeyH", "Hide Foxlite"),
@@ -272,6 +309,35 @@ const RESERVED: &[(&str, &str)] = &[
     ("Ctrl+KeyT", "text editing"),
     ("Ctrl+KeyV", "text editing"),
     ("Ctrl+KeyY", "text editing"),
+];
+
+/// The same for Windows.
+#[cfg(windows)]
+const RESERVED: &[(&str, &str)] = &[
+    ("Ctrl+KeyZ", "Undo"),
+    ("Ctrl+KeyY", "Redo"),
+    ("Ctrl+Shift+KeyZ", "Redo"),
+    ("Ctrl+KeyX", "Cut"),
+    ("Ctrl+KeyC", "Copy"),
+    ("Ctrl+KeyV", "Paste"),
+    ("Ctrl+Shift+KeyV", "Paste as Plain Text"),
+    ("Ctrl+KeyA", "Select All"),
+    ("Ctrl+Backspace", "text editing"),
+    ("Ctrl+Delete", "text editing"),
+    ("Ctrl+ArrowLeft", "text editing"),
+    ("Ctrl+ArrowRight", "text editing"),
+    ("Ctrl+Shift+ArrowLeft", "text editing"),
+    ("Ctrl+Shift+ArrowRight", "text editing"),
+    ("Ctrl+Home", "text editing"),
+    ("Ctrl+End", "text editing"),
+    ("Alt+F4", "closing the window"),
+    ("Alt+Tab", "switching apps"),
+    ("Alt+Shift+Tab", "switching apps"),
+    ("Alt+Escape", "switching apps"),
+    ("Alt+Space", "the window menu"),
+    ("Ctrl+Escape", "the Start menu"),
+    ("Ctrl+Shift+Escape", "Task Manager"),
+    ("Ctrl+Alt+Delete", "Windows security"),
 ];
 
 // ---- accelerators -----------------------------------------------------------
@@ -377,6 +443,10 @@ impl Accel {
                 _ => return None,
             }
         }
+        if cfg!(windows) {
+            // One key there, whatever it is called.
+            a.cmd |= std::mem::take(&mut a.ctrl);
+        }
         Some(a)
     }
 
@@ -411,9 +481,29 @@ impl Accel {
         parts.join("+")
     }
 
-    /// How macOS menus write it: ⌃⌥⇧⌘ then the key ("⇧⌘T").
+    /// How the system's menus write it. macOS: ⌃⌥⇧⌘ then the key ("⇧⌘T");
+    /// Windows: "Ctrl+Shift+T".
     pub fn display(self) -> String {
         let mut s = String::new();
+        if cfg!(windows) {
+            for (on, name) in [
+                (self.cmd || self.ctrl, "Ctrl+"),
+                (self.alt, "Alt+"),
+                (self.shift, "Shift+"),
+            ] {
+                if on {
+                    s.push_str(name);
+                }
+            }
+            s.push_str(match KEYS[self.key].code {
+                "Escape" => "Esc",
+                "PageUp" => "Page Up",
+                "PageDown" => "Page Down",
+                c @ ("Tab" | "Enter" | "Backspace" | "Delete" | "Home" | "End") => c,
+                _ => KEYS[self.key].glyph,
+            });
+            return s;
+        }
         for (on, glyph) in [
             (self.ctrl, "⌃"),
             (self.alt, "⌥"),
@@ -482,6 +572,17 @@ pub fn binding(overrides: &BTreeMap<String, String>, id: &str) -> Option<Accel> 
     }
 }
 
+/// The action whose shortcut `accel` is now. (Where there is no menu bar to
+/// know them: `win::keys`.)
+#[cfg(windows)]
+pub fn action_for(app: &AppHandle, accel: Accel) -> Option<&'static str> {
+    let overrides = current_overrides(app);
+    ACTIONS
+        .iter()
+        .find(|a| binding(&overrides, a.id) == Some(accel))
+        .map(|a| a.id)
+}
+
 /// Record `accel` (None = no shortcut) for `id`, storing only a difference
 /// from the default.
 pub fn set_override(overrides: &mut BTreeMap<String, String>, id: &str, accel: Option<Accel>) {
@@ -509,7 +610,9 @@ pub enum Verdict {
 }
 
 pub fn check(overrides: &BTreeMap<String, String>, id: &str, accel: Accel) -> Verdict {
-    if !(accel.cmd || accel.ctrl || accel.is_function_key()) {
+    // (Alt with a letter types nothing on Windows.)
+    let alt = cfg!(windows) && accel.alt;
+    if !(accel.cmd || accel.ctrl || alt || accel.is_function_key()) {
         return Verdict::NeedsModifier;
     }
     if let Some((_, what)) = RESERVED
@@ -532,10 +635,16 @@ fn message(v: &Verdict, accel: Accel) -> String {
     let keys = accel.display();
     match v {
         Verdict::Ok => String::new(),
+        Verdict::NeedsModifier if cfg!(windows) => {
+            "Use Ctrl or Alt in a shortcut — other keys type characters.".into()
+        }
         Verdict::NeedsModifier => {
             "Use ⌘ or ⌃ in a shortcut — ⇧ and ⌥ alone type characters.".into()
         }
-        Verdict::Reserved(what) => format!("{keys} is reserved by macOS ({what})."),
+        Verdict::Reserved(what) => {
+            let system = if cfg!(windows) { "Windows" } else { "macOS" };
+            format!("{keys} is reserved by {system} ({what}).")
+        }
         Verdict::TakenBy(id) => format!(
             "{keys} is used by “{}”.",
             action(id).map_or(*id, |a| a.label)
@@ -602,6 +711,9 @@ fn apply(app: &AppHandle) {
 
 /// Build the menu bar afresh (a shortcut or the profile list changed).
 pub(crate) fn rebuild_menu(app: &AppHandle) {
+    if cfg!(windows) {
+        return; // No menu bar: ☰ is made anew each time, `win::keys` asks.
+    }
     match crate::menu::build(app) {
         Ok(menu) => {
             let _ = app.set_menu(menu);
@@ -884,6 +996,42 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn formats_like_windows_menus() {
+        assert_eq!(a("Shift+CmdOrCtrl+KeyT").display(), "Ctrl+Shift+T");
+        assert_eq!(a("Ctrl+Tab").display(), "Ctrl+Tab");
+        assert_eq!(a("Ctrl+Tab"), a("CmdOrCtrl+Tab"), "one key");
+        assert_eq!(a("Alt+ArrowLeft").display(), "Alt+←");
+        assert_eq!(a("CmdOrCtrl+PageDown").display(), "Ctrl+Page Down");
+        assert_eq!(a("F9").display(), "F9");
+        assert_eq!(
+            a("Ctrl+Shift+Alt+1").to_tauri(),
+            "Alt+Shift+CmdOrCtrl+Digit1"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_has_its_own_keys() {
+        let none = BTreeMap::new();
+        for (keys, want) in [
+            ("Alt+F4", Verdict::Reserved("closing the window")),
+            ("Ctrl+KeyC", Verdict::Reserved("Copy")),
+            ("Ctrl+KeyJ", Verdict::TakenBy("downloads")),
+            ("Alt+KeyK", Verdict::Ok),
+            ("Shift+KeyK", Verdict::NeedsModifier),
+        ] {
+            assert_eq!(check(&none, "new-tab", a(keys)), want, "{keys}");
+        }
+        assert_eq!(check(&none, "back", a("Alt+ArrowLeft")), Verdict::Ok);
+        // Every default has a key of its own, and none is Windows'.
+        for x in ACTIONS.iter().filter(|x| !x.default.is_empty()) {
+            assert_eq!(check(&none, x.id, a(x.default)), Verdict::Ok, "{}", x.id);
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
     fn formats_like_macos_menus() {
         assert_eq!(a("Shift+CmdOrCtrl+KeyT").display(), "⇧⌘T");
         assert_eq!(a("CmdOrCtrl+Shift+Ctrl+Alt+KeyK").display(), "⌃⌥⇧⌘K");
@@ -907,6 +1055,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn conflicts_are_found() {
         let none = BTreeMap::new();
         assert_eq!(

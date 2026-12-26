@@ -180,7 +180,7 @@
               <div class="row" data-keys="dark mode night light black white colour color">
                 <div>
                   <div class="label" id="theme-label">Theme</div>
-                  <div class="desc">Light, dark, or the same as your Mac.</div>
+                  <div class="desc">Light, dark, or the same as your <span data-win="PC">Mac</span>.</div>
                 </div>
                 <div class="ctl">
                   <div class="seg" id="theme" role="group" aria-labelledby="theme-label">
@@ -208,7 +208,7 @@
                 <div>
                   <label class="label" for="zoom">Default page zoom</label>
                   <div class="desc">
-                    For every site. <kbd>⌘</kbd> <kbd>+</kbd> and <kbd>⌘</kbd> <kbd>−</kbd>
+                    For every site. <kbd data-win="Ctrl">⌘</kbd> <kbd>+</kbd> and <kbd data-win="Ctrl">⌘</kbd> <kbd>−</kbd>
                     change one site.
                   </div>
                 </div>
@@ -335,11 +335,12 @@
                 <div>
                   <label class="label" for="mrutabs">Switch tabs by recent use</label>
                   <div class="desc">
-                    <span><kbd>⌃⇥</kbd> goes back to the tab you used last, not to the next one.</span>
+                    <span><kbd data-win="Ctrl+Tab">⌃⇥</kbd> goes back to the tab you used last, not to the next one.</span>
                     <details class="more">
                       <summary>More</summary>
                       <p>
-                        Keep <kbd>⌃</kbd> held and tap <kbd>⇥</kbd> or <kbd>⇧⇥</kbd> to move,
+                        Keep <kbd data-win="Ctrl">⌃</kbd> held and tap <kbd data-win="Tab">⇥</kbd> or
+                        <kbd data-win="Shift+Tab">⇧⇥</kbd> to move,
                         release to switch, <kbd>Esc</kbd> to cancel.
                       </p>
                     </details>
@@ -375,9 +376,9 @@
                     <span class="tb-picked" id="tb-picked" aria-live="polite">
                       Select a button to move or remove it.
                     </span>
-                    <button id="tb-left" title="Move left (⌥←)" aria-label="Move left" disabled><i data-icon="chevron-left"></i></button>
-                    <button id="tb-right" title="Move right (⌥→)" aria-label="Move right" disabled><i data-icon="chevron-right"></i></button>
-                    <button id="tb-remove" title="Remove from the toolbar (⌫)" aria-label="Remove from the toolbar" disabled><i data-icon="minus"></i>Remove</button>
+                    <button id="tb-left" title="Move left (⌥←)" data-win-title="Move left (Alt+←)" aria-label="Move left" disabled><i data-icon="chevron-left"></i></button>
+                    <button id="tb-right" title="Move right (⌥→)" data-win-title="Move right (Alt+→)" aria-label="Move right" disabled><i data-icon="chevron-right"></i></button>
+                    <button id="tb-remove" title="Remove from the toolbar (⌫)" data-win-title="Remove from the toolbar (Delete)" aria-label="Remove from the toolbar" disabled><i data-icon="minus"></i>Remove</button>
                   </div>
                   <div class="tb-avail-head">
                     <span>More buttons</span>
@@ -404,7 +405,7 @@
                       <summary>More</summary>
                       <p>
                         As you type, the address bar also shows matching bookmarks, history and
-                        past searches. Those are looked up on this Mac.
+                        past searches. Those are looked up on this <span data-win="PC">Mac</span>.
                       </p>
                     </details>
                   </div>
@@ -431,7 +432,7 @@
                       <summary id="banglist-sum">All bangs</summary>
                       <p>
                         A bang works at the start or end of a search, and on its own it opens
-                        the site. Bangs are looked up on this Mac; unknown ones search normally.
+                        the site. Bangs are looked up on this <span data-win="PC">Mac</span>; unknown ones search normally.
                       </p>
                       <div id="banglist" tabindex="0" role="group" aria-label="All bangs"></div>
                     </details>
@@ -570,10 +571,15 @@
                     <span id="itpstatus">Checking…</span>
                     <details class="more" id="itpmore" hidden>
                       <summary>More</summary>
-                      <p>
+                      <p data-only="mac">
                         WebKit's Intelligent Tracking Prevention, in normal and private tabs.
                         Sites embedded in other sites get no cookies at all, and known trackers
                         can store little. It is built into WebKit and always on.
+                      </p>
+                      <p data-only="win" hidden>
+                        In normal and private tabs. Sites embedded in other sites get no cookies
+                        at all, and Microsoft Edge's tracking prevention, which is built into the
+                        web engine, stops known trackers. Always on.
                       </p>
                     </details>
                   </div>
@@ -583,10 +589,18 @@
                 <div>
                   <label class="label" for="fpprotect">Fingerprinting protection</label>
                   <div class="desc">
-                    <span id="fpdesc">Makes it harder for sites to recognise this Mac.</span>
+                    <span id="fpdesc">Makes it harder for sites to recognise this <span data-win="PC">Mac</span>.</span>
                     <details class="more" id="fpmore">
                       <summary>More</summary>
-                      <p>
+                      <p data-only="win" hidden>
+                        What a page reads back from its drawings and sounds gets slight noise that
+                        is different in every tab and on every site, and pages see your window's
+                        size instead of your screen's, a common graphics card and at most 8
+                        processor cores. Nothing looks different. Foxlite does this with a script
+                        in every page; a site's background scripts (web workers) aren't covered.
+                        Reload a page to see the change.
+                      </p>
+                      <p data-only="mac">
                         WebKit's Advanced Fingerprinting Protection, as in Safari. What a page
                         reads back from its drawings and sounds gets slight noise that changes
                         every session, and pages see your window's size instead of your
@@ -721,7 +735,7 @@
                     <details class="more">
                       <summary>More</summary>
                       <p>
-                        Edit ▸ <i>Fill Password…</i>
+                        <span data-win="☰ ▸ More Tools">Edit</span> ▸ <i>Fill Password…</i>
                         (<kbd data-shortcut="fill-password">⌘\</kbd>) works whether this is on
                         or off.
                       </p>
@@ -734,10 +748,10 @@
               </div>
               <div class="row" data-keys="fingerprint unlock security" data-in-pane="all">
                 <div>
-                  <label class="label" for="pw-confirm">Ask for Touch ID before filling</label>
+                  <label class="label" for="pw-confirm">Ask for <span data-win="Windows Hello">Touch ID</span> before filling</label>
                   <div class="desc">
-                    Or your Mac's login password. Without it, anyone at your unlocked Mac can
-                    fill in a password and read it off the page. Showing, copying and exporting
+                    Or your <span data-win="Windows">Mac's login</span> password. Without it, anyone at your unlocked
+                    <span data-win="PC">Mac</span> can fill in a password and read it off the page. Showing, copying and exporting
                     passwords always asks.
                   </div>
                 </div>
@@ -753,7 +767,8 @@
                 <div>
                   <div class="label">Saved passwords</div>
                   <div class="desc">
-                    Kept in one encrypted file on this Mac; its key is in your Keychain. They
+                    Kept in one encrypted file on this <span data-win="PC">Mac</span>;
+                    <span data-win="only your Windows account can read its key">its key is in your Keychain</span>. They
                     are never sent anywhere, and agents can't reach them.
                   </div>
                 </div>
@@ -889,14 +904,22 @@
           <h2 id="webapps-title" tabindex="-1">Web apps</h2>
           <div class="group">
             <div class="card">
-              <div class="row" data-keys="pwa install dock application launchpad uninstall" data-in-pane="all">
+              <div class="row" data-keys="pwa install dock application launchpad uninstall start menu taskbar" data-in-pane="all">
                 <div>
                   <div class="label">Sites installed as apps</div>
                   <div class="desc">
-                    <span>☰ ▸ <i>Install Page as App…</i> gives a site its own window and Dock icon.</span>
+                    <span data-only="mac">☰ ▸ <i>Install Page as App…</i> gives a site its own window and Dock icon.</span>
+                    <span data-only="win" hidden>☰ ▸ More Tools ▸ <i>Install Page as App…</i> gives a site its own window, taskbar icon and place in the Start menu.</span>
                     <details class="more">
                       <summary>More</summary>
-                      <p>
+                      <p data-only="win" hidden>
+                        Each app signs in separately from Foxlite: its cookies and site data are
+                        its own, and uninstalling it removes them. Apps follow Foxlite's
+                        appearance, blocking and privacy settings, and open links to other sites
+                        in Foxlite. You find them in the Start menu under Foxlite Apps. If one is
+                        missing there, or Foxlite has moved, open the app once from this list.
+                      </p>
+                      <p data-only="mac">
                         Each app signs in separately from Foxlite: its cookies and site data are
                         its own, and uninstalling it removes them. Apps live in
                         ~/Applications/Foxlite Apps, so Launchpad and Spotlight find them. They
@@ -998,8 +1021,8 @@
                         tabs run in the background in a separate, temporary session, load web
                         pages only and carry a robot badge. Agents can read pages as Markdown,
                         search, take screenshots, and see console messages and network requests.
-                        macOS and its code signature name a program that asks, not the program
-                        itself. Off, nothing listens.
+                        <span data-win="Windows">macOS</span> and its code signature name a program
+                        that asks, not the program itself. Off, nothing listens.
                       </p>
                     </details>
                   </div>
@@ -1016,7 +1039,7 @@
                     <span>
                       Agents may read, never change, the page in front of you, without what you
                       typed into it. Never a private tab, Foxlite's own pages or a file on your
-                      Mac.
+                      <span data-win="PC">Mac</span>.
                     </span>
                     <details class="more">
                       <summary>More</summary>
@@ -1076,12 +1099,12 @@
                 <div>
                   <div class="label">Set up an agent</div>
                   <div class="desc">
-                    <span>Run the line for your agent once in Terminal.</span>
+                    <span>Run the line for your agent once in <span data-win="a terminal (PowerShell or Command Prompt)">Terminal</span>.</span>
                     <details class="more">
                       <summary>More</summary>
                       <p>
                         When an agent needs Foxlite and it isn't open, it starts in the
-                        background: hidden, without taking the focus.
+                        background: <span data-win="minimised">hidden</span>, without taking the focus.
                       </p>
                     </details>
                   </div>
@@ -1114,7 +1137,10 @@
                     <span id="cli-desc">Lets scripts run <i>foxlite ctl read https://example.com</i>.</span>
                     <details class="more">
                       <summary>More</summary>
-                      <p>Puts a link to this app in ~/.local/bin. No administrator password is needed.</p>
+                      <p>
+                        <span data-win="Adds a folder of this app to your Path, so it works in terminals you open afterwards.">Puts a link to this app in ~/.local/bin.</span>
+                        No administrator password is needed.
+                      </p>
                     </details>
                   </div>
                 </div>
@@ -1141,12 +1167,12 @@
                 <div>
                   <div class="label">Always allowed</div>
                   <div class="desc">
-                    <span>Programs you answered “Always Allow” for. Others ask each time Foxlite runs.</span>
+                    <span><span data-win="Programs you ticked “Always allow this program” for.">Programs you answered “Always Allow” for.</span> Others ask each time Foxlite runs.</span>
                     <details class="more">
                       <summary>More</summary>
                       <p>
                         Known by their code signature; an unsigned program only as this exact
-                        build. Commands run from a shell or a script (Terminal, node, python…)
+                        build. Commands run from a shell or a script (<span data-win="PowerShell">Terminal</span>, node, python…)
                         can only be allowed until Foxlite quits, because Foxlite can't tell them
                         apart.
                       </p>
@@ -1177,16 +1203,20 @@
             <div class="card">
               <div class="row" data-keys="developer tools devtools console debug inspect element">
                 <div>
-                  <label class="label" for="devtools">Web Inspector</label>
+                  <label class="label" for="devtools" data-win="Developer tools">Web Inspector</label>
                   <div class="desc">
                     <span>
-                      Safari's inspector, in pages loaded from now on
+                      <span data-win="Edge's DevTools">Safari's inspector</span>, in pages loaded from now on
                       (<kbd data-shortcut="devtools">⌥⌘I</kbd>).
                     </span>
                     <details class="more">
                       <summary>More</summary>
-                      <p>
+                      <p data-only="mac">
                         Also with right-click ▸ <i>Inspect Element</i>, or from the Develop menu.
+                        Foxlite's own pages can't be inspected.
+                      </p>
+                      <p data-only="win" hidden>
+                        Also with right-click ▸ <i>Inspect</i>, or ☰ ▸ <i>More Tools</i>.
                         Foxlite's own pages can't be inspected.
                       </p>
                     </details>
@@ -1209,7 +1239,7 @@
                 </div>
                 <div class="ctl">
                   <select id="uapreset">
-                    <option value="">Default (same as Safari)</option>
+                    <option value="" data-win="Default (same as Edge)">Default (same as Safari)</option>
                     <option value="chrome">Chrome</option>
                     <option value="firefox">Firefox</option>
                     <option value="mobile">iPhone Safari</option>
@@ -1235,7 +1265,7 @@
                   <div>
                     <div class="label">Foxlite</div>
                     <div class="desc">Version <span id="appversion">0.1.0</span></div>
-                    <div class="desc">A small, light browser for the Mac, built on WebKit.</div>
+                    <div class="desc" data-win="A small, light browser for Windows, built on Microsoft Edge WebView2.">A small, light browser for the Mac, built on WebKit.</div>
                   </div>
                 </div>
                 <div class="ctl"><button id="about-source" data-url="https://github.com/vivekmishra5699/foxlite" title="Foxlite's source code on GitHub">Source on GitHub</button></div>

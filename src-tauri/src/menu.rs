@@ -263,7 +263,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&bar_item(
             app,
             "clear-site-data",
-            "Clear Cookies & Site Data",
+            &literal("Clear Cookies & Site Data"),
         )?)
         .build()?;
 
@@ -313,6 +313,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 /// Settings apply here too.
 fn build_web_app(app: &AppHandle, name: &str) -> tauri::Result<Menu<tauri::Wry>> {
     use crate::webapp::{MENU_OPEN_IN_FOXLITE, MENU_RESET_PERMISSIONS, MENU_UNINSTALL};
+    let name = &literal(name);
     let app_menu = SubmenuBuilder::new(app, name)
         .about_with_text(format!("About {name}"), None)
         .separator()
@@ -405,6 +406,7 @@ fn devtools_enabled(app: &AppHandle) -> bool {
 /// A web app's ☰ menu in its title bar.
 fn build_web_app_popup(app: &AppHandle, name: &str) -> tauri::Result<Menu<tauri::Wry>> {
     use crate::webapp::{MENU_OPEN_IN_FOXLITE, MENU_RESET_PERMISSIONS, MENU_UNINSTALL};
+    let name = &literal(name);
     let mut b = MenuBuilder::new(app)
         .item(&item(app, "copy-link", "Copy Link", "")?)
         .item(&item(app, MENU_OPEN_IN_FOXLITE, "Open in Foxlite", "")?)
@@ -479,10 +481,13 @@ pub fn build_profiles_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 /// right-align it under the button so it never spills past the window edge.
 /// (Tauri doesn't expose the NSMenu to measure it; the item set is fixed, so
 /// this is stable. Slightly generous is safer than too small.)
+#[cfg(not(windows))]
 pub const POPUP_WIDTH: f64 = 232.0;
 
 /// The ☰ dropdown, as a native popup menu. No accelerator hints here (they
 /// would widen it); the same items in the menu bar show the shortcuts.
+/// Windows has no menu bar: there it is the whole menu, shortcuts and all
+/// (`build_whole_popup`).
 pub fn build_popup(
     app: &AppHandle,
     overflow: &[crate::toolbar::Overflow],
@@ -513,7 +518,8 @@ pub fn build_popup(
         b = b.item(&PredefinedMenuItem::separator(app)?);
     }
     // Layout ▸ the four layouts and their toggles.
-    let layouts = add_layout_items(app, SubmenuBuilder::new(app, "Layout"), false)?.build()?;
+    let layouts =
+        add_layout_items(app, SubmenuBuilder::new(app, "Layout"), cfg!(windows))?.build()?;
     // Profiles ▸ switch window, manage (`profiles.rs`).
     let profiles = if crate::profiles::available() {
         let mut p = SubmenuBuilder::new(app, "Profiles");
@@ -525,6 +531,9 @@ pub fn build_popup(
     } else {
         None
     };
+    if cfg!(windows) {
+        return build_whole_popup(app, b, &layouts, profiles.as_ref());
+    }
     // "Install Page as App…" — "Open in App" when this site is installed.
     crate::webapp::install::rescan_if_changed();
     let (install_text, install_enabled) = crate::webapp::install_item(app);
@@ -554,6 +563,84 @@ pub fn build_popup(
         .item(&item(app, "show-history", "History", "")?)
         .item(&item(app, "downloads", "Downloads", "")?)
         .item(&item(app, "settings", "Settings…", "")?)
+        .build()
+}
+
+/// The rest of ☰ where there is no menu bar: everything a Mac has up there
+/// (and nowhere else), the everyday things first, the others in submenus.
+fn build_whole_popup<'a>(
+    app: &'a AppHandle,
+    mut b: MenuBuilder<'a, tauri::Wry, AppHandle>,
+    layouts: &Submenu<tauri::Wry>,
+    profiles: Option<&Submenu<tauri::Wry>>,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let zoom = SubmenuBuilder::new(app, "Zoom")
+        .item(&bar_item(app, "zoom-in", "Zoom In")?)
+        .item(&bar_item(app, "zoom-out", "Zoom Out")?)
+        .item(&bar_item(app, "zoom-reset", "Actual Size")?)
+        .build()?;
+    let bookmarks = SubmenuBuilder::new(app, "Bookmarks")
+        .item(&bar_item(app, "bookmark", "Bookmark This Page")?)
+        .item(&bar_item(app, "toggle-bookmarks", "Toggle Bookmarks Bar")?)
+        .build()?;
+    let history = SubmenuBuilder::new(app, "History")
+        .item(&bar_item(app, "show-history", "Show All History")?)
+        .item(&bar_item(app, "reopen-tab", "Reopen Closed Tab")?);
+    let history = crate::reopen::add_closed(app, history)?.build()?;
+    let split = SubmenuBuilder::new(app, "Split View")
+        .item(&bar_item(app, "toggle-split", "Split View")?)
+        .item(&bar_item(app, "swap-split", "Swap Split Sides")?)
+        .item(&bar_item(app, "focus-other-pane", "Focus Other Pane")?)
+        .build()?;
+    let translate = bar_item(app, crate::translate::MENU_ID, "Translate Page")?;
+    translate.set_enabled(crate::translate::offered(app))?;
+    // "Open in App" when this site is installed.
+    crate::webapp::install::rescan_if_changed();
+    let (install_text, install_enabled) = crate::webapp::install_item(app);
+    let install = bar_item(app, crate::webapp::MENU_INSTALL, install_text)?;
+    install.set_enabled(install_enabled)?;
+    let more = SubmenuBuilder::new(app, "More Tools")
+        .item(&install)
+        .item(&bar_item(app, "open-file", "Open File…")?)
+        .item(&bar_item(app, "fill-password", "Fill Password…")?)
+        .item(&bar_item(app, "search-tabs", "Search Tabs…")?)
+        .item(&bar_item(app, "new-tab-group", "New Tab Group")?)
+        .item(&bar_item(app, "free-memory", "Sleep Background Tabs")?)
+        .separator()
+        .item(&bar_item(app, crate::reader::MENU_ID, "Toggle Reader")?)
+        .item(&translate)
+        .item(&bar_item(app, "copy-link", "Copy Page Link")?)
+        .separator()
+        .item(&bar_item(app, "reload-nocache", "Reload Ignoring Cache")?)
+        .item(&bar_item(
+            app,
+            "clear-site-data",
+            &literal("Clear Cookies & Site Data"),
+        )?)
+        .item(&bar_item(app, "devtools", "Developer Tools")?)
+        .item(&bar_item(app, "view-source", "View Page Source")?)
+        .build()?;
+    b = b
+        .item(&bar_item(app, "new-tab", "New Tab")?)
+        .item(&bar_item(app, "new-window", "New Window")?)
+        .item(&bar_item(app, "new-incognito", "New Private Tab")?);
+    if let Some(profiles) = profiles {
+        b = b.item(profiles);
+    }
+    b.separator()
+        .item(&history)
+        .item(&bookmarks)
+        .item(&bar_item(app, "downloads", "Downloads")?)
+        .separator()
+        .item(&bar_item(app, "find", "Find in Page…")?)
+        .item(&bar_item(app, "print", "Print…")?)
+        .item(&zoom)
+        .item(&layouts.clone())
+        .item(&split)
+        .item(&more)
+        .separator()
+        .item(&bar_item(app, "settings", "Settings…")?)
+        .item(&item(app, "exit", "Exit Foxlite", "")?)
         .build()
 }
 
@@ -1075,6 +1162,8 @@ pub fn handle(app: &AppHandle, id: &str) {
         "zoom-reset" => tabs::zoom_active(app, 0.0, true),
         "show-history" => tabs::open_internal(app, "history.html"),
         "settings" => tabs::open_internal(app, "settings.html"),
+        #[cfg(windows)]
+        "exit" => crate::win::privacy::request_quit(),
         "bookmark" => commands::bookmark_active(app),
         "new-window" => crate::windows::new_window(app),
         "strip-next" => tabs::select_relative(app, 1),

@@ -26,6 +26,8 @@
 //!   reads what the page says about itself, `icon.rs` draws the icon,
 //!   `scope.rs` decides what stays in the app.
 
+// (A Mac app holds a copy of the program; a Windows one starts Foxlite.)
+#[cfg_attr(windows, allow(dead_code))]
 pub mod bundle;
 pub mod icon;
 pub mod install;
@@ -35,13 +37,18 @@ pub mod scope;
 #[cfg(target_os = "macos")]
 mod macos;
 
-/// Web apps are macOS-only for now (bundles, LaunchServices, sheets).
-#[cfg(not(target_os = "macos"))]
-mod macos {
+#[cfg(windows)]
+use crate::win::apps as system;
+#[cfg(target_os = "macos")]
+use macos as system;
+
+/// Elsewhere there are no web apps.
+#[cfg(not(any(target_os = "macos", windows)))]
+mod system {
     use std::path::Path;
 
     pub fn fetch(_url: &str, _cap: usize, _timeout: f64) -> Result<Vec<u8>, String> {
-        Err("web apps are only available on macOS for now".into())
+        Err("web apps are not available on this system".into())
     }
     pub fn version_of_exe(_exe: &Path) -> Option<String> {
         None
@@ -99,6 +106,7 @@ pub struct AppMode {
 static MODE: OnceLock<AppMode> = OnceLock::new();
 
 /// Set on the re-executed process after a refresh: refresh at most once.
+#[cfg_attr(windows, allow(dead_code))]
 const REFRESHED_ENV: &str = "FOXLITE_WEBAPP_REFRESHED";
 
 /// Height (logical px) of the app-mode title bar before the chrome measures
@@ -112,6 +120,19 @@ pub const MENU_UNINSTALL: &str = "uninstall-app";
 pub const MENU_RESET_PERMISSIONS: &str = "reset-permissions";
 
 /// The user's home folder.
+#[cfg(windows)]
+pub fn home() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(home) = crate::store::scratch_home() {
+        return home;
+    }
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+/// The user's home folder.
+#[cfg(not(windows))]
 pub fn home() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -119,13 +140,21 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Where apps are installed: `~/Applications/Foxlite Apps`
-/// (`FOXLITE_WEBAPP_ROOT` overrides it in debug builds, for tests).
+/// Where apps are installed: `~/Applications/Foxlite Apps`, on Windows
+/// `%LOCALAPPDATA%\Foxlite Apps` (`FOXLITE_WEBAPP_ROOT` overrides it in
+/// debug builds, for tests).
 pub fn install_root() -> PathBuf {
     #[cfg(debug_assertions)]
     if let Some(root) = std::env::var_os("FOXLITE_WEBAPP_ROOT").filter(|r| !r.is_empty()) {
         return PathBuf::from(root);
     }
+    #[cfg(all(windows, debug_assertions))]
+    if let Some(home) = crate::store::scratch_home() {
+        return home.join("Foxlite Apps");
+    }
+    #[cfg(windows)]
+    return system::root();
+    #[cfg(not(windows))]
     home().join("Applications").join("Foxlite Apps")
 }
 
@@ -141,6 +170,8 @@ pub fn boot() {
     if let Some(b) = &bundle {
         maybe_refresh(b, &config);
     }
+    #[cfg(windows)]
+    system::become_app(&config.id);
     let data_dir = bundle::app_data_dir(&home(), &config.id);
     crate::dbg_log!("web app mode: {} ({})", config.name, config.id);
     let _ = MODE.set(AppMode {
@@ -157,6 +188,10 @@ fn detect() -> Option<(bundle::Config, Option<PathBuf>)> {
         let cfg: bundle::Config = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         return bundle::is_webapp_id(&cfg.id).then_some((cfg, None));
     }
+    #[cfg(windows)]
+    if let Some((cfg, folder)) = system::started_as() {
+        return Some((cfg, Some(folder)));
+    }
     let exe = std::env::current_exe().ok()?;
     // <Name>.app/Contents/MacOS/<exe>
     let b = exe.parent()?.parent()?.parent()?;
@@ -171,6 +206,7 @@ fn detect() -> Option<(bundle::Config, Option<PathBuf>)> {
 /// was made (or last re-recorded by Foxlite itself). `None` when it is gone
 /// or the path isn't one to copy from (`bundle::source_location_ok`) —
 /// never anything looked up by bundle id.
+#[cfg_attr(windows, allow(dead_code))]
 fn current_source(cfg: &bundle::Config) -> Option<bundle::Source> {
     let exe = PathBuf::from(&cfg.source.exe);
     if let Err(why) = bundle::source_location_ok(&exe) {
@@ -181,7 +217,7 @@ fn current_source(cfg: &bundle::Config) -> Option<bundle::Source> {
         return None;
     }
     let (size, mtime) = bundle::stamp(&exe)?;
-    let version = macos::version_of_exe(&exe).unwrap_or_else(|| cfg.source.version.clone());
+    let version = system::version_of_exe(&exe).unwrap_or_else(|| cfg.source.version.clone());
     Some(bundle::Source {
         exe: exe.to_string_lossy().into_owned(),
         bundle_id: cfg.source.bundle_id.clone(),
@@ -192,13 +228,18 @@ fn current_source(cfg: &bundle::Config) -> Option<bundle::Source> {
 }
 
 /// Does the app need a fresh copy of Foxlite?
+#[cfg_attr(windows, allow(dead_code))]
 pub fn needs_refresh(recorded: &bundle::Source, now: &bundle::Source) -> bool {
     recorded.size != now.size || recorded.mtime != now.mtime
 }
 
 /// Foxlite changed since this app was made (or last refreshed): copy the
 /// new executable in, re-sign, and start over on it. Any failure leaves the
-/// app running its current copy.
+/// app running its current copy. (On Windows it has none: it runs Foxlite.)
+#[cfg(not(unix))]
+fn maybe_refresh(_b: &Path, _cfg: &bundle::Config) {}
+
+#[cfg(unix)]
 fn maybe_refresh(b: &Path, cfg: &bundle::Config) {
     if std::env::var_os(REFRESHED_ENV).is_some() {
         return;
@@ -242,6 +283,7 @@ pub fn data_dir() -> Option<PathBuf> {
 
 /// The browser's compiled content-blocker lists, looked up (read-only) so
 /// an app doesn't compile and keep its own ~100 MB copy.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn shared_rule_store() -> Option<PathBuf> {
     let id = &MODE.get()?.config.source.bundle_id;
     if id.is_empty() || id.contains('/') || id.contains("..") {
@@ -315,7 +357,7 @@ pub fn open_window(app: &AppHandle, session: Vec<SessionWindow>) {
         Err(_) => tabs::open_home_in(app, &label, false),
     }
     if let Some(w) = app.get_window(&label) {
-        let _ = w.set_focus();
+        crate::windows::to_front(&w);
     }
 }
 
@@ -416,6 +458,14 @@ pub fn open_in_foxlite(url: &str) {
         crate::dbg_log!("web app: too many links for Foxlite at once — dropped {url}");
         return;
     }
+    #[cfg(windows)]
+    system::open_in_browser(url);
+    #[cfg(not(windows))]
+    open_with_launch_services(url);
+}
+
+#[cfg(not(windows))]
+fn open_with_launch_services(url: &str) {
     let bundle_id = MODE
         .get()
         .map(|m| m.config.source.bundle_id.clone())
@@ -750,7 +800,10 @@ mod tests {
     fn install_root_is_under_the_users_applications() {
         // (FOXLITE_WEBAPP_ROOT is not set in unit tests.)
         if std::env::var_os("FOXLITE_WEBAPP_ROOT").is_none() {
+            #[cfg(not(windows))]
             assert!(install_root().ends_with("Applications/Foxlite Apps"));
+            #[cfg(windows)]
+            assert!(install_root().ends_with("AppData/Local/Foxlite Apps"));
         }
     }
 }

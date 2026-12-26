@@ -8,7 +8,8 @@
 //! Decoding uses ImageIO (PNG, JPEG, GIF, ICO and WebP only — sniffed,
 //! size-checked from the header, decoded at most 1024 px; see `sniff` and
 //! `pick_image`), drawing uses AppKit (`NSBitmapImageRep` encodes PNG), so
-//! no image crate is needed. The decisions — corners, content box, colours,
+//! no image crate is needed. (On Windows it is WIC and Direct2D:
+//! `win/icons.rs`.) The decisions — corners, content box, colours,
 //! geometry — are pure functions over RGBA bytes, tested on their own.
 
 /// What the icon is drawn from.
@@ -32,10 +33,16 @@ pub struct Look {
 // ---- pure decisions -------------------------------------------------------------
 
 /// Plate geometry on an `s`-px canvas: (inset, plate edge, corner radius).
+/// (On Windows icons fill their square, but for a little.)
 pub fn plate(s: f64) -> (f64, f64, f64) {
-    let inset = s * 100.0 / 1024.0;
+    let (margin, round) = if cfg!(windows) {
+        (32.0, 0.2)
+    } else {
+        (100.0, 0.225)
+    };
+    let inset = s * margin / 1024.0;
     let edge = s - 2.0 * inset;
-    (inset, edge, edge * 0.225)
+    (inset, edge, edge * round)
 }
 
 /// Alpha at (x, y) of a premultiplied RGBA bitmap.
@@ -106,7 +113,7 @@ pub fn mean_luma(rgba: &[u8], w: usize, h: usize, stride: usize) -> Option<f64> 
     (n > 0).then(|| sum / n as f64)
 }
 
-fn luma((r, g, b): (u8, u8, u8)) -> f64 {
+pub(crate) fn luma((r, g, b): (u8, u8, u8)) -> f64 {
     (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64) / 255.0
 }
 
@@ -236,6 +243,7 @@ pub enum Format {
 impl Format {
     /// ImageIO's type identifier for the format (`CGImageSourceGetType`),
     /// which must agree with the sniffed one.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn uti(self) -> &'static str {
         match self {
             Format::Png => "public.png",
@@ -774,7 +782,10 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::icons as imp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     use super::{Look, Source};
 
@@ -872,7 +883,7 @@ mod tests {
 
     /// A grayscale PNG of `w`×`h` px (zlib "stored" blocks, so no deflate
     /// is needed to make one).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn gray_png(w: u32, h: u32) -> Vec<u8> {
         fn crc32(bytes: &[u8]) -> u32 {
             let mut c = 0xFFFF_FFFFu32;
@@ -925,11 +936,11 @@ mod tests {
         png
     }
 
-    /// The real ImageIO path: allowed formats decode, the size limit holds
+    /// The system's own decoder: allowed formats decode, the size limit holds
     /// before anything is decoded, SVG / PDF never reach a decoder.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
-    fn imageio_gates_type_and_size() {
+    fn the_system_gates_type_and_size() {
         assert_eq!(probe(&gray_png(64, 64)), Some(64));
         assert_eq!(probe(&gray_png(4096, 1)), Some(4096));
         assert_eq!(probe(&gray_png(4097, 1)), None, "too wide");
@@ -960,7 +971,7 @@ mod tests {
             probe(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF"),
             None
         );
-        // A file that claims to be PNG but isn't one, as ImageIO sees it.
+        // A file that claims to be PNG but isn't one, as the system sees it.
         assert_eq!(probe(b"\x89PNG\r\n\x1a\n<svg/>"), None);
     }
 
@@ -1043,6 +1054,7 @@ mod tests {
         assert!(distinct.len() >= 3, "seeds spread over the palette");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn plate_follows_the_macos_grid() {
         let (inset, edge, radius) = plate(1024.0);
@@ -1053,12 +1065,12 @@ mod tests {
         assert!((i * 2.0 + e - 16.0).abs() < 1e-9);
     }
 
-    /// Real AppKit rendering, off the main thread like the installer does:
+    /// Real rendering, off the main thread like the installer does:
     /// the app's own icon on a plate, and the letter fallback. Each PNG has
     /// the requested size and clear corners (outside the plate).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
-    fn renders_pngs_with_appkit() {
+    fn renders_pngs_with_the_system() {
         let src = Source {
             bytes: include_bytes!("../../icons/128x128.png").to_vec(),
             full_bleed: false,
@@ -1087,5 +1099,17 @@ mod tests {
         };
         let png = render(Some(&junk), &look(), 32).unwrap();
         assert_eq!(super::super::bundle::png_size(&png), Some((32, 32)));
+        // …and only a broken one: the others are drawn.
+        assert_eq!(png, render(None, &look(), 32).unwrap());
+        for bytes in [
+            include_bytes!("../../icons/128x128.png").to_vec(),
+            gray_png(64, 64),
+        ] {
+            let whole = Source {
+                bytes,
+                full_bleed: false,
+            };
+            assert_ne!(png, render(Some(&whole), &look(), 32).unwrap());
+        }
     }
 }

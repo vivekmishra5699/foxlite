@@ -5,9 +5,18 @@
 //! about itself. Used by the app (who is connecting? — [`identify`]) and by
 //! the clients (is that really Foxlite listening? is Foxlite running?).
 //! No Tauri, AppKit or WebKit here: the clients run without the GUI.
+//!
+//! On Windows the facts come from `win/processes.rs`; what is made of them
+//! ([`identify`]) is the same.
 
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+pub use crate::win::processes::{
+    exe_of, exe_of_token, file_id, parent_and_uid, peer_of, peer_token, signature_of, AuditToken,
+};
 
 /// The process id and user id of a connected Unix socket's peer.
 #[cfg(target_os = "macos")]
@@ -36,7 +45,7 @@ pub fn peer_of(sock: &impl AsRawFd) -> Option<(i32, u32)> {
     Some((pid, uid))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn peer_of(_sock: &impl AsRawFd) -> Option<(i32, u32)> {
     None
 }
@@ -54,7 +63,7 @@ pub fn exe_of(pid: i32) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn exe_of(pid: i32) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
@@ -79,7 +88,7 @@ pub fn parent_and_uid(pid: i32) -> Option<(i32, u32)> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn parent_and_uid(_pid: i32) -> Option<(i32, u32)> {
     None
 }
@@ -120,13 +129,14 @@ pub fn args_of(pid: i32) -> Option<Vec<String>> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn args_of(_pid: i32) -> Option<Vec<String>> {
     None
 }
 
 /// `KERN_PROCARGS2` layout: argc (i32), the exec path, NUL padding, then
 /// argc NUL-terminated arguments (then the environment).
+#[cfg(any(unix, test))]
 pub fn parse_procargs(buf: &[u8]) -> Option<Vec<String>> {
     let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?) as usize;
     let mut i = 4;
@@ -174,19 +184,35 @@ pub fn all_pids() -> Vec<i32> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn all_pids() -> Vec<i32> {
     Vec::new()
 }
 
+#[cfg(unix)]
 pub fn own_uid() -> u32 {
     // SAFETY: getuid cannot fail.
     unsafe { libc::getuid() }
 }
 
+/// (Accounts have no numbers on Windows: this one is 0, any other 1.)
+#[cfg(windows)]
+pub fn own_uid() -> u32 {
+    crate::win::processes::ME
+}
+
 /// Resolve symlinks (the `foxlite` command is a link to the app's binary).
 pub fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // Windows answers with the long form, which programs and people don't
+    // know what to do with: \\?\C:\… is C:\….
+    #[cfg(windows)]
+    if let Some(rest) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(rest);
+        }
+    }
+    p
 }
 
 /// The `.app` bundle an executable sits in (`…/X.app/Contents/MacOS/x`).
@@ -210,6 +236,10 @@ pub fn bundle_of(exe: &Path) -> Option<PathBuf> {
 pub fn is_foxlite_exe(exe: &Path, own: &Path) -> bool {
     if canonical(exe) == canonical(own) {
         return true;
+    }
+    #[cfg(windows)]
+    if is_named(exe, "foxlite") {
+        return crate::win::processes::about(exe).product == "Foxlite";
     }
     let Some(bundle) = bundle_of(exe) else {
         return false;
@@ -254,6 +284,7 @@ pub fn same_program(exe: &Path, own: &Path, peer_cdhash: Option<&str>) -> bool {
 }
 
 /// (device, inode) of a file.
+#[cfg(unix)]
 fn file_id(p: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(p).ok()?;
@@ -263,10 +294,12 @@ fn file_id(p: &Path) -> Option<(u64, u64)> {
 /// A process's audit token (`audit_token_t`): its pid *and* pid version,
 /// which changes when it execs — so it names one executable image of one
 /// process, and goes stale if the peer execs another program or exits.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct AuditToken(pub [u32; 8]);
 
+#[cfg(unix)]
 impl AuditToken {
     pub fn pid(&self) -> i32 {
         self.0[5] as i32
@@ -297,7 +330,7 @@ pub fn peer_token(sock: &impl AsRawFd) -> Option<AuditToken> {
     (rc == 0 && len as usize == std::mem::size_of::<AuditToken>() && t.pid() > 0).then_some(t)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn peer_token(_sock: &impl AsRawFd) -> Option<AuditToken> {
     None
 }
@@ -317,7 +350,7 @@ pub fn exe_of_token(token: &AuditToken) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn exe_of_token(token: &AuditToken) -> Option<String> {
     exe_of(token.pid())
 }
@@ -329,10 +362,14 @@ pub fn exe_of_token(token: &AuditToken) -> Option<String> {
 pub struct Signature {
     /// Validly signed with a certificate from Apple: the team (`apple` for
     /// Apple's own code), the signing identifier, the signing certificate's
-    /// name, and the bundle's name (from its sealed Info.plist).
+    /// name, and the bundle's name (from its sealed Info.plist). On Windows,
+    /// with a certificate Windows trusts: the publisher (its name and where
+    /// it is), the product and file name it gives the program, the
+    /// certificate's name, and the program's description.
     pub signed: Option<Signed>,
     /// The running code's code-directory hash (hex), when it has one
-    /// (ad-hoc and linker-signed code too — every arm64 program).
+    /// (ad-hoc and linker-signed code too — every arm64 program). On
+    /// Windows, the SHA-256 of an unsigned program's file.
     pub cdhash: Option<String>,
 }
 
@@ -597,7 +634,7 @@ pub fn signature_of(g: Guest) -> Signature {
     sec::of(g)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn signature_of(_g: Guest) -> Signature {
     Signature::default()
 }
@@ -610,7 +647,11 @@ pub fn own_cdhash() -> Option<&'static str> {
         {
             sec::own().cdhash
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            crate::win::processes::hash_of(&std::env::current_exe().ok()?)
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             None
         }
@@ -727,12 +768,33 @@ pub fn is_generic(exe: &str) -> bool {
         "jshell",
         "cargo",
         "go",
+        // Windows' own
+        "cmd",
+        "powershell",
+        "conhost",
+        "openconsole",
+        "wscript",
+        "cscript",
+        "mshta",
+        "rundll32",
+        "runas",
+        "forfiles",
+        "wsl",
+        "wslhost",
+        "py",
+        "pyw",
+        "winpty",
+        "winpty-agent",
+        "busybox",
+        "gsudo",
     ];
-    let file = Path::new(exe)
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(exe)
-        .to_ascii_lowercase();
+    let file = file_name(exe).to_ascii_lowercase();
+    let file = if cfg!(windows) {
+        let bare = file.strip_suffix(".exe").or(file.strip_suffix(".com"));
+        bare.map(String::from).unwrap_or(file)
+    } else {
+        file
+    };
     // python3.12 → python, node22 → node, perl5.34 → perl, ruby-3.3 → ruby
     let base = file.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-');
     let base = if base.is_empty() { file.as_str() } else { base };
@@ -759,6 +821,27 @@ fn terminal_name(exe: &str, sig: &Signature) -> Option<&'static str> {
             return Some(n);
         }
     }
+    #[cfg(windows)]
+    {
+        const BY_FILE: &[(&str, &str)] = &[
+            ("windowsterminal", "Windows Terminal"),
+            ("mintty", "mintty"),
+            ("conemu", "ConEmu"),
+            ("conemu64", "ConEmu"),
+            ("alacritty", "Alacritty"),
+            ("wezterm-gui", "WezTerm"),
+            ("hyper", "Hyper"),
+            ("warp", "Warp"),
+            ("tabby", "Tabby"),
+            ("rio", "Rio"),
+            ("sshd", "a remote login (SSH)"),
+            ("sshd-session", "a remote login (SSH)"),
+        ];
+        let of = BY_FILE.iter().find(|(f, _)| is_named(Path::new(exe), f));
+        if let Some((_, n)) = of {
+            return Some(n);
+        }
+    }
     let file = Path::new(exe).file_name().and_then(|f| f.to_str())?;
     match file {
         "tmux" => Some("tmux"),
@@ -766,6 +849,50 @@ fn terminal_name(exe: &str, sig: &Signature) -> Option<&'static str> {
         "zellij" => Some("zellij"),
         "sshd" | "sshd-session" | "mosh-server" => Some("a remote login (SSH)"),
         _ => None,
+    }
+}
+
+/// Is the program at `exe` called `name` (without `.exe`)?
+#[cfg(windows)]
+fn is_named(exe: &Path, name: &str) -> bool {
+    exe.file_stem()
+        .and_then(|f| f.to_str())
+        .is_some_and(|f| f.eq_ignore_ascii_case(name))
+}
+
+/// What the owner calls a shell on Windows.
+#[cfg(windows)]
+fn shell_name(exe: &str) -> String {
+    let name = [
+        ("cmd", "Command Prompt"),
+        ("powershell", "Windows PowerShell"),
+        ("pwsh", "PowerShell"),
+        ("bash", "Bash"),
+    ]
+    .into_iter()
+    .find(|(f, _)| is_named(Path::new(exe), f));
+    match name {
+        Some((_, n)) => n.into(),
+        None => super::policy::display_text(&file_name(exe), 40),
+    }
+}
+
+/// A program that only runs others, by its file's name or by the name its
+/// publisher gave the file (a renamed copy is still one); a terminal too,
+/// when it runs `foxlite` itself (`wt foxlite …`).
+fn runs_others(exe: &str, sig: &Signature) -> bool {
+    if is_generic(exe) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let built_as = crate::win::processes::about(Path::new(exe)).original;
+        !built_as.is_empty() && is_generic(&built_as) || terminal_name(exe, sig).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sig;
+        false
     }
 }
 
@@ -888,10 +1015,17 @@ pub fn identify(token: &AuditToken, own: &Path) -> Result<Identity, String> {
                 key: format!("session:background:{peer}"),
                 name: "background process".into(),
                 title: "Allow a background process to control Foxlite?".into(),
-                detail: format!(
-                    "{path} was started by macOS (launchd), not by a program you are \
-                     using — Foxlite can't tell what asked for it."
-                ),
+                detail: if cfg!(windows) {
+                    format!(
+                        "{path} was started by Windows, or by a program that has ended — \
+                         Foxlite can't tell what asked for it."
+                    )
+                } else {
+                    format!(
+                        "{path} was started by macOS (launchd), not by a program you are \
+                         using — Foxlite can't tell what asked for it."
+                    )
+                },
                 path: peer.clone(),
                 via: Some(peer),
                 remember: false,
@@ -911,14 +1045,28 @@ pub fn identify(token: &AuditToken, own: &Path) -> Result<Identity, String> {
         let sig = peer_sig.unwrap_or_else(|| signature_of(Guest::Token(*token)));
         (token.pid(), peer, sig, None)
     };
-    if is_generic(&direct) {
+    if runs_others(&direct, &direct_sig) {
         // A shell or interpreter ran it: name what is behind it, for this
         // run of Foxlite only.
-        let up = parent_and_uid(direct_pid)
-            .filter(|(_, uid)| *uid == own_uid())
-            .and_then(|(ppid, _)| responsible(ppid));
+        let up = if is_generic(&direct) || terminal_name(&direct, &direct_sig).is_none() {
+            parent_and_uid(direct_pid)
+                .filter(|(_, uid)| *uid == own_uid())
+                .and_then(|(ppid, _)| responsible(ppid))
+        } else {
+            Some((direct_pid, direct.clone()))
+        };
         let what = super::policy::display_text(&file_name(&direct), 40);
         let (title, name, key_tail) = match &up {
+            // (Started from the desktop: that is no program of the owner's.)
+            #[cfg(windows)]
+            Some((_, exe)) if is_named(Path::new(exe), "explorer") => {
+                let shell = shell_name(&direct);
+                (
+                    format!("Allow programs run from {shell} to control Foxlite?"),
+                    shell,
+                    exe.clone(),
+                )
+            }
             Some((pid, exe)) => {
                 let sig = signature_of(Guest::Pid(*pid));
                 let (app, _) = describe(exe, &sig);
@@ -980,7 +1128,9 @@ pub fn identify(token: &AuditToken, own: &Path) -> Result<Identity, String> {
 }
 
 /// A running Foxlite browser (not a `foxlite mcp` / `ctl` client, not an
-/// installed web app) of this user, other than this process.
+/// installed web app) of this user, other than this process. (On Windows it
+/// is found by its window: `win::incoming::window_for`.)
+#[cfg(unix)]
 pub fn running_app(own: &Path) -> Option<i32> {
     let me = std::process::id() as i32;
     let uid = own_uid();
@@ -1040,6 +1190,7 @@ mod tests {
         assert_eq!(plist_identifier("<plist/>"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn this_process_is_visible_to_itself() {
         let me = std::process::id() as i32;
@@ -1057,16 +1208,17 @@ mod tests {
 
     #[test]
     fn socket_peers_are_resolved() {
-        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (a, b) = crate::agent::sock::Stream::pair().unwrap();
         let (pid, uid) = peer_of(&a).expect("peer");
         assert_eq!(pid, std::process::id() as i32);
         assert_eq!(uid, own_uid());
         drop(b);
     }
 
+    #[cfg(unix)]
     #[test]
     fn audit_tokens_name_this_image() {
-        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (a, b) = crate::agent::sock::Stream::pair().unwrap();
         let t = peer_token(&a).expect("token");
         assert_eq!(t.pid(), std::process::id() as i32);
         let exe = exe_of_token(&t).expect("path");
@@ -1110,5 +1262,48 @@ mod tests {
         ] {
             assert!(!is_generic(real), "{real}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_programs_are_told_apart_too() {
+        for generic in [
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.EXE",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Users\a\AppData\Local\Programs\Python\Python313\python3.13.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ] {
+            assert!(is_generic(generic), "{generic}");
+        }
+        for real in [
+            r"C:\Users\a\.local\bin\claude.exe",
+            r"C:\Users\a\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            r"C:\Windows\explorer.exe",
+        ] {
+            assert!(!is_generic(real), "{real}");
+        }
+        let none = Signature::default();
+        let wt = r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1\WindowsTerminal.exe";
+        assert_eq!(terminal_name(wt, &none), Some("Windows Terminal"));
+        assert!(runs_others(wt, &none) && !is_generic(wt));
+        assert_eq!(shell_name(r"C:\Windows\System32\cmd.exe"), "Command Prompt");
+        // A copy under another name is still what it was built as.
+        let cmd = std::env::temp_dir().join(format!("fx-agent-{}.exe", std::process::id()));
+        std::fs::copy(r"C:\Windows\System32\cmd.exe", &cmd).unwrap();
+        assert!(runs_others(&cmd.to_string_lossy(), &none));
+        let _ = std::fs::remove_file(&cmd);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_are_the_ones_people_know() {
+        let own = canonical(&std::env::current_exe().unwrap());
+        assert!(!own.to_string_lossy().starts_with(r"\\?\"), "{own:?}");
+        assert!(own.exists());
+        assert!(is_foxlite_exe(&own, &own));
+        let other = Path::new(r"C:\Windows\explorer.exe");
+        assert!(!is_foxlite_exe(other, &own) && !same_program(other, &own, None));
     }
 }

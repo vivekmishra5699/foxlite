@@ -22,7 +22,7 @@ pub enum Reply {
 
 /// The status line's part of the decision, before any body is read: `None` =
 /// go on.
-fn refuse(status: isize, expected: i64, cap: u64, conditional: bool) -> Option<String> {
+pub(crate) fn refuse(status: isize, expected: i64, cap: u64, conditional: bool) -> Option<String> {
     match status {
         // (`expected` is -1 when the server doesn't say.)
         200 => (expected > cap as i64).then(|| "the list is too large".into()),
@@ -34,7 +34,10 @@ fn refuse(status: isize, expected: i64, cap: u64, conditional: bool) -> Option<S
 #[cfg(target_os = "macos")]
 pub use mac::get;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub use crate::win::http::get_list as get;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn get(
     _url: &str,
     _have: Option<&Validators>,

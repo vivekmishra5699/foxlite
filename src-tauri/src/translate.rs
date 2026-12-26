@@ -154,7 +154,10 @@ pub fn system_language() -> String {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub use crate::win::system::language as system_language;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn system_language() -> String {
     std::env::var("LANG")
         .ok()
@@ -224,13 +227,18 @@ pub fn init(app: &AppHandle) {
 /// What the View-menu item was last set to (2 = unknown).
 static MENU_ENABLED: AtomicU8 = AtomicU8::new(2);
 
+/// Can the page in front be translated?
+pub fn offered(app: &AppHandle) -> bool {
+    state::lock(app)
+        .active_tab()
+        .is_some_and(|t| translatable(&t.url, t.incognito))
+}
+
 /// Keep View ▸ Translate Page enabled only for eligible pages. Called with
 /// every (coalesced) tab-state push and on window focus; touches the menu
 /// only when the answer changes.
 pub fn sync_menu(app: &AppHandle) {
-    let ok = state::lock(app)
-        .active_tab()
-        .is_some_and(|t| translatable(&t.url, t.incognito));
+    let ok = offered(app);
     if MENU_ENABLED.swap(ok as u8, Ordering::AcqRel) == ok as u8 {
         return;
     }

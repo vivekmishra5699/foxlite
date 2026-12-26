@@ -20,10 +20,11 @@ use url::Url;
 
 /// Where the page comes from, as far as WebKit knows (see
 /// `https_first::OWN_PAGE`).
+#[cfg_attr(windows, allow(dead_code))]
 pub const PAGE: &str = "foxlite-page://error/";
 /// Where Try Again leads. Never loaded.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const AGAIN: &str = "foxlite-page://error/again";
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) const AGAIN: &str = "foxlite-page://error/again";
 
 /// What went wrong, as far as it changes what one can do about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +89,7 @@ pub fn problem(domain: &str, code: isize) -> Option<Problem> {
 }
 
 /// Only what the owner sees as an address gets the page.
-fn has_page(url: &str) -> bool {
+pub(crate) fn has_page(url: &str) -> bool {
     Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "file"))
 }
 
@@ -121,7 +122,11 @@ fn wording(problem: Problem) -> (&'static str, &'static str) {
         ),
         Offline => (
             "You’re offline",
-            "This Mac isn’t connected to the internet. {} opens by itself once it is.",
+            if cfg!(windows) {
+                "This PC isn’t connected to the internet. {} opens by itself once it is."
+            } else {
+                "This Mac isn’t connected to the internet. {} opens by itself once it is."
+            },
         ),
         TimedOut => (
             "The site took too long to answer",
@@ -141,7 +146,11 @@ fn wording(problem: Problem) -> (&'static str, &'static str) {
         ),
         CertificateDate => (
             "The connection isn’t private",
-            "The certificate of {} is out of date, so Foxlite can’t tell whether it is the real one. If the date on this Mac is wrong, set it and try again.",
+            if cfg!(windows) {
+                "The certificate of {} is out of date, so Foxlite can’t tell whether it is the real one. If the date on this PC is wrong, set it and try again."
+            } else {
+                "The certificate of {} is out of date, so Foxlite can’t tell whether it is the real one. If the date on this Mac is wrong, set it and try again."
+            },
         ),
         NotSecure => (
             "Can’t connect securely",
@@ -165,7 +174,11 @@ fn wording(problem: Problem) -> (&'static str, &'static str) {
         ),
         Other(_) => (
             "The page didn’t open",
-            "Something went wrong between this Mac and {}.",
+            if cfg!(windows) {
+                "Something went wrong between this PC and {}."
+            } else {
+                "Something went wrong between this Mac and {}."
+            },
         ),
         Crashes => (
             "This page keeps crashing",
@@ -190,7 +203,7 @@ pub fn html(problem: Problem, url: &str) -> String {
     };
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{title}</title><style>
-:root{{color-scheme:light dark;--bg:#efeef3;--card:#fff;--text:#1b1921;--dim:#625e6c;--accent:#b5520f;--on-accent:#fff;font:15px/1.55 -apple-system,BlinkMacSystemFont,sans-serif}}
+:root{{color-scheme:light dark;--bg:#efeef3;--card:#fff;--text:#1b1921;--dim:#625e6c;--accent:#b5520f;--on-accent:#fff;font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}}
 @media (prefers-color-scheme:dark){{:root{{--bg:#151418;--card:#222127;--text:#f1eff6;--dim:#a7a2b4;--accent:#f28c45;--on-accent:#1e1007}}}}
 body{{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}}
 main{{box-sizing:border-box;width:min(480px,100% - 48px);margin:24px 0;padding:32px 32px 28px;border-radius:22px;background:var(--card);box-shadow:0 0 0 .5px rgba(127,127,127,.3),0 24px 60px -24px rgba(0,0,0,.4)}}
@@ -226,6 +239,13 @@ fn crashes_again(crashed: &mut Vec<(String, Instant)>, label: &str, now: Instant
     crashed.retain(|(l, _)| l != label);
     crashed.push((label.to_string(), now));
     again
+}
+
+/// The same, from outside.
+#[cfg(windows)]
+pub fn crashed(label: &str, now: Instant) -> bool {
+    let mut crashed = CRASHED.lock().unwrap_or_else(|e| e.into_inner());
+    crashes_again(&mut crashed, label, now)
 }
 
 // ---- app glue ---------------------------------------------------------------------
@@ -442,7 +462,12 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod imp {
+    pub use crate::win::nav::on_again;
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     pub fn on_again(_again: super::Again) {}
 }
@@ -507,7 +532,11 @@ mod tests {
         assert!(!page.contains("secret") && !page.contains("token"));
         assert_eq!(whose("https://a.example:443/"), "a.example");
         assert_eq!(whose("http://localhost:3000/x"), "localhost:3000");
-        let page = html(Problem::NoFile, "file:///Users/me/%3Cb%3Ex%20y.html");
+        let drive = if cfg!(windows) { "/C:" } else { "" };
+        let page = html(
+            Problem::NoFile,
+            &format!("file://{drive}/Users/me/%3Cb%3Ex%20y.html"),
+        );
         assert!(page.contains("<b>&lt;b&gt;x y.html</b>"), "{page}");
     }
 

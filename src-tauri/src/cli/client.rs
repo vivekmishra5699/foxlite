@@ -17,7 +17,6 @@
 
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,6 +26,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::agent::procinfo;
+use crate::agent::sock::Stream;
 use crate::agent::wire::{
     self, ClientInfo, ErrorCode, Request, Response, Role, WireError, MAX_RESPONSE_LINE,
 };
@@ -52,8 +52,14 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn from_env() -> Endpoint {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let data_dir = wire::data_dir_for(&home);
+        #[cfg(unix)]
+        let (data_dir, socket_in) = {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let dir = wire::data_dir_for(&home);
+            (dir.clone(), dir)
+        };
+        #[cfg(windows)]
+        let (data_dir, socket_in) = crate::win::command::folders();
         let own_exe = std::env::current_exe()
             .map(|p| procinfo::canonical(&p))
             .unwrap_or_default();
@@ -68,7 +74,7 @@ impl Endpoint {
             verify_server: over.is_none(),
             socket: over
                 .map(PathBuf::from)
-                .unwrap_or_else(|| wire::socket_path_in(&data_dir)),
+                .unwrap_or_else(|| wire::socket_path_in(&socket_in)),
             may_launch: std::env::var("FOXLITE_AGENT_NO_LAUNCH").ok().as_deref() != Some("1"),
             data_dir,
             own_exe,
@@ -134,8 +140,8 @@ pub fn diagnose(enabled: bool, running: bool, may_launch: bool) -> Diagnosis {
 }
 
 /// Connect to the socket and check who listens there.
-fn connect_once(ep: &Endpoint) -> std::io::Result<UnixStream> {
-    let s = UnixStream::connect(&ep.socket)?;
+fn connect_once(ep: &Endpoint) -> std::io::Result<Stream> {
+    let s = Stream::connect(&ep.socket)?;
     if ep.verify_server {
         // This user's, and this very program (by the listener's audit
         // token: the image that is listening now).
@@ -173,6 +179,16 @@ fn launch(ep: &Endpoint) -> Result<(), String> {
     if !ep.may_launch {
         return Err("starting Foxlite is disabled (FOXLITE_AGENT_NO_LAUNCH)".into());
     }
+    start(ep)
+}
+
+#[cfg(windows)]
+fn start(ep: &Endpoint) -> Result<(), String> {
+    crate::win::command::launch(&ep.own_exe)
+}
+
+#[cfg(unix)]
+fn start(ep: &Endpoint) -> Result<(), String> {
     let mut cmd = match procinfo::bundle_of(&ep.own_exe) {
         Some(bundle) => {
             let mut c = std::process::Command::new("/usr/bin/open");
@@ -196,9 +212,17 @@ fn launch(ep: &Endpoint) -> Result<(), String> {
         .map_err(|e| format!("could not start Foxlite ({}): {e}", ep.own_exe.display()))
 }
 
+/// Does Foxlite run (whatever became of its socket)?
+fn is_running(ep: &Endpoint) -> bool {
+    #[cfg(unix)]
+    return procinfo::running_app(&ep.own_exe).is_some();
+    #[cfg(windows)]
+    crate::win::incoming::window_for(&ep.data_dir).is_some()
+}
+
 /// Reach Foxlite's socket: connect, or explain, or start Foxlite and wait.
 /// `notify` gets progress lines for a human (stderr).
-pub fn reach(ep: &Endpoint, notify: &dyn Fn(&str)) -> Result<UnixStream, ConnectError> {
+pub fn reach(ep: &Endpoint, notify: &dyn Fn(&str)) -> Result<Stream, ConnectError> {
     let first = match connect_once(ep) {
         Ok(s) => return Ok(s),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -208,7 +232,7 @@ pub fn reach(ep: &Endpoint, notify: &dyn Fn(&str)) -> Result<UnixStream, Connect
     };
     let settings = std::fs::read_to_string(ep.data_dir.join("settings.json")).ok();
     let enabled = control_enabled(settings.as_deref()) || !ep.verify_server;
-    let running = enabled && procinfo::running_app(&ep.own_exe).is_some();
+    let running = enabled && is_running(ep);
     match diagnose(enabled, running, ep.may_launch) {
         Diagnosis::Disabled => Err(ConnectError::new(
             ErrorCode::Unavailable,
@@ -262,7 +286,7 @@ pub fn reach(ep: &Endpoint, notify: &dyn Fn(&str)) -> Result<UnixStream, Connect
 /// A live, approved connection: calls are multiplexed by id; a reader
 /// thread hands each answer to its caller.
 pub struct Conn {
-    writer: Mutex<UnixStream>,
+    writer: Mutex<Stream>,
     pending: Arc<Mutex<HashMap<u64, Sender<Response>>>>,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
@@ -273,7 +297,7 @@ pub struct Conn {
 impl Conn {
     /// Say hello on `stream` and wait for the owner's approval.
     pub fn handshake(
-        stream: UnixStream,
+        stream: Stream,
         role: Role,
         info: Option<ClientInfo>,
         notify: &dyn Fn(&str),
@@ -329,8 +353,11 @@ impl Conn {
                 rx.recv_timeout(APPROVAL_WAIT).map_err(|_| {
                     WireError::new(
                         ErrorCode::Timeout,
-                        "Foxlite didn't get an answer to its \"allow this program?\" prompt in time. \
-                         Answer it in Foxlite (click its Dock icon) and try again.",
+                        format!(
+                            "Foxlite didn't get an answer to its \"allow this program?\" prompt in time. \
+                             Answer it in Foxlite (click its {}) and try again.",
+                            if cfg!(windows) { "taskbar button" } else { "Dock icon" }
+                        ),
                     )
                 })?
             }
@@ -492,7 +519,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fx-cli-{}", wire::random_hex()));
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("s.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let listener = crate::agent::sock::Listener::bind(&sock).unwrap();
         let ep = Endpoint {
             socket: sock,
             verify_server: true,

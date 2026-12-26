@@ -44,20 +44,20 @@ pub type Answered = Box<dyn FnOnce(Answer)>;
 /// Clicks this soon after the list or a question appeared weren't meant for
 /// it (a page can time either to land under the pointer). One that comes too
 /// soon starts the wait again: fast clicking never gets through.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const TOO_SOON_MS: u64 = 500;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) const TOO_SOON_MS: u64 = 500;
 
 /// The same for one that appears right under the pointer.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const UNDER_POINTER_MS: u64 = 1200;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) const UNDER_POINTER_MS: u64 = 1200;
 
 const GAP: f64 = 4.0;
 
 /// Where a panel of `size` goes for the field at `field` (x, y, w, h) in a
 /// page of `page` (all from the page's top left): under the field, over it
 /// when there is no room below, always inside the page.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn drop_at(field: [f64; 4], size: (f64, f64), page: (f64, f64)) -> (f64, f64) {
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) fn drop_at(field: [f64; 4], size: (f64, f64), page: (f64, f64)) -> (f64, f64) {
     let [fx, fy, _, fh] = field;
     let below = fy + fh + GAP;
     let above = fy - GAP - size.1;
@@ -72,8 +72,8 @@ fn drop_at(field: [f64; 4], size: (f64, f64), page: (f64, f64)) -> (f64, f64) {
 
 /// `title` with its middle left out, `keep` characters long: both ends of
 /// an address say whose it is.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn shorten(title: &str, keep: usize) -> String {
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) fn shorten(title: &str, keep: usize) -> String {
     let chars: Vec<char> = title.chars().collect();
     if chars.len() <= keep {
         return title.to_string();
@@ -718,7 +718,10 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::panel as imp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     use super::{Answered, Pick, Question, Row};
     use tauri::Webview;

@@ -2507,7 +2507,7 @@ fn emulate(ctx: &Ctx, a: EmulateArgs) -> R<ToolResult> {
         if !matches!(rm.as_str(), "reduce" | "no-preference") {
             return Err(invalid("reduced_motion must be reduce or no-preference"));
         }
-        unsupported.push("reduced_motion (WKWebView has no per-page override; the page follows the system setting)");
+        unsupported.push("reduced_motion (the page follows the system setting)");
     }
     if done.is_empty() && unsupported.is_empty() {
         return Err(invalid("give user_agent, color_scheme or reduced_motion"));

@@ -315,7 +315,10 @@ mod tests {
         assert_eq!(t("data:text/html,x").as_deref(), Some("data:"));
         assert_eq!(t("blob:https://bank.example/1-2"), None);
         assert_eq!(t(""), None);
-        assert_eq!(t("tauri://localhost/newtab.html"), None);
+        // (On Windows, which has no web apps, that is a web address here.)
+        if !cfg!(windows) {
+            assert_eq!(t("tauri://localhost/newtab.html"), None);
+        }
     }
 
     #[test]

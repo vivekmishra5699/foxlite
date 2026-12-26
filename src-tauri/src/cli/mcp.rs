@@ -713,10 +713,10 @@ mod tests {
         assert!(text.starts_with("Tab 3 · https://example.com/"));
         assert!(text.contains("<<<PAGE CONTENT ") && text.contains("<<<END PAGE CONTENT "));
         assert_eq!(read["result"]["isError"], false);
-        assert_eq!(
-            fake.calls.lock().unwrap()[0].1["url"],
-            "https://example.com/"
-        );
+        // (Calls run side by side: they may arrive in any order.)
+        let calls = fake.calls.lock().unwrap();
+        let read = calls.iter().find(|(tool, _)| tool == "read").unwrap();
+        assert_eq!(read.1["url"], "https://example.com/");
         assert_eq!(by_id(&msgs, 4)["result"]["resultType"], "complete");
         // Tool failures are results with isError; unknown tools and methods
         // are protocol errors.

@@ -80,7 +80,7 @@ fn edit_name(app: &AppHandle, chrome: &str, gid: u64) {
     // Zen / the rail: the strip has to be out to type in it.
     layout::reveal_focused(app);
     if let Some(view) = app.get_webview(chrome) {
-        let _ = view.set_focus();
+        tabs::give_keyboard(&view);
     }
     let _ = app.emit_to(chrome, "group-edit", gid);
 }

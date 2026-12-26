@@ -39,7 +39,14 @@ use crate::state::{self, BrowserState, WinState, DEFAULT_CHROME_HEIGHT};
 
 /// Logical (width, height) of the window.
 pub fn window_size(window: &Window) -> Option<(f64, f64)> {
-    let size = window.inner_size().ok()?;
+    #[allow(unused_mut)]
+    let mut size = window.inner_size().ok()?;
+    // Windows gives a minimised window no size at all: its pages stay as
+    // they are.
+    #[cfg(windows)]
+    if size.width == 0 || size.height == 0 {
+        (size.width, size.height) = crate::win::system::size_when_back(window.hwnd().ok()?)?;
+    }
     let scale = window.scale_factor().ok()?;
     Some((size.width as f64 / scale, size.height as f64 / scale))
 }
@@ -558,14 +565,21 @@ fn place_visible(
 
 /// Hide `view` (keeps its last frame so re-showing needs no resize).
 fn hide(app: &AppHandle, view: &tauri::Webview) {
+    #[cfg(windows)]
+    let go = || crate::win::native::let_go(view);
+    #[cfg(not(windows))]
+    let go = || {};
     let binding = applied(app);
     let mut cache = binding.lock().unwrap_or_else(|e| e.into_inner());
     match cache.0.get_mut(view.label()) {
         Some(f) if !f.visible => {}
         Some(f) => {
             f.visible = false;
+            go();
             let _ = view.hide();
             native::inspector_dock_set_hidden(view, true);
+            #[cfg(windows)]
+            crate::win::agent::hidden(view);
         }
         None => {
             let _ = view.hide();
@@ -596,6 +610,14 @@ fn resize_hidden(app: &AppHandle, view: &tauri::Webview, w: f64, h: f64) {
     }
     f.w = w;
     f.h = h;
+    // (Whole pixels of the screen, rounded down: Chromium rounds a page's
+    // size up again, so at 125 % a page of 375 is one of 375, not 376.)
+    #[cfg(windows)]
+    if let Ok(k) = view.window().scale_factor() {
+        let px = |v: f64| (v * k + 1e-6).floor() as u32;
+        let _ = view.set_size(tauri::PhysicalSize::new(px(w), px(h)));
+        return;
+    }
     let _ = view.set_size(LogicalSize::new(w, h));
 }
 
@@ -619,6 +641,10 @@ fn apply_win(app: &AppHandle, state: &BrowserState, win: &WinState) {
         return;
     };
 
+    #[cfg(windows)]
+    if apply_full_screen(app, win, w, h) {
+        return;
+    }
     let g = geometry(state.layout, win, w, h);
     // How the page area is divided: the active tab, or a split pair
     // (`panes.rs`).
@@ -665,6 +691,33 @@ fn apply_win(app: &AppHandle, state: &BrowserState, win: &WinState) {
     if let Some(chrome) = app.get_webview(&win.chrome) {
         crate::native_split::sync(&chrome, &win.label, panes.divider, panes.ring);
     }
+}
+
+/// A page's element has the whole screen (a video, a game): its tab gets the
+/// whole window, above everything. (On a Mac WebKit makes a window for it.)
+#[cfg(windows)]
+fn apply_full_screen(app: &AppHandle, win: &WinState, w: f64, h: f64) -> bool {
+    let whole = Rect::new(0.0, 0.0, w, h);
+    let shown = crate::panes::panes(win, whole).tabs;
+    let mut labels = shown.iter().map(|(id, _)| state::label_for(*id));
+    let Some(full) = labels.find(|l| crate::win::full_screen::element_in(l)) else {
+        return false;
+    };
+    let Some(view) = app.get_webview(&full) else {
+        return false;
+    };
+    place_visible(app, &view, whole.pos(), whole.size());
+    native::bring_to_front(&view);
+    for (id, _) in &shown {
+        let label = state::label_for(*id);
+        if let Some(other) = app.get_webview(&label).filter(|_| label != full) {
+            hide(app, &other);
+        }
+    }
+    if let Some(chrome) = app.get_webview(&win.chrome) {
+        crate::native_split::sync(&chrome, &win.label, None, None);
+    }
+    true
 }
 
 /// Lock the state and re-apply layout. Use from event handlers (e.g. resize).

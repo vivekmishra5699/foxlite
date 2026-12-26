@@ -8,7 +8,8 @@
 //! what the client says (`procinfo::identify`): the peer's audit token
 //! (`LOCAL_PEERTOKEN` — pid *and* pid version, so a peer that execs
 //! something else after connecting no longer matches), its executable and
-//! signature through that token. When the peer is this same program —
+//! signature through that token. (On Windows: the process at the other end
+//! and when it started, and its file's signature.) When the peer is this same program —
 //! `foxlite mcp` / `ctl` — the program that started it is the client; past
 //! shells and interpreters, the app behind them is named but can only be
 //! allowed until Foxlite quits. "Always Allow" is remembered by signing
@@ -29,8 +30,8 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -40,6 +41,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use super::activity::{ClientRow, Verdict};
+use super::sock::{Listener, Stream};
 use super::wire::{self, ErrorCode, Request, Response, Role, WireError};
 use super::{exec, hub, mac, policy, procinfo};
 use crate::{state, store};
@@ -54,7 +56,7 @@ const HELLO_WAIT: Duration = Duration::from_secs(15);
 const WRITE_WAIT: Duration = Duration::from_secs(30);
 
 struct ConnEntry {
-    stream: UnixStream,
+    stream: Stream,
     client: String,
     calls: HashMap<u64, Arc<AtomicBool>>,
 }
@@ -83,10 +85,19 @@ pub fn running() -> bool {
 
 /// The socket's path for this profile.
 pub fn socket_path(app: &AppHandle) -> Option<PathBuf> {
-    store::data_dir(app).map(|d| wire::socket_path_in(&d))
+    #[cfg(unix)]
+    let dir = store::data_dir(app)?;
+    // (The other folder may be on a server: `AppData\Roaming`.)
+    #[cfg(windows)]
+    let dir = store::local_data_dir(app);
+    Some(wire::socket_path_in(&dir))
 }
 
+#[cfg(windows)]
+use crate::win::access::private_folder as prepare_dir;
+
 /// Make `dir` an owner-only folder of ours.
+#[cfg(unix)]
 fn prepare_dir(dir: &Path) -> Result<(), String> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)
@@ -111,22 +122,31 @@ fn prepare_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::fs::FileTypeExt;
+/// Is what is at `path` a socket of this account's? `None`: nothing there.
+fn our_socket(path: &Path) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some(meta.file_type().is_socket() && meta.uid() == procinfo::own_uid())
+    }
+    // (Nobody else can put one into that folder.)
+    #[cfg(windows)]
+    crate::win::access::is_socket(path)
+}
 
 /// A socket file left at `path`: removed if stale; refused if something
 /// answers there (another Foxlite) or it isn't our socket.
 fn clear_stale(path: &Path) -> Result<(), String> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let Some(ours) = our_socket(path) else {
         return Ok(());
     };
-    if !meta.file_type().is_socket() || meta.uid() != procinfo::own_uid() {
+    if !ours {
         return Err(format!(
             "{} exists and isn't Foxlite's socket — remove it and turn agent control on again",
             path.display()
         ));
     }
-    if UnixStream::connect(path).is_ok() {
+    if Stream::connect(path).is_ok() {
         return Err(format!(
             "another program is already listening at {} (is a second Foxlite running?)",
             path.display()
@@ -143,7 +163,8 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     let path = socket_path(app).ok_or("Foxlite has no data folder")?;
     if path.as_os_str().len() > wire::SUN_PATH_MAX {
         return Err(format!(
-            "the socket path is too long for macOS ({} characters): {}",
+            "the socket path is too long for {} ({} characters): {}",
+            if cfg!(windows) { "Windows" } else { "macOS" },
             path.as_os_str().len(),
             path.display()
         ));
@@ -152,7 +173,8 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     prepare_dir(dir)?;
     clear_stale(&path)?;
     let listener =
-        UnixListener::bind(&path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+        Listener::bind(&path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    #[cfg(unix)]
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("can't restrict {}: {e}", path.display()))?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -167,7 +189,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn accept_loop(app: &AppHandle, listener: UnixListener, stop: &AtomicBool) {
+fn accept_loop(app: &AppHandle, listener: Listener, stop: &AtomicBool) {
     for stream in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -215,7 +237,7 @@ pub fn stop() {
     if let Some(r) = r {
         r.stop.store(true, Ordering::SeqCst);
         // Wake the accept loop so it sees the flag.
-        let _ = UnixStream::connect(&r.path);
+        let _ = Stream::connect(&r.path);
         let _ = std::fs::remove_file(&r.path);
     }
     disconnect_all();
@@ -244,7 +266,7 @@ pub fn disconnect(conn: u64) -> Option<String> {
     Some(e.client.clone())
 }
 
-fn reply(stream: &UnixStream, r: Response) -> std::io::Result<()> {
+fn reply(stream: &Stream, r: Response) -> std::io::Result<()> {
     use std::io::Write;
     let id = r.id;
     // One answer is one line the client reads whole: past its limit, a
@@ -278,7 +300,7 @@ fn reply(stream: &UnixStream, r: Response) -> std::io::Result<()> {
 /// is set (the hello): each read waits at most what is left of it, so a
 /// client trickling a byte now and then can't hold a slot for long.
 struct Timed {
-    stream: UnixStream,
+    stream: Stream,
     until: Cell<Option<Instant>>,
 }
 
@@ -370,7 +392,10 @@ fn ask(app: &AppHandle, who: &procinfo::Identity, role: Role) -> Verdict {
             )
         })
         .unwrap_or_default();
-    let remember = if who.remember {
+    let remember = if cfg!(windows) && who.remember {
+        "Allow lasts until Foxlite quits. With the box ticked, this program is remembered (by its \
+         signature, or for unsigned code this exact build)."
+    } else if who.remember {
         "Allow: until Foxlite quits. Always Allow: remembered for this program (by its signature, \
          or for unsigned code this exact build)."
     } else {
@@ -440,7 +465,7 @@ fn now_secs() -> u64 {
 }
 
 /// One connection, from hello to the end.
-fn serve(app: &AppHandle, stream: UnixStream, token: procinfo::AuditToken) {
+fn serve(app: &AppHandle, stream: Stream, token: procinfo::AuditToken) {
     // Counted as pending until it is registered (or turned away).
     struct Pending(bool);
     impl Pending {
@@ -625,7 +650,7 @@ fn serve(app: &AppHandle, stream: UnixStream, token: procinfo::AuditToken) {
     };
     // An answer that can't be written (the client stopped reading): drop
     // the connection.
-    let send = |w: &Arc<Mutex<UnixStream>>, r: Response| {
+    let send = |w: &Arc<Mutex<Stream>>, r: Response| {
         let w = w.lock().unwrap_or_else(|e| e.into_inner());
         if reply(&w, r).is_err() {
             let _ = w.shutdown(std::net::Shutdown::Both);
@@ -740,13 +765,19 @@ mod tests {
     }
 
     fn scratch() -> PathBuf {
-        // Short: socket paths are limited to 103 bytes.
-        let d = PathBuf::from(format!("/tmp/fxs-{}", &wire::random_hex()[..8]));
+        // Short: socket paths are limited to 103 bytes (107 on Windows).
+        let base = match cfg!(windows) {
+            true => std::env::temp_dir(),
+            false => PathBuf::from("/tmp"),
+        };
+        let d = base.join(format!("fxs-{}", &wire::random_hex()[..8]));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
 
+    /// (On Windows: `win/access.rs`.)
     #[test]
+    #[cfg(unix)]
     fn the_folder_is_owner_only() {
         let base = scratch();
         let dir = base.join("agent");
@@ -771,22 +802,24 @@ mod tests {
     fn stale_sockets_go_live_ones_stay() {
         let base = scratch();
         let path = base.join("s.sock");
+        // (`exists` would open it, which Windows doesn't let one do.)
+        let there = || std::fs::symlink_metadata(&path).is_ok();
         // Nothing there: fine.
         clear_stale(&path).unwrap();
         // A live listener (another Foxlite): refused, left alone.
-        let l = UnixListener::bind(&path).unwrap();
+        let l = Listener::bind(&path).unwrap();
         assert!(clear_stale(&path)
             .unwrap_err()
             .contains("already listening"));
-        assert!(path.exists());
+        assert!(there());
         // Stale (listener gone): removed.
         drop(l);
         clear_stale(&path).unwrap();
-        assert!(!path.exists());
+        assert!(!there());
         // Not a socket: refused, left alone.
         std::fs::write(&path, "x").unwrap();
         assert!(clear_stale(&path).is_err());
-        assert!(path.exists());
+        assert!(there());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -795,7 +828,7 @@ mod tests {
         // This test process is "this program" to itself: connecting to it,
         // the client is whoever started it (the test runner, or what is
         // behind it).
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = Stream::pair().unwrap();
         let token = procinfo::peer_token(&a).expect("token");
         assert_eq!(token.pid(), std::process::id() as i32);
         let who = identify(&token).expect("identified");
@@ -809,7 +842,7 @@ mod tests {
 
     #[test]
     fn the_hello_deadline_is_for_the_whole_hello() {
-        let (a, mut b) = UnixStream::pair().unwrap();
+        let (a, mut b) = Stream::pair().unwrap();
         let mut r = BufReader::new(Timed {
             stream: a,
             until: Cell::new(Some(Instant::now() + Duration::from_millis(300))),
@@ -834,7 +867,7 @@ mod tests {
 
     #[test]
     fn oversized_answers_become_errors() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = Stream::pair().unwrap();
         let big = Response::ok(7, json!({"data": "x".repeat(wire::MAX_RESPONSE_LINE + 10)}));
         let t = std::thread::spawn(move || {
             let mut r = BufReader::new(b);
