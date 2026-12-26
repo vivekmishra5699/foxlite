@@ -110,7 +110,7 @@ pub fn mean_luma(rgba: &[u8], w: usize, h: usize, stride: usize) -> Option<f64> 
             n += 1;
         }
     }
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 pub(crate) fn luma((r, g, b): (u8, u8, u8)) -> f64 {
