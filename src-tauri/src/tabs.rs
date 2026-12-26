@@ -16,8 +16,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(not(windows))]
+use tauri::webview::PageLoadEvent;
 use tauri::{
-    webview::{NewWindowFeatures, NewWindowResponse, PageLoadEvent, WebviewBuilder},
+    webview::{NewWindowFeatures, NewWindowResponse, WebviewBuilder},
     AppHandle, Emitter, LogicalPosition, Manager, WebviewUrl,
 };
 use url::Url;
@@ -472,6 +474,8 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
     let Some((w, h)) = layout::window_size(&window) else {
         return false;
     };
+    #[cfg(windows)]
+    let in_front;
     let (pos, size, target, incognito, transparent, agent, profile, store_id) = {
         let mut state = state::lock(app);
         let with_login = state.tab_mut(id).and_then(|t| t.first_load.take());
@@ -494,6 +498,10 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
             let url = with_login.as_ref().unwrap_or(&tab.url);
             target_for(url, &tab.page, tab.incognito)
         };
+        #[cfg(windows)]
+        {
+            in_front = win.active == id;
+        }
         (
             pos,
             size,
@@ -528,10 +536,6 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
     // observer, both of which are main-frame only.
     let mut builder = WebviewBuilder::new(&label, target)
         .on_document_title_changed(move |_webview, title| on_title(&title_app, id, title))
-        .on_page_load(move |_webview, payload| {
-            let finished = matches!(payload.event(), PageLoadEvent::Finished);
-            on_page_loaded(&load_app, id, finished, payload.url().to_string());
-        })
         // A script asking for a *sized* window (`window.open(url, name,
         // "width=…,height=…")`) wants a pop-up — "Sign in with Google /
         // Apple / GitHub", payment and OAuth windows — which only works if
@@ -541,6 +545,11 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         // deny the request and load the URL on the next run-loop turn, not
         // from inside WebKit's callout.
         .on_new_window(move |url, features| {
+            // The pop-up blocker (on a Mac WebKit's own, before this).
+            #[cfg(windows)]
+            if crate::win::links::unasked(&label_for(id)) {
+                return NewWindowResponse::Deny;
+            }
             // An agent tab's page opening a window or tab: another tab of
             // that agent, in the background (never a window on screen).
             if agent_tab {
@@ -573,6 +582,30 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         // our manager (`downloads.rs` / `native.rs`), so this never runs.
         .on_download(|_webview, _event| true)
         .devtools(devtools);
+    #[cfg(not(windows))]
+    {
+        builder = builder.on_page_load(move |_webview, payload| {
+            let finished = matches!(payload.event(), PageLoadEvent::Finished);
+            on_page_loaded(&load_app, id, finished, payload.url().to_string());
+        });
+    }
+    #[cfg(windows)]
+    {
+        // Profiles are folders here (`win::data_folder`), and so are
+        // agents' sessions.
+        let mark = state::lock(app).tab(id).and_then(|t| t.agent.clone());
+        let folder = match &mark {
+            Some(mark) => crate::win::agent::data_folder(app, mark),
+            None => crate::win::data_folder(app, store_id),
+        };
+        builder = builder
+            .data_directory(folder)
+            .additional_browser_args(crate::win::BROWSER_ARGS)
+            // A web view takes the keyboard as it is made: not from the page
+            // the owner is typing in, and in a minimised window it can't
+            // (there would be no tab at all).
+            .focused(in_front && !crate::win::system::is_minimised(&window));
+    }
     if !agent_tab {
         // Files, text and links dropped on a page are the page's (Tauri's
         // own handler takes every drop, and nothing here uses it).
@@ -600,12 +633,23 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         builder = builder.user_agent(&user_agent);
     }
 
-    if window.add_child(builder, pos, size).is_err() {
+    if let Err(e) = window.add_child(builder, pos, size) {
+        crate::dbg_log!("tab {id} can't be made: {e}");
         return false;
     }
     layout::note_created(app, &label, pos, size);
 
     if let Some(view) = app.get_webview(&label) {
+        // Loads, as WebView2 tells of them: before the first one starts.
+        #[cfg(windows)]
+        if let Some(v) = crate::win::of(&view) {
+            crate::win::nav::on_page(
+                &v,
+                Box::new(move |finished, url| {
+                    on_page_loaded(&load_app, id, finished, url.to_string())
+                }),
+            );
+        }
         // Ad/tracker/malware blocking (whatever has compiled so far) + pop-up
         // blocking and fraud warnings, per the user's settings.
         apply_protections(app, &view);
@@ -941,8 +985,17 @@ fn open_from_tab(app: &AppHandle, opener: usize, url: Url, incognito: bool, prof
 /// Give keyboard focus to tab `id`'s page.
 fn focus_tab(app: &AppHandle, id: usize) {
     if let Some(view) = app.get_webview(&label_for(id)) {
-        let _ = view.set_focus();
+        give_keyboard(&view);
     }
+}
+
+/// Make `view` the one its window's keys go to. The window stays where it
+/// is: behind another one, if it was.
+pub fn give_keyboard(view: &tauri::Webview) {
+    #[cfg(windows)]
+    crate::win::native::give_keyboard(view);
+    #[cfg(not(windows))]
+    let _ = view.set_focus();
 }
 
 /// Give keyboard focus to the focused window's active page (after the
@@ -962,7 +1015,7 @@ pub fn focus_page(app: &AppHandle) {
 /// going to the page).
 pub fn focus_chrome(app: &AppHandle) {
     if let Some(chrome) = app.get_webview(&focused_chrome_label(app)) {
-        let _ = chrome.set_focus();
+        give_keyboard(&chrome);
     }
 }
 
@@ -1293,6 +1346,11 @@ fn count_visit(app: &AppHandle, id: usize) {
 }
 
 fn on_title(app: &AppHandle, id: usize, title: String) {
+    // (Of an old address the waking tab goes through.)
+    #[cfg(windows)]
+    if crate::win::history::busy(&label_for(id)) {
+        return;
+    }
     let mut visit: Option<(u64, String)> = None;
     {
         let mut state = state::lock(app);
@@ -1333,10 +1391,12 @@ fn on_nav_state(app: &AppHandle, id: usize, nav: NavState) {
                     true => "",
                     false => security_of(&nav.url, nav.secure_content),
                 };
-                // (Agents wait for their pages as `on_page_loaded` tells.)
+                // (Agents wait for their pages as `on_page_loaded` tells. On
+                // Windows that only hears of a page once its answer is here,
+                // and this from the start.)
                 let loading = match tab.agent {
-                    Some(_) => tab.loading,
-                    None => nav.loading,
+                    Some(_) if !cfg!(windows) => tab.loading,
+                    _ => nav.loading,
                 };
                 let changed = tab.can_back != nav.can_back
                     || tab.can_forward != nav.can_forward
@@ -1376,7 +1436,10 @@ fn on_nav_state(app: &AppHandle, id: usize, nav: NavState) {
 
 /// What the address bar's padlock shows for a page.
 fn security_of(url: &str, secure_content: bool) -> &'static str {
-    if url.starts_with("https://") {
+    // (On Windows Foxlite's own pages have an http address.)
+    if url_util::is_internal(url) {
+        ""
+    } else if url.starts_with("https://") {
         if secure_content {
             "secure"
         } else {
@@ -1391,7 +1454,7 @@ fn security_of(url: &str, secure_content: bool) -> &'static str {
 
 /// Fallback for platforms without a native URL observer: poll the active tab's
 /// `location.href` (see `lib.rs`).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn poll_active_url(app: &AppHandle) {
     let (id, label) = {
         let state = state::lock(app);
@@ -1460,8 +1523,8 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
         if tab.discarded {
             return;
         }
-        // (On a Mac WebKit says so itself, and sooner: `on_nav_state`.)
-        if cfg!(not(target_os = "macos")) || tab.agent.is_some() {
+        // (WebKit and WebView2 say so themselves, and sooner: `on_nav_state`.)
+        if cfg!(not(any(target_os = "macos", windows))) || tab.agent.is_some() {
             tab.loading = !finished;
         }
         if !finished {
@@ -1555,8 +1618,12 @@ pub fn show_menu(app: &AppHandle, right: f64, y: f64, overflow: &[crate::toolbar
     let Some(window) = app.get_window(&focused_win(app)) else {
         return;
     };
-    let x = (right - menu::POPUP_WIDTH).max(4.0);
     if let Ok(menu) = menu::build_popup(app, overflow) {
+        #[cfg(not(windows))]
+        let width = menu::POPUP_WIDTH;
+        #[cfg(windows)]
+        let width = crate::win::menus::width(&window, &menu);
+        let x = (right - width).max(4.0);
         let _ = window.popup_menu_at(&menu, LogicalPosition::new(x, y));
     }
 }
@@ -1795,6 +1862,19 @@ fn open_popup(
     let shows: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
     let commits = shows.clone();
     let size = features.size();
+    // HTTPS-first works in pop-ups too: it needs to know what committed.
+    let on_page = move |window: &tauri::WebviewWindow, finished: bool, url: &str| {
+        if !finished {
+            crate::https_first::committed(&commit_label, url);
+            crate::full_screen::moved(&commit_label);
+            *commits.lock().unwrap_or_else(|e| e.into_inner()) = url.to_string();
+            let _ = window.set_title(&url_util::popup_title(url, ""));
+            if native::error_page_in(&commit_label) {
+                crate::passwords::not_taken(&commit_label);
+            }
+        }
+        crate::passwords::on_load(&load_app, &commit_label, finished);
+    };
     let mut builder = tauri::WebviewWindowBuilder::new(
         app,
         &label,
@@ -1806,21 +1886,6 @@ fn open_popup(
     .on_document_title_changed(move |window, title| {
         let url = shows.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let _ = window.set_title(&url_util::popup_title(&url, &title));
-    })
-    // HTTPS-first works in pop-ups too: it needs to know what committed.
-    .on_page_load(move |window, payload| {
-        if matches!(payload.event(), PageLoadEvent::Started) {
-            let url = payload.url().as_str();
-            crate::https_first::committed(&commit_label, url);
-            crate::full_screen::moved(&commit_label);
-            *commits.lock().unwrap_or_else(|e| e.into_inner()) = url.to_string();
-            let _ = window.set_title(&url_util::popup_title(url, ""));
-        }
-        let finished = matches!(payload.event(), PageLoadEvent::Finished);
-        if !finished && native::error_page_in(&commit_label) {
-            crate::passwords::not_taken(&commit_label);
-        }
-        crate::passwords::on_load(&load_app, &commit_label, finished);
     })
     // As in tabs (`build_tab`): downloads are our manager's, drops the page's.
     .on_download(|_webview, _event| true)
@@ -1836,6 +1901,18 @@ fn open_popup(
         }
         NewWindowResponse::Deny
     });
+    #[cfg(not(windows))]
+    {
+        builder = builder.on_page_load(move |window, payload| {
+            let finished = matches!(payload.event(), PageLoadEvent::Finished);
+            on_page(&window, finished, payload.url().as_str());
+        });
+    }
+    #[cfg(windows)]
+    {
+        // (Its data folder comes with its opener's environment.)
+        builder = builder.incognito(incognito);
+    }
     // Never too small to read there whose page it is.
     let (min_w, min_h) = POPUP_MIN;
     builder = builder.min_inner_size(min_w, min_h);
@@ -1847,6 +1924,16 @@ fn open_popup(
     match native_page::making_popup(|| builder.build()) {
         Ok(window) => {
             crate::dbg_log!("opened pop-up {label} for {url}");
+            #[cfg(windows)]
+            if let Some(v) = crate::win::of(window.as_ref()) {
+                let window = window.clone();
+                crate::win::nav::on_page(
+                    &v,
+                    Box::new(move |finished, url| on_page(&window, finished, url)),
+                );
+            }
+            #[cfg(windows)]
+            crate::privacy::apply_to_view(app, window.as_ref());
             state::lock(app).popups.insert(
                 label.clone(),
                 state::Popup {
@@ -1937,13 +2024,15 @@ pub fn close_popups_of(app: &AppHandle, profile: u64) {
 }
 
 /// A pop-up's page called `window.close()` — `ns_window` is the address of
-/// its NSWindow. Only pop-ups are ever closed this way, never the browser.
+/// its NSWindow (its HWND). Only pop-ups are ever closed this way, never the browser.
 pub fn close_popup_window(app: &AppHandle, ns_window: usize) {
     defer_main(app, move |app| {
         for (label, window) in app.webview_windows() {
             #[cfg(target_os = "macos")]
             let same = window.ns_window().is_ok_and(|p| p as usize == ns_window);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            let same = window.hwnd().is_ok_and(|p| p.0 as usize == ns_window);
+            #[cfg(not(any(target_os = "macos", windows)))]
             let same = false;
             if label.starts_with(POPUP_PREFIX) && same {
                 let _ = window.close();
@@ -1985,7 +2074,7 @@ pub fn select_tab(app: &AppHandle, id: usize) {
     // window forward too.
     if other_window {
         if let Some(window) = app.get_window(&win) {
-            let _ = window.set_focus();
+            crate::windows::to_front(&window);
         }
         state::lock(app).focused = win.clone();
     }
@@ -2217,6 +2306,9 @@ fn teardown_webview(app: &AppHandle, id: usize, external: bool, incognito: bool)
     // Private (or agent) tab: its cookies/cache/storage live in an ephemeral data store
     // that wry's leaked WKWebView would otherwise keep alive in the Networking
     // process until quit — wipe it now, while we still have the handle.
+    // (On Windows it may have it in common with others that stay.)
+    #[cfg(windows)]
+    let incognito = incognito && crate::win::last_of_session(&view);
     if incognito {
         let _ = view.clear_all_browsing_data();
     }
@@ -2239,10 +2331,17 @@ fn teardown_webview(app: &AppHandle, id: usize, external: bool, incognito: bool)
             terminate = false;
         }
     }
+    // Its downloads would end with it: WebView2 has them.
+    #[cfg(windows)]
+    let parked = native::park(&view);
     // Drop our KVO observer (it retains the WKWebView) before closing.
     native::forget(&label);
     crate::passwords::forget(&label);
     layout::forget(app, &label);
+    #[cfg(windows)]
+    if parked {
+        return;
+    }
     // Close the Tauri webview FIRST (drops wry's delegates and Tauri's
     // reload-on-terminate handler), then tear the page down on the retained
     // WKWebView with nothing left to call back into us — and do that on the
@@ -2437,7 +2536,7 @@ pub fn tab_wakes(app: &AppHandle, label: &str) {
             Url::parse(&url).ok()
         };
         if let Some(url) = url {
-            if url_util::is_app_scheme(url.scheme()) {
+            if url_util::is_internal(url.as_str()) {
                 native::expect_app_load(view.label(), &url);
             }
             native::comes_back(view.label(), url.as_str());
@@ -2544,7 +2643,8 @@ pub fn page_closed(app: &AppHandle, label: &str) {
     if crate::windows::page_agreed(app, id) {
         return;
     }
-    if was_pending {
+    // (On Windows its web view is gone by now, whoever asked for it.)
+    if was_pending || cfg!(windows) {
         defer_main(app, move |app| close_tab_now(app, id));
     }
 }
@@ -2925,7 +3025,7 @@ pub fn reload_made_up(app: &AppHandle, input: &str) -> bool {
 /// (`native::expect_app_load`; a page asking for one is refused).
 pub fn navigate_active(app: &AppHandle, url: Url) {
     with_active(app, |v| {
-        if crate::url_util::is_app_scheme(url.scheme()) {
+        if url_util::is_internal(url.as_str()) {
             native::expect_app_load(v.label(), &url);
         }
         native::owner_goes(v.label(), url.as_str());
@@ -3370,7 +3470,8 @@ pub struct TabMemory {
 #[derive(serde::Serialize, Clone)]
 pub struct MemoryReport {
     pub tabs: Vec<TabMemory>,
-    /// Foxlite's own process + the chrome UI's WebContent process.
+    /// Foxlite's own process + the chrome UI's WebContent process; on
+    /// Windows also what all tabs share (the engine's network, graphics…).
     pub app_bytes: u64,
     /// Everything above, counting a shared process once.
     pub total_bytes: u64,
@@ -3388,7 +3489,8 @@ fn display_title(t: &Tab) -> String {
     }
 }
 
-/// Physical memory footprint per tab and overall (macOS; zeros elsewhere).
+/// Physical memory footprint per tab and overall (macOS, Windows; zeros
+/// elsewhere).
 pub fn memory_report(app: &AppHandle) -> MemoryReport {
     let labels: Vec<(usize, String, String)> = state::lock(app)
         .all_tabs()
@@ -3424,14 +3526,28 @@ pub fn memory_report(app: &AppHandle) -> MemoryReport {
         else {
             continue;
         };
-        let bytes = count(pid, &mut seen);
+        #[allow(unused_mut)]
+        let mut bytes = count(pid, &mut seen);
+        // Other sites' frames in the page.
+        #[cfg(windows)]
+        for part in native::frame_processes(&label) {
+            if !seen.contains(&part) {
+                bytes += count(part, &mut seen);
+            }
+        }
         tabs.push(TabMemory { id, title, bytes });
+    }
+    #[cfg(windows)]
+    for pid in native::engine_processes() {
+        if !seen.contains(&pid) {
+            app_bytes += count(pid, &mut seen);
+        }
     }
     MemoryReport {
         tabs,
         app_bytes,
         total_bytes: total,
-        available: cfg!(target_os = "macos"),
+        available: cfg!(any(target_os = "macos", windows)),
     }
 }
 

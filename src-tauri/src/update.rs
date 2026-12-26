@@ -123,17 +123,17 @@ fn trusted(link: &str) -> bool {
     // (Parsed: any `..` is resolved. GitHub's names ignore case.)
     let ours = releases_page();
     let (start, rest) = u.as_str().split_at_checked(ours.len()).unwrap_or_default();
-    if start.eq_ignore_ascii_case(&ours) && (rest.is_empty() || rest.starts_with('/')) {
-        return true;
-    }
+    let own = start.eq_ignore_ascii_case(&ours) && (rest.is_empty() || rest.starts_with('/'));
     #[cfg(debug_assertions)]
-    if let Some(mock) = std::env::var(ENDPOINT_ENV)
+    if own {
+        return true;
+    } else if let Some(mock) = std::env::var(ENDPOINT_ENV)
         .ok()
         .and_then(|e| Url::parse(&e).ok())
     {
         return u.origin() == mock.origin();
     }
-    false
+    own
 }
 
 // ---- parsing (pure) ---------------------------------------------------------
@@ -181,6 +181,8 @@ pub fn newest_release(
     let best = list
         .into_iter()
         .filter(|r| !r.draft && !r.prerelease)
+        // One without an installer for Windows is no news there.
+        .filter(|r| !cfg!(windows) || pick_setup(&r.assets).is_some())
         .filter_map(|r| Some((parse_version(&r.tag_name)?, r)))
         .max_by(|a, b| a.0.cmp(&b.0));
     let Some((version, r)) = best else {
@@ -189,7 +191,11 @@ pub fn newest_release(
     let found = Release {
         version: version.to_string(),
         page: r.html_url,
-        dmg: pick_dmg(&r.assets).unwrap_or_default(),
+        dmg: if cfg!(windows) {
+            pick_setup(&r.assets).unwrap_or_default()
+        } else {
+            pick_dmg(&r.assets).unwrap_or_default()
+        },
     };
     Ok(Some(found.vetted(trusted)))
 }
@@ -215,6 +221,23 @@ fn pick_dmg(assets: &[GhAsset]) -> Option<String> {
         })
         .or(dmgs.first())
         .map(|a| a.browser_download_url.clone())
+}
+
+/// The installer for this PC: this architecture's, then (Windows on Arm runs
+/// it too) the 64-bit Intel one.
+fn pick_setup(assets: &[GhAsset]) -> Option<String> {
+    let names: &[&str] = if cfg!(target_arch = "aarch64") {
+        &["arm64", "aarch64", "x64"]
+    } else {
+        &["x64", "x86_64"]
+    };
+    names.iter().find_map(|arch| {
+        let found = assets.iter().find(|a| {
+            let name = a.name.to_ascii_lowercase();
+            name.ends_with(".exe") && name.contains("setup") && name.contains(arch)
+        });
+        found.map(|a| a.browser_download_url.clone())
+    })
 }
 
 /// Is `release` newer than `current`?
@@ -448,7 +471,12 @@ unsafe fn read_reply(
     Ok(std::slice::from_raw_parts(bytes as *const u8, len).to_vec())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn fetch(url: &str, done: Reply) {
+    crate::win::http::get_release_list(url, MAX_BODY, done);
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn fetch(_url: &str, done: Reply) {
     done(Err(
         "Update checks are only available on macOS for now.".into()
@@ -505,6 +533,8 @@ mod tests {
        "body":"Notes","assets":[
          {"name":"Foxlite_0.10.0_aarch64.dmg","browser_download_url":"https://github.com/o/r/releases/download/v0.10.0/Foxlite_0.10.0_aarch64.dmg"},
          {"name":"Foxlite_0.10.0_universal.dmg","browser_download_url":"https://github.com/o/r/releases/download/v0.10.0/Foxlite_0.10.0_universal.dmg"},
+         {"name":"Foxlite_0.10.0_x64-setup.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.10.0/Foxlite_0.10.0_x64-setup.exe"},
+         {"name":"Foxlite_0.10.0_arm64-setup.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.10.0/Foxlite_0.10.0_arm64-setup.exe"},
          {"name":"Foxlite.app.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/v0.10.0/Foxlite.app.tar.gz"}]},
       {"tag_name":"v0.9.1","html_url":"https://github.com/o/r/releases/tag/v0.9.1","draft":false,"prerelease":false,"assets":[]},
       {"tag_name":"nightly","html_url":"https://github.com/o/r/releases/tag/nightly","draft":false,"prerelease":false,"assets":[]}
@@ -527,9 +557,14 @@ mod tests {
         // flag, the -rc tag and the non-version tag are ignored.
         assert_eq!(r.version, "0.10.0");
         assert_eq!(r.page, "https://github.com/o/r/releases/tag/v0.10.0");
+        let file = match (cfg!(windows), cfg!(target_arch = "aarch64")) {
+            (false, _) => "Foxlite_0.10.0_universal.dmg",
+            (true, false) => "Foxlite_0.10.0_x64-setup.exe",
+            (true, true) => "Foxlite_0.10.0_arm64-setup.exe",
+        };
         assert_eq!(
             r.dmg,
-            "https://github.com/o/r/releases/download/v0.10.0/Foxlite_0.10.0_universal.dmg"
+            format!("https://github.com/o/r/releases/download/v0.10.0/{file}")
         );
         assert!(is_newer(&r, &v("0.1.0")));
         assert!(is_newer(&r, &v("0.9.9")));
@@ -540,14 +575,21 @@ mod tests {
     #[test]
     fn single_release_and_odd_replies() {
         let one = r#"{"tag_name":"0.2.0","html_url":"https://github.com/o/r/releases/tag/0.2.0","assets":[]}"#;
-        let r = newest_release(one.as_bytes(), &github).unwrap().unwrap();
-        assert_eq!((r.version.as_str(), r.dmg.as_str()), ("0.2.0", ""));
+        let r = newest_release(one.as_bytes(), &github).unwrap();
+        if cfg!(windows) {
+            assert_eq!(r, None, "nothing in it for Windows");
+        } else {
+            let r = r.unwrap();
+            assert_eq!((r.version.as_str(), r.dmg.as_str()), ("0.2.0", ""));
+        }
         assert_eq!(newest_release(b"[]", &github), Ok(None));
         assert!(newest_release(br#"{"message":"API rate limit exceeded"}"#, &github).is_err());
         assert!(newest_release(b"<html>", &github).is_err());
         // Links outside GitHub are not followed.
         let evil = r#"[{"tag_name":"v5.0.0","html_url":"https://evil.example/","assets":[
-          {"name":"Foxlite_universal.dmg","browser_download_url":"https://evil.example/x.dmg"}]}]"#;
+          {"name":"Foxlite_universal.dmg","browser_download_url":"https://evil.example/x.dmg"},
+          {"name":"Foxlite_x64-setup.exe","browser_download_url":"https://evil.example/x.exe"},
+          {"name":"Foxlite_arm64-setup.exe","browser_download_url":"https://evil.example/a.exe"}]}]"#;
         let r = newest_release(evil.as_bytes(), &github).unwrap().unwrap();
         assert_eq!(r.page, releases_page());
         assert_eq!(r.dmg, "");

@@ -211,7 +211,9 @@ pub fn apply_settings(app: &AppHandle) {
     let s = store::lock(app).settings.clone();
     crate::https_first::set_enabled(s.https_first);
     for (label, view) in app.webviews() {
-        if crate::state::is_tab_label(&label) {
+        // (On a Mac a pop-up shares its opener's.)
+        let popup = cfg!(windows) && label.starts_with(crate::tabs::POPUP_PREFIX);
+        if popup || crate::state::is_tab_label(&label) {
             native::set_fingerprint_protection(&view, s.fingerprint_protection);
         }
     }

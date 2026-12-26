@@ -442,6 +442,9 @@ pub struct WindowFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// It was maximised (Windows); the rest is where it goes back to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maximized: bool,
 }
 
 /// A window of the last session.
@@ -1153,9 +1156,48 @@ struct Paths {
     browser: Option<PathBuf>,
 }
 
+/// The browser's own data folder. Debug builds for Windows take another from
+/// `FOXLITE_DATA_DIR` (on a Mac `HOME` does that), for tests.
+pub fn root_dir(app: &AppHandle) -> Option<PathBuf> {
+    #[cfg(all(windows, debug_assertions))]
+    if let Some(dir) = scratch_dir() {
+        return Some(dir);
+    }
+    app.path().app_data_dir().ok()
+}
+
+#[cfg(all(windows, debug_assertions))]
+fn scratch_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("FOXLITE_DATA_DIR")?);
+    dir.is_absolute().then_some(dir)
+}
+
+/// The home folder a self-test pretends to have.
+#[cfg(all(windows, debug_assertions))]
+pub fn scratch_home() -> Option<PathBuf> {
+    Some(scratch_dir()?.join("home"))
+}
+
+/// Where what belongs to this PC only is kept (it doesn't roam with the
+/// account): web data and keys.
+#[cfg(windows)]
+pub fn local_data_dir(app: &AppHandle) -> PathBuf {
+    // (An installed site has everything in one folder.)
+    if let Some(dir) = crate::webapp::data_dir() {
+        return dir;
+    }
+    #[cfg(debug_assertions)]
+    if let Some(dir) = scratch_dir() {
+        return dir.join("local");
+    }
+    app.path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("Foxlite"))
+}
+
 impl Paths {
     fn new(app: &AppHandle) -> Option<Self> {
-        let own = app.path().app_data_dir().ok()?;
+        let own = root_dir(app)?;
         Some(match crate::webapp::data_dir() {
             Some(dir) => Paths {
                 dir,

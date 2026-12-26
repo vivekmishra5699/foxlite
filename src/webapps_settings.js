@@ -1,8 +1,9 @@
 // Settings ▸ Web apps: the sites installed as apps (☰ ▸ Install Page as
-// App…), each with Open, Show in Finder and Uninstall. Wired like
+// App…), each with Open, Show (in Finder / File Explorer) and Uninstall. Wired like
 // privacy_settings.js: settings.js calls `initWebAppsSettings`.
 
 import { invoke, listen } from "./ipc.js";
+import { here } from "./platform.js";
 import { paintFavicon } from "./util.js";
 
 const $ = (id) => document.getElementById(id);
@@ -39,13 +40,13 @@ function rowFor(a, { toast, reload }) {
   acts.className = "webapp-acts";
   acts.append(
     button("Open", `Open ${a.name}`, () => invoke("webapp_open", { id: a.id })),
-    button("Show", "Show the app in Finder", () => invoke("reveal_path", { path: a.path })),
+    button("Show", here("Show the app in Finder", "Show the app's shortcut in File Explorer"), () => invoke("reveal_path", { path: a.path })),
     button(
       "Uninstall",
       "Remove the app with its sign-in, cookies and site data",
       async (b) => {
         const what = a.running ? " It will be closed first." : "";
-        if (!confirm(`Uninstall “${a.name}”? The app, its sign-in, cookies and site data are removed from this Mac.${what}`)) return;
+        if (!confirm(`Uninstall “${a.name}”? The app, its sign-in, cookies and site data are removed from this ${here("Mac", "PC")}.${what}`)) return;
         b.disabled = true;
         b.textContent = "Removing…";
         try {

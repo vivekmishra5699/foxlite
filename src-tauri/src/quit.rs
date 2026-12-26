@@ -129,7 +129,19 @@ fn ask_downloads(app: &AppHandle, win: &str, (title, text): (&str, &str)) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn ask_downloads(app: &AppHandle, win: &str, (title, text): (&str, &str)) {
+    use tauri::Manager;
+    let Some(window) = app.get_window(win).and_then(|w| w.hwnd().ok()) else {
+        return downloads_answered(app, true); // nobody to ask
+    };
+    let app = app.clone();
+    crate::win::ask_to_quit(window, title, text, move |yes| {
+        downloads_answered(&app, yes)
+    });
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn ask_downloads(app: &AppHandle, _win: &str, _wording: (&str, &str)) {
     downloads_answered(app, true);
 }

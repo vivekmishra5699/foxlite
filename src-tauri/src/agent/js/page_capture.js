@@ -7,7 +7,9 @@
 // (a page can't enumerate handlers). Messages are JSON text; the app
 // treats them as untrusted (agent/capture.rs).
 (() => {
-  const handlers = window.webkit && window.webkit.messageHandlers;
+  // (On Windows `foxliteHandlers` is a constant around this script:
+  // win/agent.rs.)
+  const handlers = typeof foxliteHandlers === "object" ? foxliteHandlers : window.webkit && window.webkit.messageHandlers;
   const handler = handlers && handlers["__FOXLITE_HANDLER__"];
   if (!handler) return;
   const post = handler.postMessage.bind(handler);
@@ -38,10 +40,18 @@
       post(stringify(o));
     } catch (_) {}
   };
+  // An error with where it came from. (V8's `stack` starts with the message,
+  // WebKit's is only the calls.)
+  const trace = (e) => {
+    const head = `${e.name || "Error"}: ${e.message}`;
+    const stack = e.stack ? Str(e.stack) : "";
+    if (!stack) return head;
+    return stack.startsWith(Str(e.name || "Error")) ? stack : `${head}\n${stack}`;
+  };
   const describe = (v, depth) => {
     try {
       if (typeof v === "string") return v;
-      if (v instanceof Error) return v.stack ? `${v.name}: ${v.message}\n${v.stack}` : `${v.name}: ${v.message}`;
+      if (v instanceof Error) return trace(v);
       if (v === undefined) return "undefined";
       if (typeof v === "function") return `function ${v.name || "(anonymous)"}`;
       if (typeof v === "symbol" || typeof v === "bigint") return Str(v);
@@ -62,6 +72,9 @@
     try {
       const lines = (new Error().stack || "").split("\n");
       const line = lines[3] || lines[2] || "";
+      // V8: "    at name (address:line:column)", or without a name.
+      const v8 = /^\s*at (?:.*\()?(.*?)\)?$/.exec(line);
+      if (v8) return v8[1].slice(0, 500);
       const at = line.lastIndexOf("@");
       return (at >= 0 ? line.slice(at + 1) : line).trim().slice(0, 500);
     } catch (_) {
@@ -98,7 +111,7 @@
         return;
       }
       const err = e.error;
-      const text = err && err.stack ? `${err.name || "Error"}: ${err.message}\n${err.stack}` : e.message;
+      const text = err && err.stack ? trace(err) : e.message;
       send({
         t: "console",
         level: "error",

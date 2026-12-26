@@ -62,6 +62,15 @@ fn check(name: &str, ok: bool, detail: impl std::fmt::Display) {
     );
 }
 
+/// A check of the fingerprinting protection, where there is one.
+fn check_noise(name: &str, ok: bool, detail: impl std::fmt::Display) {
+    if native_privacy::fingerprint_supported() {
+        check(name, ok, detail);
+    } else {
+        crate::dbg_log!("CHECK {name}: SKIP (not in this system's web engine)");
+    }
+}
+
 fn port() -> u16 {
     *PORT.lock().unwrap()
 }
@@ -115,14 +124,12 @@ fn set(app: &AppHandle, f: impl FnOnce(&mut store::Settings)) {
 
 /// Where run 1 leaves results for run 2 (inside the scratch HOME).
 fn handoff() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("foxlite-privacy-selftest.txt")
+    crate::selftest::home().join("foxlite-privacy-selftest.txt")
 }
 
 /// The settings this test changes, as they were before run 1 touched them.
 fn saved_settings() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("foxlite-privacy-selftest-settings.json")
+    crate::selftest::home().join("foxlite-privacy-selftest-settings.json")
 }
 
 /// Run 1, first thing: remember the settings it is going to change. Kept if
@@ -200,7 +207,13 @@ fn serve() {
                     .unwrap_or_default();
                 let (extra, body) = if path.starts_with("/setfp") {
                     (
-                        "Set-Cookie: fp=1; Path=/; SameSite=None\r\n",
+                        // (Chromium wants `Secure` with it, and takes it from
+                        // this PC over http.)
+                        if cfg!(windows) {
+                            "Set-Cookie: fp=1; Path=/; SameSite=None; Secure\r\n"
+                        } else {
+                            "Set-Cookie: fp=1; Path=/; SameSite=None\r\n"
+                        },
                         "cookie set".to_string(),
                     )
                 } else if let Some(frame_host) = path.strip_prefix("/top?f=") {
@@ -708,7 +721,7 @@ const PHASE1: &[Step] = &[
         name: "fingerprinting checks",
         run: |app| {
             let (on1, on2, off1, off2) = (fp("on1"), fp("on2"), fp("off1"), fp("off2"));
-            check(
+            check_noise(
                 "protection on: canvas readback is noised (differs from off)",
                 on1.hash != 0 && off1.hash != 0 && on1.hash != off1.hash && on1.frame != off1.frame,
                 format!(
@@ -716,7 +729,7 @@ const PHASE1: &[Step] = &[
                     on1.hash, off1.hash, on1.frame, off1.frame
                 ),
             );
-            check(
+            check_noise(
                 "protection on: each page gets its own noise",
                 on1.hash != on2.hash,
                 format!("{} / {}", on1.hash, on2.hash),
@@ -940,7 +953,7 @@ const PHASE2: &[Step] = &[
             let prev = std::fs::read_to_string(handoff()).unwrap_or_default();
             let prev: Vec<&str> = prev.lines().collect();
             let (on, off) = (fp("on"), fp("off"));
-            check(
+            check_noise(
                 "protection on: canvas readback differs from the previous session",
                 prev.len() == 3 && on.hash != 0 && prev[0] != on.hash.to_string(),
                 format!("run 1 {:?} / run 2 {}", prev.first(), on.hash),
@@ -980,7 +993,11 @@ const PHASE2: &[Step] = &[
                             && r.contains("fpprotect=true")
                             && r.contains("coe-history=true")
                             && r.contains("coe-downloads=true")
-                            && r.contains("| On — WebKit"),
+                            && r.contains(if cfg!(windows) {
+                                "| On — other sites"
+                            } else {
+                                "| On — WebKit"
+                            }),
                         &r,
                     );
                 },

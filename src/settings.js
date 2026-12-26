@@ -8,6 +8,7 @@ import { invoke, listen } from "./ipc.js";
 import { initLayoutSettings } from "./layout_settings.js";
 import { initPanes } from "./panes.js";
 import { initPasswordsSettings } from "./passwords_settings.js";
+import { fitPage, here } from "./platform.js";
 import { initPrivacySettings } from "./privacy_settings.js";
 import { inThisProfile, initProfilesSettings } from "./profiles_settings.js";
 import { initSystemSettings } from "./system.js";
@@ -23,9 +24,8 @@ const ACCENTS = [
 
 // (Safari's own is the default: `user_agent.rs`.)
 const UA_PRESETS = {
-  chrome:
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
-  firefox: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0",
+  chrome: `Mozilla/5.0 (${here("Macintosh; Intel Mac OS X 10_15_7", "Windows NT 10.0; Win64; x64")}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36`,
+  firefox: `Mozilla/5.0 (${here("Macintosh; Intel Mac OS X 10.15", "Windows NT 10.0; Win64; x64")}; rv:162.0) Gecko/20100101 Firefox/162.0`,
   mobile:
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1",
 };
@@ -206,7 +206,10 @@ async function setWallpaper(kind, value) {
 async function initTransparencyRow() {
   const sys = await invoke("system_reduce_transparency").catch(() => false);
   if (sys) {
-    $("rtdesc").textContent = "Always on here: your Mac is set to reduce transparency.";
+    $("rtdesc").textContent = here(
+      "Always on here: your Mac is set to reduce transparency.",
+      "Always on here: transparency effects are off in Windows' settings."
+    );
     $("reducetransparency").disabled = true;
     $("reducetransparency").checked = true;
   }
@@ -588,7 +591,7 @@ async function refreshMemory() {
   try {
     const r = await invoke("memory_report");
     if (!r.available) {
-      el.textContent = "Memory is only shown on macOS.";
+      el.textContent = "Memory use isn't known here.";
       return;
     }
     const n = r.tabs.length;
@@ -633,14 +636,17 @@ async function initBlocker() {
     `(${cnt("privacy")}), the ones uBlock Origin uses.`;
   $("malwaredesc").textContent =
     `${cnt("security")} known malware and phishing sites are never contacted (${byCat("security")}). The warning is ` +
-    "WebKit's own (Safe Browsing).";
+    here(
+      "WebKit's own (Safe Browsing).",
+      "Windows' own (SmartScreen), which asks Microsoft about addresses and downloaded programs."
+    );
   $("annoydesc").textContent =
     `Similar boxes that cover the page go too: ${cnt("annoyances")} rules from ${byCat("annoyances")}.`;
   const msg = {
     ready: "",
     compiling: "Getting the rules ready…",
-    failed: "Blocking doesn't work on this Mac: the rules couldn't be prepared. Nothing is blocked.",
-    unsupported: "Blocking is only available on macOS for now.",
+    failed: `Blocking doesn't work on this ${here("Mac", "PC")}: the rules couldn't be prepared. Nothing is blocked.`,
+    unsupported: "Blocking isn't available on this system.",
   }[status];
   $("blockstatus").textContent = msg || "";
   $("blockstatus").hidden = !msg;
@@ -800,6 +806,7 @@ function initMemory() {
 async function init() {
   paintIcons(); // <i data-icon> in settings.html → icons
   describeRows();
+  fitPage();
   const panes = initPanes();
   // Opened for one section (☰ ▸ Profiles ▸ Manage Profiles…, "Manage" in the
   // password list): asked for once now, and again when the page is open.

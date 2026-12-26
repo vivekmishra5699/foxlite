@@ -450,19 +450,20 @@ pub async fn passwords_export(app: AppHandle, webview: Webview) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::url_util::own;
 
     #[test]
     fn only_the_settings_page_gets_answers() {
         assert!(is_settings(
             "tab-3",
-            "tauri://localhost/settings.html#passwords"
+            own("settings.html#passwords").as_str()
         ));
         for (label, url) in [
-            ("chrome", "tauri://localhost/settings.html"),
-            ("agent-3", "tauri://localhost/settings.html"),
-            ("popup-0", "tauri://localhost/settings.html"),
-            ("tab-3", "tauri://localhost/history.html"),
-            ("tab-3", "tauri://localhost/newtab.html"),
+            ("chrome", own("settings.html").as_str()),
+            ("agent-3", own("settings.html").as_str()),
+            ("popup-0", own("settings.html").as_str()),
+            ("tab-3", own("history.html").as_str()),
+            ("tab-3", own("newtab.html").as_str()),
             ("tab-3", "https://evil.example/settings.html"),
             ("tab-3", "http://localhost/settings.html"),
             ("tab-3", ""),

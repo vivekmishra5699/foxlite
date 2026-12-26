@@ -5,6 +5,7 @@
 // settings object and save(); everything else comes from `agent_status`.
 
 import { invoke, listen } from "./ipc.js";
+import { WINDOWS } from "./platform.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -178,11 +179,11 @@ export function initAgentsSettings({ get, save, toast }) {
   $("cli-install").addEventListener("click", async () => {
     try {
       const r = await invoke("agent_install_cli");
-      $("cli-desc").textContent = r.on_path
-        ? `Installed at ${r.path}. Scripts can run “foxlite ctl …”.`
-        : `Installed at ${r.path}. If your shell can't find it, add ${r.dir} to your PATH.`;
-      toast("Command installed");
-      reload();
+      toast(WINDOWS && !r.on_path ? "Command installed. Open a new terminal to use it." : "Command installed");
+      await reload();
+      if (!r.on_path && !WINDOWS) {
+        $("cli-desc").textContent = `Installed at ${r.path}. If your shell can't find it, add ${r.dir} to your PATH.`;
+      }
     } catch (e) {
       toast(`Couldn't install: ${e}`);
     }

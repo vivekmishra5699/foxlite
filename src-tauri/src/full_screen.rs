@@ -12,12 +12,12 @@
 //! makes for it.
 
 /// How long the notice stays.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const STAYS: f64 = 3.0;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) const STAYS: f64 = 3.0;
 
 /// What it says: whose page, and the rest of the sentence.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn wording(url: &str) -> (String, &'static str) {
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) fn wording(url: &str) -> (String, &'static str) {
     let who = if crate::url_util::is_internal(url) && !url.is_empty() {
         "Foxlite".to_string()
     } else {
@@ -366,7 +366,10 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::full_screen as imp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     pub fn watch(_webview: &tauri::Webview) {}
     pub fn moved(_label: &str) {}

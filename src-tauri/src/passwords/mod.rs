@@ -29,7 +29,12 @@ mod csv;
 mod generate;
 #[cfg(target_os = "macos")]
 mod mac;
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod mac {
+    pub use crate::win::secrets::{confirm_owner, make_key, read_key};
+    pub use crate::win::system::{clear_clipboard, copy_secret};
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 #[path = "stub.rs"]
 mod mac;
 pub mod site;
@@ -372,9 +377,11 @@ fn script(p: Prefs) -> &'static str {
     }
 }
 
-/// A tab of the owner's was built: its pages get Foxlite's world.
+/// A tab of the owner's was built: its pages get Foxlite's world. (An
+/// installed site has no passwords; on Windows its links need that world,
+/// `win/world.js`.)
 pub fn attach(app: &AppHandle, view: &tauri::Webview) {
-    if !crate::webapp::active() {
+    if cfg!(windows) || !crate::webapp::active() {
         page_world::install(view, script(prefs(app)));
     }
 }
@@ -683,7 +690,7 @@ static MADE: Mutex<Vec<(String, Site, u64)>> = Mutex::new(Vec::new());
 /// Tell the owner something about the page `label`. A pop-up says it itself:
 /// it has no toolbar, and the browser window's may be behind it.
 fn notice(app: &AppHandle, label: &str, text: &str) {
-    let popup = cfg!(target_os = "macos") && label.starts_with(tabs::POPUP_PREFIX);
+    let popup = cfg!(any(target_os = "macos", windows)) && label.starts_with(tabs::POPUP_PREFIX);
     match app.get_webview(label).filter(|_| popup) {
         Some(view) => panel::say(&view, text),
         None => tabs::notice(app, text),

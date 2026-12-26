@@ -163,6 +163,29 @@ pub fn closed_menu(app: &AppHandle) -> tauri::Result<Submenu<tauri::Wry>> {
         .build()
 }
 
+/// The same for a menu made to be shown now (☰ on Windows).
+pub fn add_closed<'a>(
+    app: &'a AppHandle,
+    mut history: SubmenuBuilder<'a, tauri::Wry, AppHandle>,
+) -> tauri::Result<SubmenuBuilder<'a, tauri::Wry, AppHandle>> {
+    let now = offered(app);
+    let session = MenuItem::with_id(
+        app,
+        MENU_SESSION,
+        "Reopen Last Session",
+        now.session,
+        None::<&str>,
+    )?;
+    history = history.item(&session);
+    if !now.closed.is_empty() {
+        history = history.separator();
+    }
+    for (id, title) in &now.closed {
+        history = history.item(&menu_item(app, &format!("{CLOSED_ITEM}{id}"), title)?);
+    }
+    Ok(history)
+}
+
 /// The menu bar was built afresh.
 pub fn menu_rebuilt(app: &AppHandle) {
     *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -197,6 +220,17 @@ fn title_or_address(title: &str, url: &str) -> String {
     }
 }
 
+/// What can be brought back in the front window now.
+fn offered(app: &AppHandle) -> Offered {
+    let closed = {
+        let state = state::lock(app);
+        let profile = state.focused().map(|w| w.profile);
+        profile.map_or(Vec::new(), |p| listed(&state.recently_closed, p))
+    };
+    let session = worth_keeping(&store::lock(app).last_session);
+    Offered { closed, session }
+}
+
 /// Keep the History menu in step with what can be brought back in the front
 /// window. Called with every state push, so it does nothing when nothing
 /// changed.
@@ -204,13 +238,7 @@ pub fn sync_menu(app: &AppHandle) {
     if crate::webapp::active() {
         return;
     }
-    let closed = {
-        let state = state::lock(app);
-        let profile = state.focused().map(|w| w.profile);
-        profile.map_or(Vec::new(), |p| listed(&state.recently_closed, p))
-    };
-    let session = worth_keeping(&store::lock(app).last_session);
-    let now = Offered { closed, session };
+    let now = offered(app);
     {
         let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
         if shown.as_ref() == Some(&now) {

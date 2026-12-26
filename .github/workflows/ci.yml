@@ -69,6 +69,90 @@ jobs:
       - name: clippy, release profile (deny warnings)
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --release -- -D warnings
       - name: tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+        shell: bash
+        run: bash .github/cargo-test.sh
       - name: build (release)
         run: cargo build --locked --manifest-path src-tauri/Cargo.toml --release
+
+  # The Windows version, on a PC with an Intel or AMD processor and on one with
+  # an ARM processor: the same Rust checks, the browser at work, its installer.
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+      - name: clippy (deny warnings)
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: clippy, release profile (deny warnings)
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --release -- -D warnings
+      - name: tests
+        shell: bash
+        run: bash .github/cargo-test.sh
+      # The self-tests that need no other site (CONTRIBUTING.md ▸ Self-tests), and
+      # `ui`, which opens two and goes through the interface: it checks nothing by
+      # itself, so all it says is that Foxlite got to the end.
+      # (These, and the installer, go ahead when something above failed: one
+      # run then shows everything that is wrong.)
+      - name: self-tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo build --locked --manifest-path src-tauri/Cargo.toml
+          bad=0
+          run() { # <name> <mode> [variable=value…]
+            local log="$RUNNER_TEMP/selftest-$1.log" code=0
+            env FOXLITE_DATA_DIR="$RUNNER_TEMP\\$2" FOXLITE_SELFTEST="$2" "${@:3}" \
+              timeout 300 src-tauri/target/debug/foxlite.exe > "$log" 2>&1 || code=$?
+            if [ $code != 0 ] || grep -qE 'FAIL|panicked' "$log"; then
+              bad=1
+              cat "$log"
+              echo "::error::$1 (exit $code): $(grep -E 'FAIL|panicked' "$log" | cut -c1-400 | head -5 | tr '\r\n' '  ')"
+            else
+              echo "::notice::$1: got to the end, $(grep -c 'CHECK .*: OK' "$log") checks passed"
+            fi
+          }
+          for mode in ui tabs2 profiles layouts agent; do run $mode $mode; done
+          run webapp webapp FOXLITE_WEBAPP_ROOT="$RUNNER_TEMP\\webapp\\apps"
+          run webapp-app webapp FOXLITE_WEBAPP_ROOT="$RUNNER_TEMP\\webapp\\apps" \
+            FOXLITE_WEBAPP_CONFIG="$RUNNER_TEMP\\webapp\\home\\foxlite-webapp-selftest.json"
+          exit $bad
+      - name: installer
+        id: installer
+        if: ${{ !cancelled() }}
+        run: |
+          npm ci
+          npm run build -- -- --locked
+      - name: install, use, uninstall
+        if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe
+          Start-Process $setup.FullName -ArgumentList /S -Wait
+          $foxlite = "$env:LOCALAPPDATA\Foxlite\foxlite.exe"
+          $help = & $foxlite ctl --help | Out-String
+          if (!$help.Contains('drive Foxlite from a shell')) { throw "no answer: $help" }
+          # (From cmd, into a file: it must not go to the terminal instead.)
+          $file = "$env:RUNNER_TEMP\help.txt"
+          "@`"$foxlite`" ctl --help > `"$file`"" | Set-Content "$env:RUNNER_TEMP\help.cmd"
+          cmd /c "$env:RUNNER_TEMP\help.cmd"
+          if ((Get-Content $file -Raw) -notmatch 'drive Foxlite from a shell') { throw 'nothing in the file' }
+          Start-Process "$env:LOCALAPPDATA\Foxlite\uninstall.exe" -ArgumentList /S -Wait
+          # (The uninstaller goes on in a copy of itself.)
+          foreach ($i in 1..30) { if (!(Test-Path $foxlite)) { break }; Start-Sleep 1 }
+          if (Test-Path $foxlite) { throw 'still installed' }
+          "::notice::$($setup.Name): installed, answered, uninstalled"

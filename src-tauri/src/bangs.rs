@@ -91,10 +91,8 @@ pub fn resolve(input: &str) -> Option<Resolved> {
     let (first, last) = (*words.first()?, *words.last()?);
     let (row, rest) = if let Some(row) = lookup(first) {
         (row, &words[1..])
-    } else if let Some(row) = lookup(last) {
-        (row, &words[..words.len() - 1])
     } else {
-        return None;
+        (lookup(last)?, &words[..words.len() - 1])
     };
     let (name, template) = row;
     let query = rest.join(" ");

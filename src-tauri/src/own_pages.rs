@@ -198,6 +198,7 @@ pub fn shows_wallpaper(label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::url_util::own;
     use std::collections::BTreeSet;
     use std::path::Path;
 
@@ -303,10 +304,7 @@ mod tests {
     #[test]
     fn a_tab_may_call_what_its_page_needs() {
         assert!(!may_call("tab-801", "get_settings"), "nothing in it yet");
-        note(
-            "tab-801",
-            page_at("tauri://localhost/newtab.html?incognito=1"),
-        );
+        note("tab-801", page_at(own("newtab.html?incognito=1").as_str()));
         assert!(may_call("tab-801", "get_settings") && may_call("tab-801", "navigate"));
         for c in [
             "set_settings",
@@ -317,19 +315,16 @@ mod tests {
             assert!(!may_call("tab-801", c), "{c}");
         }
         assert!(shows_wallpaper("tab-801"));
-        note(
-            "tab-801",
-            page_at("tauri://localhost/settings.html#passwords"),
-        );
+        note("tab-801", page_at(own("settings.html#passwords").as_str()));
         assert!(may_call("tab-801", "set_settings") && may_call("tab-801", "passwords_list"));
         assert!(!may_call("tab-801", "get_view_source"));
         assert!(shows_wallpaper("tab-801"));
-        note("tab-801", page_at("tauri://localhost/history.html"));
+        note("tab-801", page_at(own("history.html").as_str()));
         assert!(may_call("tab-801", "get_history") && !shows_wallpaper("tab-801"));
         // The web, the chrome's own page in a tab, and a tab that is gone.
         for url in [
             "https://a.example/settings.html",
-            "tauri://localhost/index.html",
+            own("index.html").as_str(),
         ] {
             note("tab-801", page_at(url));
             assert!(!may_call("tab-801", "get_settings"), "{url}");
@@ -344,14 +339,11 @@ mod tests {
 
     #[test]
     fn a_page_is_named_by_its_whole_path() {
-        assert_eq!(
-            page_at("tauri://localhost/settings.html?x#y"),
-            Some(SETTINGS)
-        );
+        assert_eq!(page_at(own("settings.html?x#y").as_str()), Some(SETTINGS));
         for u in [
-            "tauri://localhost/",
-            "tauri://localhost/index.html",
-            "tauri://localhost/x/settings.html",
+            own("").as_str(),
+            own("index.html").as_str(),
+            own("x/settings.html").as_str(),
         ] {
             assert_eq!(page_at(u), Some(OTHER), "{u}");
         }

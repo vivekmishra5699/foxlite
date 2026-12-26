@@ -4,7 +4,7 @@
 
 # Foxlite
 
-**A small, fast browser for the Mac.**<br>
+**A small, fast browser for the Mac, and now for Windows.**<br>
 Blocks ads and trackers, puts idle tabs to sleep, and stays out of your way.
 
 [![Latest release](https://img.shields.io/github/v/release/vivekmishra5699/foxlite?label=release&color=c2571a)](https://github.com/vivekmishra5699/foxlite/releases/latest)
@@ -12,6 +12,7 @@ Blocks ads and trackers, puts idle tabs to sleep, and stays out of your way.
 
 [**Download for macOS**](https://github.com/vivekmishra5699/foxlite/releases/latest) ·
 [Install](#install) ·
+[Windows](docs/windows.md) ·
 [All features](docs/features.md) ·
 [For AI agents](docs/agents.md) ·
 [Contributing](CONTRIBUTING.md)
@@ -105,6 +106,11 @@ Bookmarks**. To make Foxlite your default browser, open **Settings ▸ General**
 Some features need a newer macOS: the reader needs 13.3, and profiles and
 fingerprinting protection need 14.
 
+**On Windows**, run the `…_x64-setup.exe` installer. It isn't signed yet, so
+Windows warns about it the first time. [Foxlite on Windows](docs/windows.md) has
+the steps, and what is different or missing there. This page describes the Mac
+version.
+
 ## What it sends, and to whom
 
 Foxlite has no account, no telemetry and no server of its own. Your history,
@@ -147,6 +153,8 @@ automation**.
 claude mcp add --scope user foxlite -- /Applications/Foxlite.app/Contents/MacOS/foxlite mcp
 ```
 
+[On Windows](docs/windows.md#for-ai-agents-and-scripts) the path is another one.
+
 Setup for other tools, the command line and the safety rules are in
 [docs/agents.md](docs/agents.md).
 
@@ -156,7 +164,8 @@ Setup for other tools, the command line and the safety rules are in
 - Extensions
 - Sync between Macs
 - Passkeys (they need a permission that Apple grants to browsers)
-- Windows (WebView2) and Linux (WebKitGTK) versions, planned in this repository
+- Notifications from sites
+- A Linux (WebKitGTK) version, planned in this repository
 
 The Intel version hasn't been tried on a real Intel Mac yet. If you have one, an
 [issue](https://github.com/vivekmishra5699/foxlite/issues) saying how it went
@@ -173,6 +182,9 @@ npm install
 npm run dev      # build and run
 npm run build    # make the app and the .dmg
 ```
+
+On Windows you need the Visual Studio Build Tools instead of Xcode's, and `npm
+run build` makes the installer: see [Foxlite on Windows](docs/windows.md#build-it).
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers the tests and the rules the code keeps
 to (its guardrails), and [docs/architecture.md](docs/architecture.md) explains

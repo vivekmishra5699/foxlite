@@ -75,6 +75,9 @@ mod webapp;
 #[cfg(all(debug_assertions, target_os = "macos"))]
 #[doc(hidden)]
 pub mod webkit_probe;
+/// Everything WebView2 and Win32: the Windows side of the `native*` modules.
+#[cfg(windows)]
+mod win;
 mod windows;
 
 use std::sync::Mutex;
@@ -96,17 +99,41 @@ const DISCARD_TICK: Duration = Duration::from_secs(30);
 fn guarded<R: tauri::Runtime>(
     handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
-    move |invoke| {
+    let allowed = |invoke: &tauri::ipc::Invoke<R>| {
         let label = invoke.message.webview_ref().label();
         let command = invoke.message.command();
-        if !state::may_invoke(label) || !own_pages::may_call(label, command) {
+        let ok = state::may_invoke(label) && own_pages::may_call(label, command);
+        if !ok {
             dbg_log!(
                 "refused {command} from webview {label} ({})",
                 own_pages::shown(label).unwrap_or("not one of our pages")
             );
+        }
+        ok
+    };
+    #[cfg(windows)]
+    let handler = std::sync::Arc::new(handler);
+    move |invoke| {
+        if !allowed(&invoke) {
             invoke.resolver.reject("not allowed from this page");
             return true;
         }
+        // On Windows a command arrives inside a callback of WebView2's, where
+        // nothing that waits for WebView2 may run (`win`): a turn later, if
+        // the page that asked is still there.
+        #[cfg(windows)]
+        {
+            let handler = handler.clone();
+            win::post(move || {
+                if allowed(&invoke) {
+                    handler(invoke);
+                } else {
+                    invoke.resolver.reject("not allowed from this page");
+                }
+            });
+            true
+        }
+        #[cfg(not(windows))]
         handler(invoke)
     }
 }
@@ -118,6 +145,11 @@ pub fn run() {
     // else — no Tauri, no window, no WebKit: the process stays a plain
     // command-line program and exits here.
     if let Some(code) = cli::maybe_run() {
+        std::process::exit(code);
+    }
+    // Here to remove an installed site (`win/apps.rs`)? Then only for that.
+    #[cfg(windows)]
+    if let Some(code) = win::apps::helper() {
         std::process::exit(code);
     }
     // Started in the background by an agent client (`open -g -j … --args
@@ -132,9 +164,11 @@ pub fn run() {
     // An installed web app (`webapp`)? Then this process runs as that app —
     // refreshed first from a changed Foxlite, which may restart it.
     webapp::boot();
-    tauri::Builder::default()
-        .manage(Mutex::new(BrowserState::new()))
-        .menu(menu::build)
+    let builder = tauri::Builder::default().manage(Mutex::new(BrowserState::new()));
+    // (Windows has no menu bar here: ☰, right clicks and the keyboard.)
+    #[cfg(not(windows))]
+    let builder = builder.menu(menu::build);
+    builder
         .on_menu_event(|app, event| menu::handle(app, event.id().as_ref()))
         .register_uri_scheme_protocol("wallpaper", wallpaper_protocol)
         .invoke_handler(guarded(tauri::generate_handler![
@@ -290,6 +324,15 @@ pub fn run() {
         ]))
         .setup(|app| {
             let handle = app.handle().clone();
+            // Another Foxlite with this data is running: it has been told
+            // what to open.
+            #[cfg(windows)]
+            {
+                win::init(&handle);
+                if !win::incoming::first_copy(&handle) {
+                    std::process::exit(0);
+                }
+            }
             let (startup, session, look) = init_services(&handle);
             handle.manage(Mutex::new(look));
             // HTTPS-first hooks, tracking prevention, the quit hook (clear on
@@ -351,6 +394,10 @@ pub fn run() {
             // Make sure the last few seconds of history/session hit the disk.
             if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
                 store::flush(app);
+            }
+            #[cfg(windows)]
+            if matches!(event, RunEvent::Exit) {
+                win::leave();
             }
         });
 }
@@ -548,11 +595,11 @@ pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
     );
 }
 
-/// Platform fallbacks that need a timer. On macOS the address bar is
-/// event-driven (native KVO, see `native.rs`) and the memory-saver tick lives
+/// Platform fallbacks that need a timer. On macOS and Windows the address bar
+/// is event-driven (`native.rs`, `win/nav.rs`) and the memory-saver tick lives
 /// on the housekeeping thread, so nothing runs here.
 fn start_background_work(handle: &AppHandle) {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         // Low-frequency poll of the active tab's `location.href` for
         // single-page-app URL changes.

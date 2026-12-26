@@ -3,6 +3,7 @@
 // `initProfilesSettings`. Hidden where profiles can't work (before macOS 14).
 
 import { invoke, listen } from "./ipc.js";
+import { WINDOWS } from "./platform.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -34,8 +35,9 @@ function deleteQuestion(p, current) {
         : `Its ${p.windows} open windows close${p.id === current ? " (this one too)" : ""}, with any private tabs in them. `;
   return (
     `Delete the “${p.name}” profile?\n\n${windows}` +
-    "Its logins, cookies, site data and history are erased from this Mac. " +
-    "Bookmarks, settings and downloaded files stay. This can't be undone."
+    "Its logins, cookies, site data and history are erased from this " +
+    (WINDOWS ? "PC" : "Mac") +
+    ". Bookmarks, settings and downloaded files stay. This can't be undone."
   );
 }
 
