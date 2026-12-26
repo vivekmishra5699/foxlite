@@ -103,7 +103,9 @@ jobs:
       - name: tests
         shell: bash
         run: bash .github/cargo-test.sh
-      # The self-tests that need no other site (CONTRIBUTING.md ▸ Self-tests).
+      # The self-tests that need no other site (CONTRIBUTING.md ▸ Self-tests), and
+      # `ui`, which opens two and goes through the interface: it checks nothing by
+      # itself, so all it says is that Foxlite got to the end.
       # (These, and the installer, go ahead when something above failed: one
       # run then shows everything that is wrong.)
       - name: self-tests
@@ -121,7 +123,7 @@ jobs:
               cat "$log"
               echo "::error::$1 (exit $code): $(grep -E 'FAIL|panicked' "$log" | cut -c1-400 | head -5 | tr '\r\n' '  ')"
             else
-              echo "::notice::$1: $(grep -c 'CHECK .*: OK' "$log") checks passed"
+              echo "::notice::$1: got to the end, $(grep -c 'CHECK .*: OK' "$log") checks passed"
             fi
           }
           for mode in ui tabs2 profiles layouts agent; do run $mode $mode; done
