@@ -1,6 +1,7 @@
 //! `FOXLITE_SELFTEST=agent` (debug builds): agent control end to end on the
 //! real engine. Logs `CHECK <name>: OK|FAIL (…)`, then quits. Run with a
-//! scratch HOME (`HOME=<s> CFFIXED_USER_HOME=<s>`): it switches agent
+//! scratch HOME (`HOME=<s> CFFIXED_USER_HOME=<s>`; on Windows
+//! `FOXLITE_DATA_DIR=<s>`): it switches agent
 //! control on in that profile, serves a test page from 127.0.0.1 itself
 //! (no network needed), and drives Foxlite through its own control socket
 //! with the same client code `foxlite ctl` uses — so the socket, the
@@ -30,12 +31,11 @@
 //! the owner's tab no field values at all; turning "Use my signed-in
 //! session" off closes such agent tabs and tells their agent.
 //!
-//! Things a scripted run can't do: answer the real prompt (AppKit sheet),
+//! Things a scripted run can't do: answer the real prompt,
 //! or see the badge (the chrome's DOM is checked instead).
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,7 +43,7 @@ use serde_json::{json, Value};
 use tauri::AppHandle;
 
 use super::check;
-use crate::agent::{procinfo, wire};
+use crate::agent::{procinfo, sock, wire};
 use crate::cli::client::{self, Endpoint};
 use crate::{state, store, tabs};
 
@@ -55,6 +55,7 @@ const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Ag
 <form id="f"><label for="q">Query</label><input id="q" name="q"><button>Go</button></form>
 <button id="ask" onclick="document.getElementById('out').textContent = confirm('Proceed?') ? 'yes' : 'no'">Ask</button>
 <p id="out"></p><p id="sent"></p></main>
+<iframe title="Another page" src="/two"></iframe>
 <script>
 console.log('hello from the page', {n: 1});
 document.getElementById('f').addEventListener('submit', (e) => { e.preventDefault(); document.getElementById('sent').textContent = 'sent ' + document.getElementById('q').value; });
@@ -63,26 +64,35 @@ fetch('/missing');
 setTimeout(() => { throw new Error('boom from a timer'); }, 50);
 </script></body></html>"#;
 
+/// Where Foxlite's own pages are (written `OWN` in the test pages).
+const OWN: &str = if cfg!(windows) {
+    "http://tauri.localhost"
+} else {
+    "tauri://localhost"
+};
+
 /// A link and a frame to Foxlite's own pages.
 const ESCAPE: &str = r#"<!doctype html><title>Escape</title><p>escape</p>
-<a id="int" href="tauri://localhost/history.html">history</a>
-<iframe id="fr" src="tauri://localhost/settings.html"></iframe>"#;
+<a id="int" href="OWN/history.html">history</a>
+<iframe id="fr" src="OWN/settings.html"></iframe>"#;
 /// A meta refresh to one.
 const REFRESH: &str = r#"<!doctype html><title>Refresh</title>
-<meta http-equiv="refresh" content="0;url=tauri://localhost/history.html"><p>refresh</p>"#;
+<meta http-equiv="refresh" content="0;url=OWN/history.html"><p>refresh</p>"#;
 /// A file input and a fullscreen button.
 const FILE: &str = r#"<!doctype html><title>File</title><input type="file" id="file">
 <button id="fs" onclick="document.documentElement.requestFullscreen && document.documentElement.requestFullscreen().catch(()=>{})">Full</button>"#;
-/// Fields: a visible value, a password, a card number, a draft.
+/// Fields: a visible value, a password, a card number, a draft. (The
+/// password in one piece only in its field: a page's own source, scripts
+/// too, is the agent's to read.)
 const FORM: &str = r#"<!doctype html><title>Form</title><main><h1>Form</h1><form>
 <label>Name <input id="name" value="visible name"></label>
 <label>Password <input type="password" id="pw" autocomplete="current-password"></label>
 <label>Card <input id="cc" autocomplete="cc-number" value="4111111111111111"></label>
 <label>Note <textarea id="note">draft note</textarea></label></form></main>
-<script>document.getElementById('pw').value = 'hunter2-secret';</script>"#;
+<script>document.getElementById('pw').value = ['hunter2', 'secret'].join('-');</script>"#;
 /// The owner's page that tries to take its tab to a Foxlite page.
 const OWNER_NAV: &str = r#"<!doctype html><title>Owner page</title><p>owner page</p>
-<script>setTimeout(() => { location = 'tauri://localhost/settings.html'; }, 200);</script>"#;
+<script>setTimeout(() => { location = 'OWN/settings.html'; }, 200);</script>"#;
 
 /// Serve the test page (and /two, /api/data, 404s) on 127.0.0.1.
 fn serve() -> u16 {
@@ -109,7 +119,7 @@ fn serve() -> u16 {
                 let mut body = vec![0u8; len];
                 let _ = std::io::Read::read_exact(&mut reader, &mut body);
                 let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let html = |t: &str| ("200 OK", "text/html", t.to_string());
+                let html = |t: &str| ("200 OK", "text/html", t.replace("OWN/", &format!("{OWN}/")));
                 let (status, ctype, text) = match path.as_str() {
                     "/" => html(PAGE),
                     "/two" => html("<!doctype html><title>Second</title><p>The second page.</p>"),
@@ -123,9 +133,9 @@ fn serve() -> u16 {
                     _ => ("404 Not Found", "text/plain", "not found".into()),
                 };
                 let location = if path == "/redir" {
-                    "Location: tauri://localhost/history.html\r\n"
+                    format!("Location: {OWN}/history.html\r\n")
                 } else {
-                    ""
+                    String::new()
                 };
                 let mut s = stream;
                 let _ = write!(
@@ -143,12 +153,62 @@ fn serve() -> u16 {
 /// Foxlite process, so: whoever started it) — its approval key, from the
 /// same `procinfo::identify` the server uses, on our own audit token.
 fn this_client() -> String {
-    let (a, _b) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    let (a, _b) = sock::Stream::pair().expect("socket pair");
     let own = procinfo::canonical(&std::env::current_exe().expect("exe"));
     procinfo::peer_token(&a)
         .and_then(|t| procinfo::identify(&t, &own).ok())
         .map(|i| i.key)
         .unwrap_or_default()
+}
+
+/// Can only the owner get at the socket? (On a Mac: its mode and its
+/// folder's; on Windows the folder's rules, which its files inherit.)
+#[cfg(unix)]
+fn check_permissions(socket: &std::path::Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(socket);
+    check(
+        "agent: socket is owner-only",
+        meta.as_ref().is_ok_and(|m| m.mode() & 0o777 == 0o600),
+        format!("{:?}", meta.map(|m| format!("{:o}", m.mode() & 0o777))),
+    );
+    let dir_mode =
+        std::fs::metadata(socket.parent().expect("dir")).map(|m| m.permissions().mode() & 0o777);
+    check(
+        "agent: socket folder is 0700",
+        dir_mode.as_ref().is_ok_and(|m| *m == 0o700),
+        format!("{dir_mode:?}"),
+    );
+}
+
+#[cfg(windows)]
+fn check_permissions(socket: &std::path::Path) {
+    let me = crate::win::processes::own_sid().unwrap_or_default();
+    // Nobody but this account, Windows and administrators.
+    let alone = |rules: &str| {
+        rules.matches("(A;").count() == 3
+            && [me.as_str(), "SY", "BA"]
+                .iter()
+                .all(|who| rules.contains(&format!("FA;;;{who})")))
+    };
+    check(
+        "agent: the socket is there",
+        crate::win::access::is_socket(socket) == Some(true),
+        socket.display(),
+    );
+    let rules = crate::win::access::said(socket);
+    check("agent: socket is owner-only", alone(&rules), &rules);
+    let rules = crate::win::access::said(socket.parent().expect("dir"));
+    check(
+        "agent: socket folder is owner-only",
+        alone(&rules) && rules.starts_with("D:P"),
+        &rules,
+    );
+}
+
+/// Is there a socket? (`Path::exists` can't tell on Windows.)
+fn there(socket: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(socket).is_ok()
 }
 
 /// Change one agent setting as the settings page would.
@@ -208,7 +268,7 @@ fn run(app: &AppHandle) {
     std::thread::sleep(Duration::from_secs(3));
     let port = serve();
     let base = format!("http://127.0.0.1:{port}/");
-    let socket = crate::agent::wire::socket_path_in(&store::data_dir(app).expect("data dir"));
+    let socket = crate::agent::socket_path(app).expect("data dir");
     let ep = Endpoint {
         socket: socket.clone(),
         verify_server: true,
@@ -220,7 +280,7 @@ fn run(app: &AppHandle) {
     // Off: no socket.
     check(
         "agent: off by default, no socket",
-        !socket.exists(),
+        !there(&socket),
         socket.display(),
     );
 
@@ -229,19 +289,7 @@ fn run(app: &AppHandle) {
     // then check the refusal.
     set_enabled(app, true, Vec::new());
     std::thread::sleep(Duration::from_millis(300));
-    let meta = std::fs::symlink_metadata(&socket);
-    check(
-        "agent: socket is owner-only",
-        meta.as_ref().is_ok_and(|m| m.mode() & 0o777 == 0o600),
-        format!("{:?}", meta.map(|m| format!("{:o}", m.mode() & 0o777))),
-    );
-    let dir_mode =
-        std::fs::metadata(socket.parent().expect("dir")).map(|m| m.permissions().mode() & 0o777);
-    check(
-        "agent: socket folder is 0700",
-        dir_mode.as_ref().is_ok_and(|m| *m == 0o700),
-        format!("{dir_mode:?}"),
-    );
+    check_permissions(&socket);
     let client_exe = this_client();
     crate::agent::hub()
         .approvals
@@ -411,8 +459,9 @@ fn run(app: &AppHandle) {
     let net = call(&conn, "network", json!({}));
     let ntext = net.as_ref().map(text_of).unwrap_or_default();
     check(
-        "agent: network: document, POST fetch, 404",
+        "agent: network: document, frame, POST fetch, 404",
         ntext.contains("GET 200 document")
+            && ntext.contains("GET 200 subdocument")
             && ntext.contains("POST 200 fetch")
             && ntext.contains("404"),
         &ntext,
@@ -481,7 +530,12 @@ fn run(app: &AppHandle) {
         }),
         format!("{hidden:?}"),
     );
-    let file = call(&conn, "navigate", json!({"url": "file:///etc/hosts"}));
+    let file = if cfg!(windows) {
+        "file:///C:/Windows/win.ini"
+    } else {
+        "file:///etc/hosts"
+    };
+    let file = call(&conn, "navigate", json!({"url": file}));
     check(
         "agent: file URLs refused",
         file.as_ref()
@@ -540,7 +594,7 @@ fn run(app: &AppHandle) {
     std::thread::sleep(Duration::from_millis(300));
     check(
         "agent: off removes the socket",
-        !socket.exists(),
+        !there(&socket),
         socket.display(),
     );
     let h = app.clone();
@@ -593,13 +647,13 @@ fn review_cases(app: &AppHandle, conn: &client::Conn, base: &str) {
     let ntext = net.as_ref().map(text_of).unwrap_or_default();
     check(
         "review 1: a frame of a Foxlite page is refused",
-        ntext.contains("tauri://localhost/settings.html") && ntext.contains("blocked"),
+        ntext.contains(&format!("{OWN}/settings.html")) && ntext.contains("blocked"),
         &ntext,
     );
     let scripted = call(
         conn,
         "evaluate",
-        json!({"script": "location.href = 'tauri://localhost/history.html'; return 1"}),
+        json!({"script": format!("location.href = '{OWN}/history.html'; return 1")}),
     );
     std::thread::sleep(Duration::from_millis(600));
     let after = call(conn, "page_info", json!({}));
@@ -625,7 +679,7 @@ fn review_cases(app: &AppHandle, conn: &client::Conn, base: &str) {
     // either way the tab never shows the page.)
     check(
         "review 1: a server redirect to a Foxlite page is refused",
-        !url_of(&landed).starts_with("tauri")
+        !url_of(&landed).starts_with(OWN)
             && ((code == Some(wire::ErrorCode::Denied) && msg.contains("blocked"))
                 || msg.contains("failed")),
         format!("{code:?} {msg} / {}", url_of(&landed)),

@@ -50,10 +50,13 @@ pub struct NetEntry {
     /// Why it failed (network error, blocked, refused download…).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
-    /// Who saw it: "webkit" (native), "page" (fetch/XHR wrappers), "timing"
+    /// Who saw it: [`ENGINE`] (native), "page" (fetch/XHR wrappers), "timing"
     /// (Resource Timing).
     pub via: String,
 }
+
+/// What the engine itself reported comes "via" this.
+const ENGINE: &str = if cfg!(windows) { "webview2" } else { "webkit" };
 
 impl NetEntry {
     pub fn failed(&self) -> bool {
@@ -127,15 +130,21 @@ impl Capture {
         }
         e.url = clip(&e.url, MAX_URL);
         e.error = clip(&e.error, 500);
-        // Resource Timing also reports fetch/XHR the page wrappers saw:
-        // fold its size and timing into that record instead of a second one.
-        if e.via == "timing" && matches!(e.kind.as_str(), "fetch" | "xhr") {
+        // Resource Timing also reports fetch/XHR the page wrappers saw, and
+        // the pages of frames, which the engine did: fold its size and timing
+        // into that record instead of a second one.
+        let seen_by = match e.kind.as_str() {
+            "fetch" | "xhr" => "page",
+            "subdocument" => ENGINE,
+            _ => "",
+        };
+        if e.via == "timing" && !seen_by.is_empty() {
             if let Some(prev) = self
                 .net
                 .iter_mut()
                 .rev()
                 .take(200)
-                .find(|p| p.via == "page" && p.url == e.url && p.size.is_none())
+                .find(|p| p.via == seen_by && p.url == e.url && p.size.is_none())
             {
                 prev.size = e.size;
                 if prev.duration_ms.is_none() {
@@ -307,7 +316,7 @@ pub fn native_entry(method: &str, url: &str, status: u16, kind: &str, error: &st
         size: None,
         duration_ms: None,
         error: error.to_string(),
-        via: "webkit".into(),
+        via: ENGINE.into(),
     }
 }
 
@@ -388,5 +397,25 @@ mod tests {
         assert_eq!(failed.len(), 2);
         assert_eq!(c.read_net("cdn.", false, false, 100).len(), 1);
         assert!(c.read_net("", false, false, 100).is_empty());
+    }
+
+    #[test]
+    fn timing_folds_into_the_pages_of_frames() {
+        let mut c = Capture::default();
+        c.push_net(native_entry(
+            "GET",
+            "https://f.example/",
+            200,
+            "subdocument",
+            "",
+        ));
+        for size in [300, 400] {
+            c.ingest(&format!(
+                r#"{{"t":"net","via":"timing","url":"https://f.example/","kind":"subdocument","size":{size},"ms":3}}"#
+            ));
+        }
+        let all = c.read_net("", false, true, 100);
+        let seen: Vec<_> = all.iter().map(|e| (e.status, e.size)).collect();
+        assert_eq!(seen, [(200, Some(300)), (0, Some(400))]);
     }
 }

@@ -128,13 +128,16 @@ export function attachSuggest(
   // the dropdown opens and once when it closes.
   function place() {
     const r = anchor.getBoundingClientRect();
-    panel.style.left = `${Math.max(4, r.left)}px`;
-    panel.style.top = `${r.bottom + 6}px`;
+    const left = Math.max(4, r.left);
+    const top = r.bottom + 6;
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
     panel.style.width = `${Math.max(r.width, minWidth)}px`;
     if (!onLayout) return;
-    const p = panel.getBoundingClientRect();
-    const maxH = parseFloat(getComputedStyle(panel).maxHeight) || p.height;
-    const area = { right: p.right, bottom: p.top + Math.max(p.height, maxH) };
+    // (Not its client rect: that is smaller while the panel zooms in.)
+    const height = panel.offsetHeight;
+    const maxH = parseFloat(getComputedStyle(panel).maxHeight) || height;
+    const area = { right: left + panel.offsetWidth, bottom: top + Math.max(height, maxH) };
     const key = `${Math.ceil(area.right)}x${Math.ceil(area.bottom)}`;
     if (key !== reported) {
       reported = key;

@@ -32,7 +32,7 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 use super::convert::Converter;
 use super::fetch::{self, Reply, Validators};
@@ -252,7 +252,7 @@ fn update_state(dir: &Path, change: impl FnOnce(&mut State)) {
 /// The browser's `blocklist` folder — in an installed web app too, which only
 /// reads there.
 fn folder(app: &AppHandle) -> Option<PathBuf> {
-    Some(app.path().app_data_dir().ok()?.join("blocklist"))
+    Some(crate::store::root_dir(app)?.join("blocklist"))
 }
 
 fn rules_file(dir: &Path) -> PathBuf {
@@ -842,6 +842,8 @@ fn low_priority() {
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
+    #[cfg(windows)]
+    crate::win::system::low_priority();
 }
 
 // ---- IPC: Settings -----------------------------------------------------------------

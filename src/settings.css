@@ -30,6 +30,7 @@ html {
   width: 232px;
   height: 100vh;
   overflow-y: auto;
+  scrollbar-width: thin;
   padding: var(--space-6) var(--space-3);
   background: color-mix(in srgb, var(--p-sink) 22%, transparent);
 }
@@ -217,6 +218,10 @@ html {
   color: var(--text);
   background: var(--field);
   box-shadow: inset 0 0 0 0.5px var(--border-strong), 0 1px 0 var(--border-strong);
+}
+/* A shortcut and the brackets around it. */
+.desc .keep {
+  white-space: nowrap;
 }
 .desc i {
   font-style: normal;

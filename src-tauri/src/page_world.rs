@@ -37,12 +37,12 @@ pub type Reply = Box<dyn FnOnce(Option<String>) + Send>;
 pub type Args = Vec<(&'static str, Zeroizing<String>)>;
 
 /// Longest message taken from a page.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const MAX_MESSAGE: usize = 16 * 1024;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) const MAX_MESSAGE: usize = 16 * 1024;
 
 /// Watches for typing, in every page of the owner's (`unsent`).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const TYPED_JS: &str = include_str!("typed.js");
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) const TYPED_JS: &str = include_str!("typed.js");
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -473,7 +473,10 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::world as imp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     use super::{Args, Handler, Reply, Site};
     use tauri::Webview;

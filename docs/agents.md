@@ -7,7 +7,8 @@ your own scripts. It is **off by default**: turn it on in Settings ▸ Agents
 listens and nothing is added to any page.
 
 **Set up** (Settings shows these lines with the real path, ready to copy;
-the path below is the default install):
+the path below is the default install on a Mac, and
+[windows.md](windows.md#for-ai-agents-and-scripts) has the lines for Windows):
 
 ```bash
 # Claude Code
@@ -87,7 +88,7 @@ switched off or not allowed, 4 timed out.
 | `links` | Links as text + absolute URL, filterable |
 | `find` | Text or regex matches with context and the heading above |
 | `search` | Your search engine's results as title / URL / snippet |
-| `screenshot` | PNG of the viewport, the full page or one element (WebKit's own snapshot: works in the background, no screen recording) |
+| `screenshot` | PNG of the viewport, the full page or one element (the engine's own snapshot: works in the background, no screen recording) |
 | `snapshot` | Outline of landmarks, headings and interactive elements with refs (`e12`) |
 | `click` · `type` · `press` · `select` · `check` · `hover` · `scroll` | Act on a ref, CSS selector or label; reports navigation, dialogs and new tabs |
 | `dialog` | Answer an alert / confirm / prompt the page opened |
@@ -141,13 +142,14 @@ leaves Foxlite. *Stop all agent activity* closes their tabs and disconnects
 them; Settings also lists who is connected and a log of what they did (tool,
 tab, address — never page content).
 
-**Network capture, honestly:** WKWebView has no public request observer.
-Documents (main frame and frames) are reported by WebKit itself, with
+**Network capture, honestly:** WKWebView has no public request observer, and on
+Windows WebView2's is used for the same things only, so that both report alike.
+Documents (main frame and frames) are reported by the engine itself, with
 their status and MIME type, as are failed loads, local-network blocks and
 refused downloads. `fetch` and `XMLHttpRequest` — method, URL, status,
 timing, failures — are seen by small wrappers in the agent tab's page.
 Other resources (scripts, styles, images…) come from the page's Resource
-Timing: URL, type, transfer size, duration, and status where WebKit reports
+Timing: URL, type, transfer size, duration, and status where the engine reports
 it. Not available: request and response headers and bodies, WebSockets'
-traffic, requests WebKit's content blocker stopped (they never start), and
+traffic, requests the content blocker stopped (they never start), and
 anything in cross-origin frames.

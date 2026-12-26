@@ -4,7 +4,7 @@
 // cached or cross-origin resource that doesn't allow timing; left out
 // then); `responseStatus` where this WebKit reports it.
 (() => {
-  const handlers = window.webkit && window.webkit.messageHandlers;
+  const handlers = typeof foxliteHandlers === "object" ? foxliteHandlers : window.webkit && window.webkit.messageHandlers;
   const handler = handlers && handlers.fxcap;
   if (!handler) return;
   const post = (o) => {

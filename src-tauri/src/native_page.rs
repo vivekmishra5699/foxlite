@@ -11,7 +11,8 @@ pub const WAKE: &str = "foxlite-wake:tab";
 
 /// Longest state kept for a sleeping or closed tab (a page can put a lot in
 /// its history). A tab with more comes back by its address.
-const STATE_CAP: usize = 2 * 1024 * 1024;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) const STATE_CAP: usize = 2 * 1024 * 1024;
 
 /// Does `window.open(url)` get a real window, which keeps its link to the
 /// page (`tabs::open_popup`)? One of a given size does ("Sign in with …").
@@ -511,7 +512,10 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::page as imp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     use tauri::Webview;
 

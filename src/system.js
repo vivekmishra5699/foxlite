@@ -4,6 +4,7 @@
 
 import { icon } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
+import { here } from "./platform.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -44,11 +45,14 @@ async function refreshDefaultBrowser() {
 function initDefaultBrowser(toast) {
   refreshDefaultBrowser();
   $("defbrowser-make").addEventListener("click", async () => {
-    // macOS asks the user itself; the answer comes back as an event.
+    // The system asks the user itself; the answer comes back as an event.
     if (await invoke("make_default_browser").catch(() => false)) {
-      $("defbrowser-desc").textContent = "Confirm the change in the macOS dialog…";
+      $("defbrowser-desc").textContent = here(
+        "Confirm the change in the macOS dialog…",
+        "Choose “Set default” for Foxlite in the Windows settings that opened…"
+      );
     } else {
-      toast("macOS didn't accept the request");
+      toast(`${here("macOS", "Windows")} didn't accept the request`);
     }
   });
   listen("default-browser", (e) => renderDefaultBrowser(e.payload));

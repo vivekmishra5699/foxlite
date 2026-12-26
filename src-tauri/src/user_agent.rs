@@ -20,6 +20,7 @@ pub const OLD_SAFARI: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
     AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15";
 
 /// Keep WebKit's own string (before the first tab is built).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn learn(webkit: &str) {
     if webkit.contains("AppleWebKit/") {
         let _ = WEBKIT.set(webkit.to_string());

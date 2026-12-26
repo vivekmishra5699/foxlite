@@ -29,12 +29,16 @@ mod exec;
 pub mod policy;
 pub mod procinfo;
 mod server;
+pub mod sock;
 pub mod tools;
 pub mod wire;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod mac;
-#[cfg(not(target_os = "macos"))]
+/// The same, for WebView2.
+#[cfg(windows)]
+pub(crate) use crate::win::agent as mac;
+#[cfg(not(any(target_os = "macos", windows)))]
 #[path = "mac_stub.rs"]
 pub(crate) mod mac;
 
@@ -47,6 +51,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::{state, store, tabs};
+
+#[cfg(debug_assertions)]
+pub use server::socket_path;
 
 /// Page-side scripts (compiled in; see `js/`).
 const PAGE_CAPTURE_JS: &str = include_str!("js/page_capture.js");
@@ -534,6 +541,8 @@ pub fn init(app: &AppHandle) {
     if crate::webapp::active() {
         return;
     }
+    #[cfg(windows)]
+    mac::clear_sessions(app);
     // "Always Allow" answers of earlier builds were bare paths: no longer
     // a way to know a program, so they are dropped (they ask again).
     let dropped = {
@@ -671,7 +680,15 @@ fn exe_path() -> String {
         .unwrap_or_else(|_| "foxlite".into())
 }
 
+/// `s` in quotes: PowerShell, the command prompt and Git Bash all take a path
+/// in them (Git Bash only so: it has a use of its own for `\`).
+#[cfg(windows)]
+fn shell_quote(s: &str) -> String {
+    format!("\"{s}\"")
+}
+
 /// `s` quoted for a POSIX shell when it needs it.
+#[cfg(not(windows))]
 fn shell_quote(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
@@ -693,6 +710,9 @@ pub fn setup_text(which: &str, exe: &str) -> Option<String> {
             "[mcp_servers.foxlite]\ncommand = {}\nargs = [\"mcp\"]\ntool_timeout_sec = 120\n",
             serde_json::to_string(exe).unwrap_or_default()
         ),
+        // (By its command, on Windows: a terminal doesn't wait for a program
+        // with windows that is started by its path.)
+        "shell" if cfg!(windows) => "foxlite ctl read https://example.com".into(),
         "shell" => format!("{q} ctl read https://example.com"),
         _ => return None,
     })
@@ -811,6 +831,7 @@ pub fn agent_copy(which: String) -> bool {
 
 /// Folders we may put the `foxlite` command in (user-writable, no sudo),
 /// best first.
+#[cfg(not(windows))]
 fn cli_dirs() -> Vec<std::path::PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut v = vec![std::path::Path::new(&home).join(".local/bin")];
@@ -820,7 +841,15 @@ fn cli_dirs() -> Vec<std::path::PathBuf> {
     v
 }
 
+/// Where the `foxlite` command for `exe` already is.
+#[cfg(windows)]
+fn installed_cli(exe: &str) -> Option<String> {
+    let at = crate::win::command::installed(std::path::Path::new(exe))?;
+    Some(at.display().to_string())
+}
+
 /// Where a `foxlite` link to `exe` already is.
+#[cfg(not(windows))]
 fn installed_cli(exe: &str) -> Option<String> {
     cli_dirs().into_iter().find_map(|d| {
         let link = d.join("foxlite");
@@ -835,14 +864,33 @@ fn installed_cli(exe: &str) -> Option<String> {
 #[derive(Serialize)]
 pub struct Installed {
     pub path: String,
-    /// The folder is on Foxlite's own PATH (a hint; shells may differ).
+    /// The folder is on Foxlite's own PATH (a hint; shells may differ). On
+    /// Windows it was put on the owner's, which terminals opened from now on
+    /// have.
     pub on_path: bool,
     pub dir: String,
+}
+
+/// Put a `foxlite` command next to this program, and its folder on the
+/// owner's Path.
+#[cfg(windows)]
+#[tauri::command]
+pub fn agent_install_cli() -> Result<Installed, String> {
+    let path = crate::win::command::install(std::path::Path::new(&exe_path()))?;
+    let dir = path.parent().unwrap_or(&path).to_path_buf();
+    let on_path =
+        std::env::var_os("PATH").is_some_and(|all| std::env::split_paths(&all).any(|p| p == dir));
+    Ok(Installed {
+        path: path.display().to_string(),
+        on_path,
+        dir: dir.display().to_string(),
+    })
 }
 
 /// Put a `foxlite` command (a symbolic link to this executable) in the
 /// first user-writable bin folder — never overwriting a file that isn't a
 /// link to Foxlite.
+#[cfg(not(windows))]
 #[tauri::command]
 pub fn agent_install_cli() -> Result<Installed, String> {
     let exe = exe_path();
@@ -889,6 +937,7 @@ pub fn agent_install_cli() -> Result<Installed, String> {
             }
             Err(_) => {}
         }
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&exe, &link).map_err(|e| e.to_string())?;
         let on_path = path_env.split(':').any(|p| std::path::Path::new(p) == dir);
         return Ok(Installed {
@@ -902,6 +951,7 @@ pub fn agent_install_cli() -> Result<Installed, String> {
 
 /// A (missing) link target that was a Foxlite executable: this one, or
 /// `…/Foxlite.app/Contents/MacOS/foxlite` anywhere.
+#[cfg(not(windows))]
 fn looks_like_foxlite(target: &std::path::Path, exe: &str) -> bool {
     if target == std::path::Path::new(exe) {
         return true;
@@ -915,6 +965,7 @@ fn looks_like_foxlite(target: &std::path::Path, exe: &str) -> bool {
     name_ok && bundle_ok
 }
 
+#[cfg(not(windows))]
 fn writable(dir: &std::path::Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
@@ -929,6 +980,27 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
+    fn setup_lines_quote_the_path() {
+        let exe = r"C:\Users\Zoë A\AppData\Local\Foxlite\foxlite.exe";
+        assert_eq!(
+            setup_text("claude", exe).unwrap(),
+            r#"claude mcp add --scope user foxlite -- "C:\Users\Zoë A\AppData\Local\Foxlite\foxlite.exe" mcp"#
+        );
+        let toml = setup_text("codex-toml", exe).unwrap();
+        assert!(
+            toml.contains(r#"command = "C:\\Users\\Zoë A\\AppData"#),
+            "{toml}"
+        );
+        assert_eq!(
+            setup_text("shell", exe).unwrap(),
+            "foxlite ctl read https://example.com"
+        );
+        assert!(setup_text("nope", exe).is_none());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
     fn setup_lines_quote_the_path() {
         let exe = "/Applications/Foxlite.app/Contents/MacOS/foxlite";
         assert_eq!(
@@ -954,6 +1026,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn only_foxlite_links_are_replaced() {
         let exe = "/Applications/Foxlite.app/Contents/MacOS/foxlite";
         let p = std::path::Path::new;

@@ -5,7 +5,6 @@
 //! WebKit: `run()` dispatches these subcommands before anything else.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -13,15 +12,27 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+// (The standard library has no such sockets on Windows.)
+#[allow(dead_code, unused_imports)]
+#[path = "../src/agent/sock.rs"]
+mod sock;
+use sock::{Listener, Stream};
+
 const EXE: &str = env!("CARGO_BIN_EXE_foxlite");
 
-/// A short scratch folder (Unix socket paths are limited to 103 bytes).
+/// A short scratch folder (Unix socket paths are limited to 103 bytes, 107
+/// on Windows).
 fn scratch(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .subsec_nanos();
-    let d = PathBuf::from(format!("/tmp/fxt-{tag}-{}-{nanos}", std::process::id()));
+    let base = if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from("/tmp")
+    };
+    let d = base.join(format!("fxt-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -36,7 +47,7 @@ struct Seen {
 
 /// A mock Foxlite: answers hello, then calls from a script.
 fn mock(sock: &Path) -> Arc<Mutex<Seen>> {
-    let listener = UnixListener::bind(sock).unwrap();
+    let listener = Listener::bind(sock).unwrap();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let s2 = seen.clone();
     std::thread::spawn(move || {
@@ -45,7 +56,7 @@ fn mock(sock: &Path) -> Arc<Mutex<Seen>> {
             let seen = s2.clone();
             std::thread::spawn(move || {
                 let w = Arc::new(Mutex::new(stream.try_clone().unwrap()));
-                let reply = |w: &Arc<Mutex<std::os::unix::net::UnixStream>>, v: Value| {
+                let reply = |w: &Arc<Mutex<Stream>>, v: Value| {
                     let mut w = w.lock().unwrap();
                     let _ = writeln!(w, "{v}");
                     let _ = w.flush();
@@ -118,6 +129,7 @@ fn command(dir: &Path, sock: &Path) -> Command {
         .env("FOXLITE_AGENT_NO_LAUNCH", "1")
         .env("HOME", dir)
         .env("CFFIXED_USER_HOME", dir)
+        .env("FOXLITE_DATA_DIR", dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

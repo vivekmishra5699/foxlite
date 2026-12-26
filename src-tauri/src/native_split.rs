@@ -530,7 +530,10 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::split as imp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     use super::{Hooks, Style};
     use crate::layout::Rect;

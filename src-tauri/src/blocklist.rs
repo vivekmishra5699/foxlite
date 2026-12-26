@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub mod convert;
-mod fetch;
+pub(crate) mod fetch;
 pub mod refresh;
 mod text;
 

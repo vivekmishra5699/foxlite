@@ -124,7 +124,9 @@ pub fn switch_to(app: &AppHandle, profile: u64) {
     match open.and_then(|label| app.get_window(&label)) {
         Some(window) => {
             let _ = window.unminimize();
-            let _ = window.set_focus();
+            crate::windows::to_front(&window);
+            // (Even if the system leaves another program in front.)
+            state::lock(app).note_focus(window.label());
         }
         None => {
             windows::new_window_in(app, profile);
@@ -274,12 +276,8 @@ pub fn list_profiles(app: AppHandle, webview: Webview) -> ProfilesInfo {
 /// `N` (≤ 256) bytes from the system's random generator.
 fn random<const N: usize>() -> Option<[u8; N]> {
     let mut bytes = [0u8; N];
-    // SAFETY: writes exactly the N bytes of `bytes`.
-    #[cfg(unix)]
-    let ok = unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), N) } == 0;
-    #[cfg(not(unix))]
-    let ok = false;
-    ok.then_some(std::mem::replace(&mut bytes, [0u8; N]))
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Add a profile ("" = "Profile 2", …) → its id, or null when there can't

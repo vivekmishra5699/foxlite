@@ -64,6 +64,10 @@ fn label_of_url(app: &AppHandle, prefix: &str) -> Option<String> {
 /// Run `f` on the main thread from the main dispatch queue — outside tao's
 /// event-loop callback, like a real event. (Synthesising an Apple event or a
 /// key press from inside a step would re-enter that callback and deadlock.)
+#[cfg(windows)]
+use crate::win::post as on_main_queue;
+
+#[cfg(target_os = "macos")]
 fn on_main_queue(f: impl FnOnce() + Send + 'static) {
     use std::ffi::c_void;
     extern "C" {
@@ -91,6 +95,11 @@ fn send_url_event(url: &str) {
     on_main_queue(move || send_url_event_now(&url));
 }
 
+/// As another copy of Foxlite does it.
+#[cfg(windows)]
+use crate::win::incoming::simulate as send_url_event_now;
+
+#[cfg(target_os = "macos")]
 fn send_url_event_now(url: &str) {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -135,6 +144,12 @@ fn send_key(app: &AppHandle, kind: usize, vk: u16, flags: usize, chars: &str) {
     on_main_queue(move || send_key_now(&app, kind, vk, flags, &chars));
 }
 
+#[cfg(windows)]
+fn send_key_now(_app: &AppHandle, kind: usize, vk: u16, flags: usize, _chars: &str) {
+    crate::win::keys::simulate(kind == 10, vk, flags);
+}
+
+#[cfg(target_os = "macos")]
 fn send_key_now(app: &AppHandle, kind: usize, vk: u16, flags: usize, chars: &str) {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -174,6 +189,45 @@ const VK_T: u16 = 0x11;
 const VK_K: u16 = 0x28;
 const VK_TAB: u16 = 0x30;
 const ALT_CMD: usize = shortcuts::NS_ALT | shortcuts::NS_CMD;
+/// The key ⌃ is, as `shortcuts` knows it (one with ⌘ on Windows).
+const CTRL: usize = if cfg!(windows) {
+    shortcuts::NS_CMD
+} else {
+    shortcuts::NS_CTRL
+};
+/// The switcher's new keys. (Windows keeps Ctrl+Alt+Tab to itself.)
+const SWITCH: (&str, u16, usize) = if cfg!(windows) {
+    ("Alt+CmdOrCtrl+KeyJ", 0x26, CTRL | shortcuts::NS_ALT)
+} else {
+    ("Ctrl+Alt+Tab", VK_TAB, CTRL | shortcuts::NS_ALT)
+};
+
+/// "⌥⌘K" as this system writes it.
+fn keys(mac: &str) -> String {
+    if cfg!(windows) {
+        mac.replace("⌥⌘", "Ctrl+Alt+").replace('⌘', "Ctrl+")
+    } else {
+        mac.to_string()
+    }
+}
+
+/// What the mock feed's release has for this system.
+const INSTALLER: &str = if cfg!(windows) {
+    "_x64-setup.exe"
+} else {
+    "_universal.dmg"
+};
+
+/// The page's own menu is about to be looked at (Windows only knows what is
+/// in it once it was asked for).
+fn ask_for_menu(app: &AppHandle, prefix: &str) {
+    #[cfg(windows)]
+    if let Some(v) = label_of_url(app, prefix).and_then(|l| app.get_webview(&l)) {
+        native::open_context_menu(&v);
+    }
+    #[cfg(not(windows))]
+    let _ = (app, prefix);
+}
 
 fn binding(app: &AppHandle, id: &str) -> String {
     shortcuts::binding(&store::lock(app).settings.shortcuts, id)
@@ -182,6 +236,7 @@ fn binding(app: &AppHandle, id: &str) -> String {
 }
 
 fn chrome_title(app: &AppHandle, id: &'static str, expect: &'static str, name: &'static str) {
+    let expect = keys(expect);
     let chrome = state::lock(app)
         .focused()
         .map(|w| w.chrome.clone())
@@ -204,7 +259,12 @@ fn settings_tab(app: &AppHandle) -> Option<tauri::Webview> {
 }
 
 fn translate_enabled(app: &AppHandle) -> Option<bool> {
-    let menu = app.menu()?;
+    // (No menu bar on Windows: it is in ☰.)
+    let menu = if cfg!(windows) {
+        crate::menu::build_popup(app, &[]).ok()?
+    } else {
+        app.menu()?
+    };
     translate::find_item(menu.items().ok()?).and_then(|i| i.is_enabled().ok())
 }
 
@@ -335,8 +395,7 @@ pub const STEPS: &[Step] = &[
             let w = fw(app);
             note("second", &w.label);
             note("second_tabs", w.tabs.len());
-            let home = std::env::var("HOME").unwrap_or_default();
-            let dir = std::path::Path::new(&home).join("foxlite-selftest");
+            let dir = super::home().join("foxlite-selftest");
             let _ = std::fs::create_dir_all(&dir);
             let file = dir.join("page.html");
             let _ = std::fs::write(
@@ -407,7 +466,11 @@ pub const STEPS: &[Step] = &[
                 "a combination in use or reserved is refused",
                 j(&taken).contains("\"ok\":false")
                     && j(&taken).contains("close-tab")
-                    && j(&reserved).contains("reserved by macOS (Copy)"),
+                    && j(&reserved).contains(if cfg!(windows) {
+                        "reserved by Windows (Copy)"
+                    } else {
+                        "reserved by macOS (Copy)"
+                    }),
                 format!("{} / {}", j(&taken), j(&reserved)),
             );
             let ok = shortcuts::set_shortcut(
@@ -418,7 +481,7 @@ pub const STEPS: &[Step] = &[
             );
             check(
                 "New Tab rebound",
-                j(&ok).contains("\"ok\":true") && binding(app, "new-tab") == "⌥⌘K",
+                j(&ok).contains("\"ok\":true") && binding(app, "new-tab") == keys("⌥⌘K"),
                 j(&ok),
             );
             note("n0", tab_count(app));
@@ -487,21 +550,32 @@ pub const STEPS: &[Step] = &[
                 "",
             );
             // Default browser row, un-bundled debug binary: an honest hint,
-            // no button.
+            // no button. (On Windows any copy can be it.)
             let st = serde_json::to_value(incoming::default_browser_status()).unwrap_or_default();
             check(
                 "an un-bundled build says it can't be the default browser",
-                st["bundled"] == false
-                    && st["is_default"] == false
-                    && st["hint"]
-                        .as_str()
-                        .is_some_and(|h| h.contains("outside an app bundle")),
+                st["is_default"] == false
+                    && st["bundled"] == cfg!(windows)
+                    && st["hint"].as_str().is_some_and(|h| {
+                        h.contains(if cfg!(windows) {
+                            "Windows opens its settings"
+                        } else {
+                            "outside an app bundle"
+                        })
+                    }),
                 &st,
             );
             if let Some(v) = settings_tab(app) {
                 let _ = v.eval_with_callback(
                     "[document.getElementById('defbrowser-desc').textContent, document.getElementById('defbrowser-make').disabled]",
-                    |r| check("…and so does the Settings row", r.contains("development build") && r.ends_with("true]"), r),
+                    |r| {
+                        let ok = if cfg!(windows) {
+                            r.contains("Windows opens its settings") && r.ends_with("false]")
+                        } else {
+                            r.contains("development build") && r.ends_with("true]")
+                        };
+                        check("…and so does the Settings row", ok, r)
+                    },
                 );
                 let _ = v.eval_with_callback(
                     "[document.getElementById('translate-provider').options.length, document.getElementById('translate-provider').value, document.getElementById('translate-desc').textContent.includes('translated into')]",
@@ -522,7 +596,7 @@ pub const STEPS: &[Step] = &[
             check(
                 "pressing a live shortcut while recording records it instead of running it",
                 n == n2
-                    && captured.contains("⌥⌘K")
+                    && captured.contains(&keys("⌥⌘K"))
                     && captured.contains("\"taken_by\":\"new-tab\"")
                     && !native::key_capture_active(),
                 format!("{n2} → {n} tabs, captured {captured}"),
@@ -549,7 +623,7 @@ pub const STEPS: &[Step] = &[
         run: |app| {
             check(
                 "replacing moves the combination",
-                binding(app, "reload") == "⌥⌘K" && binding(app, "new-tab") == "none",
+                binding(app, "reload") == keys("⌥⌘K") && binding(app, "new-tab") == "none",
                 format!(
                     "reload {} new-tab {} ({:?})",
                     binding(app, "reload"),
@@ -558,14 +632,10 @@ pub const STEPS: &[Step] = &[
                 ),
             );
             // The ⌃⇥ switcher follows "Show Next Tab".
-            let r = shortcuts::set_shortcut(
-                app.clone(),
-                "next-tab".into(),
-                "Ctrl+Alt+Tab".into(),
-                false,
-            );
+            let r = shortcuts::set_shortcut(app.clone(), "next-tab".into(), SWITCH.0.into(), false);
             crate::dbg_log!(
-                "selftest: next-tab → ⌃⌥⇥: {}",
+                "selftest: next-tab → {}: {}",
+                SWITCH.0,
                 serde_json::to_string(&r).unwrap_or_default()
             );
             tabs::select_index(app, 0, false);
@@ -576,9 +646,9 @@ pub const STEPS: &[Step] = &[
         name: "hold ⌃⌥, tap ⇥",
         run: |app| {
             note("before_switch", fw(app).active);
-            let held = shortcuts::NS_CTRL | shortcuts::NS_ALT;
+            let (_, key, held) = SWITCH;
             send_key(app, 12, 0x3A, held, ""); // ⌥ down (⌃ held)
-            send_key(app, 10, VK_TAB, held, "\t");
+            send_key(app, 10, key, held, "\t");
         },
     },
     Step {
@@ -590,7 +660,7 @@ pub const STEPS: &[Step] = &[
                 fw(app).switcher.is_some(),
                 format!("{:?}", fw(app).switcher),
             );
-            send_key(app, 12, 0x3A, shortcuts::NS_CTRL, ""); // ⌥ up, ⌃ still held
+            send_key(app, 12, 0x3A, CTRL, ""); // ⌥ up, ⌃ still held (Windows: ⌃ up)
         },
     },
     Step {
@@ -604,7 +674,7 @@ pub const STEPS: &[Step] = &[
                 w.switcher.is_none() && w.active != before,
                 format!("active {before} → {}", w.active),
             );
-            send_key(app, 10, VK_TAB, shortcuts::NS_CTRL, "\t");
+            send_key(app, 10, VK_TAB, CTRL, "\t");
         },
     },
     Step {
@@ -681,6 +751,14 @@ pub const STEPS: &[Step] = &[
                 format!("{y:?}"),
             );
             store::lock(app).settings.translate_provider = "google".into();
+            ask_for_menu(app, "https://example.com/?incoming=1");
+        },
+    },
+    Step {
+        at_ms: 26300,
+        name: "translate: menu state, then translate",
+        run: |app| {
+            let label = label_of_url(app, "https://example.com/?incoming=1").unwrap_or_default();
             if let Some(v) = app.get_webview(&label) {
                 let titles = native::context_menu_titles(&v);
                 check(
@@ -689,12 +767,6 @@ pub const STEPS: &[Step] = &[
                     format!("{titles:?}"),
                 );
             }
-        },
-    },
-    Step {
-        at_ms: 26300,
-        name: "translate: menu state, then translate",
-        run: |app| {
             check(
                 "View ▸ Translate Page is enabled on a web page",
                 translate_enabled(app) == Some(true),
@@ -715,6 +787,11 @@ pub const STEPS: &[Step] = &[
         },
     },
     Step {
+        at_ms: 28500,
+        name: "translate: the private page's menu",
+        run: |app| ask_for_menu(app, "https://example.com/?private=1"),
+    },
+    Step {
         at_ms: 29000,
         name: "check private / internal pages",
         run: |app| {
@@ -729,9 +806,8 @@ pub const STEPS: &[Step] = &[
                                 .unwrap_or_default(),
                         )
                         .is_some_and(|v| {
-                            !native::context_menu_titles(&v)
-                                .iter()
-                                .any(|t| t == "Translate Page")
+                            let titles = native::context_menu_titles(&v);
+                            !titles.is_empty() && !titles.iter().any(|t| t == "Translate Page")
                         }),
                 format!("{url} enabled={:?}", translate_enabled(app)),
             );
@@ -801,11 +877,13 @@ pub const STEPS: &[Step] = &[
                     && st["latest"]["version"] == "0.3.0"
                     && st["latest"]["dmg"]
                         .as_str()
-                        .is_some_and(|d| d.ends_with("_universal.dmg")),
+                        .is_some_and(|d| d.ends_with(INSTALLER)),
                 &st,
             );
-            let popup = crate::menu::build_popup(app, &[])
-                .ok()
+            // (On Windows the items' texts go with the menu.)
+            let menu = crate::menu::build_popup(app, &[]).ok();
+            let popup = menu
+                .as_ref()
                 .and_then(|m| m.items().ok())
                 .unwrap_or_default()
                 .into_iter()
@@ -833,18 +911,40 @@ pub const STEPS: &[Step] = &[
             }
         },
     },
+    // (Windows doesn't know the mock's installer.)
+    #[cfg(windows)]
     Step {
-        at_ms: 35000,
+        at_ms: 39000,
+        name: "update: keep the installer",
+        run: |app| {
+            if std::env::var_os("FOXLITE_UPDATE_URL").is_none() {
+                return;
+            }
+            let held = crate::win::dialogs::up_for(crate::win::downloads::HELD);
+            let state = crate::downloads::list(app)
+                .iter()
+                .find(|d| d.url.ends_with(INSTALLER))
+                .map(|d| d.state.clone());
+            check(
+                "a program Windows doesn't know: Foxlite asks",
+                held && state.as_deref() == Some("active"),
+                format!("{held} {state:?}"),
+            );
+            crate::win::dialogs::press(crate::win::downloads::HELD, true);
+        },
+    },
+    Step {
+        at_ms: if cfg!(windows) { 41000 } else { 35000 },
         name: "update: DMG through the download manager; failing feed",
         run: |app| {
             if std::env::var_os("FOXLITE_UPDATE_URL").is_none() {
                 return;
             }
             let dl = crate::downloads::list(app);
-            let rec = dl.iter().find(|d| d.url.ends_with("_universal.dmg"));
+            let rec = dl.iter().find(|d| d.url.ends_with(INSTALLER));
             check(
                 "Download fetches the DMG with the download manager",
-                rec.is_some_and(|d| d.state == "done"),
+                rec.is_some_and(|d| d.state == "done" && std::path::Path::new(&d.path).is_file()),
                 format!("{:?}", rec.map(|d| (&d.url, &d.state, &d.path))),
             );
             // A broken feed: silent, keeps what was found, says so in About.
@@ -854,7 +954,7 @@ pub const STEPS: &[Step] = &[
         },
     },
     Step {
-        at_ms: 37000,
+        at_ms: if cfg!(windows) { 43000 } else { 37000 },
         name: "update: check failure",
         run: |app| {
             if std::env::var_os("FOXLITE_UPDATE_URL").is_none() {
@@ -869,7 +969,7 @@ pub const STEPS: &[Step] = &[
         },
     },
     Step {
-        at_ms: 38000,
+        at_ms: if cfg!(windows) { 44000 } else { 38000 },
         name: "settings back, quit",
         run: |app| {
             restore_settings(app);
@@ -920,7 +1020,7 @@ pub const COLD_STEPS: &[Step] = &[
             let st = serde_json::to_value(incoming::default_browser_status()).unwrap_or_default();
             check(
                 "a bundled build can be made the default browser",
-                st["bundled"] == true && st["hint"] == "",
+                st["bundled"] == true && (st["hint"] == "" || cfg!(windows)),
                 &st,
             );
         },

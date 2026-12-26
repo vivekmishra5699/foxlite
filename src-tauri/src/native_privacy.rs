@@ -40,7 +40,7 @@ pub type QuitHook = Box<dyn Fn(Box<dyn FnOnce(bool)>) -> bool>;
 
 /// Longest the quit waits for WebKit to clear data.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const QUIT_TIMEOUT_SECS: f64 = 8.0;
+pub(crate) const QUIT_TIMEOUT_SECS: f64 = 8.0;
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -961,7 +961,10 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::privacy as imp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     use super::{HttpsHooks, QuitHook};
     use crate::profiles::StoreId;

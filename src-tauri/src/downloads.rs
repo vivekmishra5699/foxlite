@@ -118,6 +118,11 @@ fn download_dir(app: &AppHandle) -> PathBuf {
     if !custom.is_empty() && Path::new(&custom).is_dir() {
         return PathBuf::from(custom);
     }
+    #[cfg(all(windows, debug_assertions))]
+    if let Some(dir) = store::scratch_home().map(|h| h.join("Downloads")) {
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     app.path()
         .download_dir()
         .unwrap_or_else(|_| std::env::temp_dir())
@@ -144,14 +149,33 @@ fn safe_name(suggested: &str, url: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
-            if c == '/' || c == '\\' || c == ':' || c.is_control() {
+            let not_here = cfg!(windows) && matches!(c, '<' | '>' | '"' | '|' | '?' | '*');
+            if c == '/' || c == '\\' || c == ':' || c.is_control() || not_here {
                 '_'
             } else {
                 c
             }
         })
         .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').to_string();
+    let mut cleaned = cleaned.trim().trim_start_matches('.').to_string();
+    if cfg!(windows) {
+        // Windows drops these from the end of a name…
+        cleaned.truncate(cleaned.trim_end_matches(['.', ' ']).len());
+        // …and has devices by these names, whatever the ending.
+        let stem = cleaned.split('.').next().unwrap_or("").trim_end();
+        let stem = stem.to_ascii_uppercase();
+        let numbered = |of: &str| {
+            let n = stem.strip_prefix(of).unwrap_or("");
+            n.chars().count() == 1 && n.chars().all(|c| "123456789¹²³".contains(c))
+        };
+        let device = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+        );
+        if device || numbered("COM") || numbered("LPT") {
+            cleaned.insert(0, '_');
+        }
+    }
     if cleaned.is_empty() {
         "download".into()
     } else {
@@ -522,11 +546,20 @@ pub fn open(app: &AppHandle, id: u64) {
         .find(|d| d.id == id && d.state == "done")
         .map(|d| d.path.clone());
     if let Some(path) = path.filter(|p| Path::new(p).exists()) {
-        let _ = std::process::Command::new("open").arg(path).spawn();
+        open_path(Path::new(&path));
     }
 }
 
-/// Show the file (or, if it's gone, the folder) in Finder.
+/// Open a file or folder as a double click would.
+fn open_path(path: &Path) {
+    #[cfg(windows)]
+    crate::win::links::open(&path.to_string_lossy());
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+}
+
+/// Show the file (or, if it's gone, the folder) in Finder (Windows: File
+/// Explorer).
 pub fn reveal(app: &AppHandle, id: u64) {
     let path = store::lock(app)
         .downloads
@@ -534,17 +567,13 @@ pub fn reveal(app: &AppHandle, id: u64) {
         .find(|d| d.id == id)
         .map(|d| d.path.clone());
     match path {
-        Some(p) if Path::new(&p).exists() => {
-            let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
-        }
+        Some(p) if Path::new(&p).exists() => crate::commands::reveal_path(p),
         _ => open_folder(app),
     }
 }
 
 pub fn open_folder(app: &AppHandle) {
-    let _ = std::process::Command::new("open")
-        .arg(download_dir(app))
-        .spawn();
+    open_path(&download_dir(app));
 }
 
 #[cfg(test)]
