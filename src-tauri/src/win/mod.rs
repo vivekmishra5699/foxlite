@@ -49,6 +49,7 @@ pub mod keys;
 pub mod links;
 mod local_network;
 mod matcher;
+pub mod memory;
 pub mod menus;
 pub mod native;
 pub mod nav;
@@ -92,6 +93,7 @@ pub struct View {
     pub find: find::Find,
     pub closing: closing::Closing,
     pub protection: fingerprint::Protection,
+    pub memory: memory::Told,
     /// DevTools-protocol events with a listener on them.
     pub cdp: RefCell<HashSet<&'static str>>,
     /// Windows no click asked for don't open (Settings).
@@ -120,9 +122,18 @@ impl View {
     /// Does the layout show it? (An agent's page may count as visible while
     /// it isn't: `agent::set_unthrottled`.)
     pub fn on_screen(&self) -> bool {
+        self.is_laid_out() && flag(|p| unsafe { self.controller.IsVisible(p) })
+    }
+
+    fn is_laid_out(&self) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_VISIBLE};
         let style = unsafe { GetWindowLongW(self.container(), GWL_STYLE) } as u32;
-        style & WS_VISIBLE.0 != 0 && flag(|p| unsafe { self.controller.IsVisible(p) })
+        style & WS_VISIBLE.0 != 0
+    }
+
+    /// Does the layout show it, in a window that isn't minimised?
+    pub fn is_shown(&self) -> bool {
+        self.is_laid_out() && !system::shown_as(top_window(self)).0
     }
 }
 
@@ -305,6 +316,7 @@ pub fn of(webview: &Webview) -> Option<Rc<View>> {
         find: Default::default(),
         closing: Default::default(),
         protection: Default::default(),
+        memory: Default::default(),
         cdp: Default::default(),
         block_popups: Cell::new(true),
     });
@@ -449,10 +461,33 @@ fn store_of(env: &ICoreWebView2Environment) -> Option<StoreId> {
 ///
 /// No cookies for the frames and pictures of other sites, as WebKit has it:
 /// the switch is named after Chromium's own test of a web without them.
-pub const BROWSER_ARGS: &str =
+///
+/// For less memory, tabs of the same site share a process (different sites
+/// never do, and neither do profiles, private tabs and agents' tabs), and
+/// V8 keeps its heaps small. Both cost nothing in Speedometer 3.1;
+/// `--optimize-for-size` saves a little more, for scripts a tenth slower.
+const BROWSER_ARGS: &str =
     "--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,msEdgeEnableNurturingFramework \
      --test-third-party-cookie-phaseout \
-     --disable-background-networking --no-first-run";
+     --disable-background-networking --no-first-run \
+     --process-per-site --js-flags=--memory-saver-mode";
+
+/// `BROWSER_ARGS`, and what Settings adds. It stays as it was when Foxlite
+/// started, for the reason above.
+pub fn browser_args(app: &AppHandle) -> &'static str {
+    static ARGS: OnceLock<String> = OnceLock::new();
+    ARGS.get_or_init(|| {
+        let accelerated = crate::store::lock(app).settings.graphics_acceleration;
+        // (3D and video stay with the graphics card: many pages with a map
+        // or a game don't work without it.)
+        let more = if accelerated {
+            ""
+        } else {
+            " --disable-gpu-compositing"
+        };
+        format!("{BROWSER_ARGS}{more}")
+    })
+}
 
 // ---- small helpers -------------------------------------------------------------
 

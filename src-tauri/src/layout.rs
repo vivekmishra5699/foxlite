@@ -559,6 +559,8 @@ fn place_visible(
     if prev.is_none_or(|p| !p.visible) {
         let _ = view.show();
         native::inspector_dock_set_hidden(view, false);
+        #[cfg(windows)]
+        crate::win::memory::shown_or_hidden(view);
     }
     cache.0.insert(view.label().to_string(), want);
 }
@@ -579,11 +581,16 @@ fn hide(app: &AppHandle, view: &tauri::Webview) {
             let _ = view.hide();
             native::inspector_dock_set_hidden(view, true);
             #[cfg(windows)]
-            crate::win::agent::hidden(view);
+            {
+                crate::win::agent::hidden(view);
+                crate::win::memory::shown_or_hidden(view);
+            }
         }
         None => {
             let _ = view.hide();
             native::inspector_dock_set_hidden(view, true);
+            #[cfg(windows)]
+            crate::win::memory::shown_or_hidden(view);
             cache.0.insert(
                 view.label().to_string(),
                 Frame {

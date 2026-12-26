@@ -600,7 +600,7 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         };
         builder = builder
             .data_directory(folder)
-            .additional_browser_args(crate::win::BROWSER_ARGS)
+            .additional_browser_args(crate::win::browser_args(app))
             // A web view takes the keyboard as it is made: not from the page
             // the owner is typing in, and in a minimised window it can't
             // (there would be no tab at all).
@@ -2376,6 +2376,8 @@ pub fn discard_idle(app: &AppHandle) {
     if threshold_min == 0 {
         return;
     }
+    #[cfg(windows)]
+    let threshold_min = crate::win::memory::sleep_after(threshold_min);
     let threshold = Duration::from_secs(threshold_min * 60);
     let now = Instant::now();
     let ids: Vec<usize> = {
@@ -3518,20 +3520,24 @@ pub fn memory_report(app: &AppHandle) -> MemoryReport {
             app_bytes += count(pid, &mut seen);
         }
     }
-    let mut tabs = Vec::with_capacity(labels.len());
-    for (id, label, title) in labels {
-        let Some(pid) = app
-            .get_webview(&label)
-            .and_then(|v| native::web_process_pid(&v))
-        else {
-            continue;
-        };
+    let pages: Vec<(usize, String, String, i32)> = labels
+        .into_iter()
+        .filter_map(|(id, label, title)| {
+            let pid = native::web_process_pid(&app.get_webview(&label)?)?;
+            Some((id, label, title, pid))
+        })
+        .collect();
+    let pids: Vec<i32> = pages.iter().map(|p| p.3).collect();
+    let mut tabs = Vec::with_capacity(pages.len());
+    for (id, label, title, pid) in pages {
+        // Tabs that share a process share what it uses.
+        let sharing = pids.iter().filter(|p| **p == pid).count() as u64;
         #[allow(unused_mut)]
-        let mut bytes = count(pid, &mut seen);
-        // Other sites' frames in the page.
+        let mut bytes = count(pid, &mut seen) / sharing;
+        // Other sites' frames in the page (not where a tab has its page).
         #[cfg(windows)]
         for part in native::frame_processes(&label) {
-            if !seen.contains(&part) {
+            if !seen.contains(&part) && !pids.contains(&part) {
                 bytes += count(part, &mut seen);
             }
         }

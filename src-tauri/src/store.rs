@@ -113,6 +113,10 @@ pub struct Settings {
     /// Appearance: opaque window instead of the frosted-glass vibrancy (less
     /// GPU/compositing work). Takes effect on the next launch.
     pub reduce_transparency: bool,
+    /// Windows: put pages together on the graphics card. Without it Foxlite
+    /// needs some 70 MB less, and more of the processor. Takes effect on the
+    /// next launch.
+    pub graphics_acceleration: bool,
     /// Arrangement of the chrome: "standard" | "compact" | "sidebar" | "zen"
     /// (`layout::Layout`; an unknown value reads as standard).
     #[serde(deserialize_with = "crate::layout::Layout::lenient")]
@@ -214,6 +218,7 @@ impl Default for Settings {
             devtools: true,
             user_agent: String::new(),
             reduce_transparency: false,
+            graphics_acceleration: true,
             layout: Default::default(),
             zen_from: Default::default(),
             sidebar_collapsed: false,

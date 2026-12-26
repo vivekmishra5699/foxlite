@@ -192,6 +192,8 @@ tools/agent-tests/            page-helper tests in headless WebKit (saved fixtur
   WebKit (we read the exact pid to check sharing). Restored sessions start
   asleep. Whether something was typed is asked once, right before; the one
   small listener behind it (`typed.js`) reports that, never what.
+- **On Windows**, where Foxlite does the blocking itself and each site has a
+  process of its own, there is more to it: [windows.md](windows.md#memory).
 - **No polling** — SPA URL changes arrive through a native KVO observer.
 - **No extra UI processes** — the ☰ menu is a native popup; overlays reuse the
   chrome webview.
