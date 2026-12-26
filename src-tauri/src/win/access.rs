@@ -177,7 +177,11 @@ pub fn said(dir: &Path) -> String {
         .unwrap();
         let s = text.to_string().unwrap();
         LocalFree(Some(HLOCAL(text.0.cast())));
-        s
+        // (Windows has a short name for its built-in Administrator.)
+        match super::processes::own_sid() {
+            Some(me) if me.ends_with("-500") => s.replace(";;;LA)", &format!(";;;{me})")),
+            _ => s,
+        }
     }
 }
 
