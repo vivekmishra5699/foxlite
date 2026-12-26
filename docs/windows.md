@@ -50,6 +50,70 @@ A tab that wakes up has its back and forward list again, but at most 15 pages
 back and 10 forward. Going back loads the page again, at its top and with empty
 forms.
 
+## Memory
+
+Most of a browser's memory belongs to its pages. What Foxlite does about it on
+Windows:
+
+- **Tabs you can't see** give memory back after 8 seconds, and so does everything
+  in a minimised window. Foxlite asks WebView2 for that (`MemoryUsageTargetLevel`).
+  The page goes on running. A tab that plays sound, or that an agent works in, is
+  left alone.
+- **Idle tabs go to sleep** after 30 minutes, or after 5 while more than 85% of
+  the PC's memory is in use. **Settings ▸ Performance** has other times.
+- **Tabs of the same site share a process.** If one of them crashes, the others of
+  that site reload, too. Different sites, profiles, private tabs and agents' tabs
+  never share one.
+- **The 200,000 blocking rules** are kept in a compact form. Foxlite's own process
+  needs 16 to 18 MB of RAM with them; it used to need 37.
+- **Graphics acceleration** can be turned off in **Settings ▸ Performance**. The
+  processor then puts pages together. That saves 50 to 200 MB, and scrolling took
+  about 40% more processor time in a test. 3D stays with the graphics card.
+
+### The numbers
+
+RAM in use (private working set, as in Task Manager):
+
+| | New tab | 1 site | 5 sites | 10 sites |
+| --- | ---: | ---: | ---: | ---: |
+| **Foxlite** | **172 MB** | **210 MB** | **468 MB** | **1,104 MB** |
+| Foxlite, graphics acceleration off | 107 MB | 158 MB | 350 MB | 904 MB |
+| Brave 1.101 | 178 MB | 239 MB | 613 MB | 1,429 MB |
+| Chrome 158 | 202 MB | 232 MB | 768 MB | 1,783 MB |
+| Edge 159 | 416 MB | 442 MB | 775 MB | 1,794 MB |
+| Foxlite before this work | 198 MB | 253 MB | 654 MB | 1,575 MB |
+
+Committed memory (also counts what Windows has moved out of RAM):
+
+| | New tab | 1 site | 5 sites | 10 sites |
+| --- | ---: | ---: | ---: | ---: |
+| **Foxlite** | **233 MB** | **295 MB** | **767 MB** | **1,673 MB** |
+| Foxlite, graphics acceleration off | 166 MB | 242 MB | 633 MB | 1,530 MB |
+| Brave 1.101 | 394 MB | 437 MB | 900 MB | 2,238 MB |
+| Chrome 158 | 349 MB | 376 MB | 1,157 MB | 2,595 MB |
+| Edge 159 | 507 MB | 549 MB | 939 MB | 2,120 MB |
+| Foxlite before this work | 269 MB | 332 MB | 798 MB | 1,835 MB |
+
+"Before this work" is version 0.2.0 as it was on 26 December 2026. The RAM of
+tabs you can't see falls much more than what is committed for them: a good part of
+the saving is memory that Windows can give to other programs until the tab needs it
+again.
+
+How they were measured, on 26 and 27 December 2026: Windows 11 Pro, 32 GB of RAM, Intel
+Iris Xe graphics, WebView2 159.0.4402.78, Brave 1.101.68, Chrome 158.0.8127.110 and
+Edge 159.0.4402.78. Each run started from a fresh profile, in a window of 630 × 860
+pixels, and opened these pages, each in a tab: Wikipedia, GitHub, BBC News, MDN,
+The Guardian, YouTube, Stack Overflow, Amazon, CNN and IMDb. The memory of all
+processes was added up on the new tab page, and 14 seconds or more after the first,
+the fifth and the tenth page was opened. The tables show the median of three runs.
+With ten sites, single runs were up to 16% away from it, because news sites show
+other videos and ads each time.
+
+Pages are as fast as before, as far as this PC can tell: Speedometer 3.1 averaged
+17.7 before and 17.5 after, in three runs each that took turns. Single runs went from
+15 to 21. V8's own memory switches were tried, too, and left out: scripts ran 10 to
+20% slower for next to no RAM.
+
 ## For AI agents and scripts
 
 Everything in [agents.md](agents.md) works on Windows too, with these lines:
@@ -141,6 +205,7 @@ shared. The main files:
 | `nav.rs` | Loads: progress, the address, errors, Foxlite's own pages |
 | `cdp.rs`, `world.rs`, `*.js` | Foxlite's scripts in pages, in an isolated world |
 | `adblock.rs`, `matcher.rs` | Blocking, from the same rules as on the Mac |
+| `memory.rs` | Less memory for tabs nobody sees |
 | `requests.rs`, `privacy.rs` | What pages may ask for, HTTPS-first, cookies |
 | `downloads.rs`, `closing.rs` | Downloads, and closing a tab that has one |
 | `panel.rs`, `pane.rs`, `split.rs`, `full_screen.rs` | Views Foxlite draws itself |

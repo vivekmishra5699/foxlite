@@ -10,7 +10,8 @@
 //! saver leaving both panes alone; closing a pane; the strip in the chrome
 //! (joined chip, group chip, folded tabs); groups — new tab from a grouped
 //! opener joins it, collapsing around the active tab, the session, moving a
-//! group to a new window, reopening a closed tab into its group.
+//! group to a new window, reopening a closed tab into its group. On Windows
+//! also: less memory for tabs nobody sees.
 //!
 //! Things a scripted run can't do: real mouse drags on the divider (the
 //! divider's own mouse handlers are AppKit; `native_split::simulate` calls
@@ -456,7 +457,22 @@ pub const STEPS: &[Step] = &[
         },
     },
     Step {
-        at_ms: 26500,
+        at_ms: 26000,
+        name: "minimise the first window",
+        run: |app| memory::minimise(app, true),
+    },
+    Step {
+        at_ms: 36000,
+        name: "check what nobody sees makes do with less memory",
+        run: memory::check_spared,
+    },
+    Step {
+        at_ms: 37500,
+        name: "check it has its memory back",
+        run: memory::check_restored,
+    },
+    Step {
+        at_ms: 38000,
         name: "quit",
         run: |app| {
             crate::dbg_log!("TABS2 SELFTEST FINISHED");
@@ -464,3 +480,67 @@ pub const STEPS: &[Step] = &[
         },
     },
 ];
+
+/// Windows: `win::memory`, on the two windows the steps above leave: the first
+/// one, and one with the group's two tabs.
+#[cfg(windows)]
+mod memory {
+    use super::*;
+
+    pub fn minimise(app: &AppHandle, on: bool) {
+        let Some(w) = app.get_window(state::MAIN_WINDOW) else {
+            return;
+        };
+        let _ = if on { w.minimize() } else { w.unminimize() };
+    }
+
+    /// The tab on screen in the first window; the one in the other window, and
+    /// the one behind it.
+    fn three(app: &AppHandle) -> Option<[usize; 3]> {
+        let st = state::lock(app);
+        let first = st.win(state::MAIN_WINDOW)?.active_tab()?.id;
+        let other = st.windows.iter().find(|w| w.label != state::MAIN_WINDOW)?;
+        let front = other.active_tab()?.id;
+        let behind = other.tabs.iter().find(|t| t.id != front)?.id;
+        Some([first, front, behind])
+    }
+
+    fn low(ids: [usize; 3]) -> [Option<bool>; 3] {
+        ids.map(|id| crate::win::memory::is_low(&state::label_for(id)))
+    }
+
+    pub fn check_spared(app: &AppHandle) {
+        let found = three(app).map(low);
+        check(
+            "less memory for a minimised window's tab and one behind another",
+            found == Some([Some(true), Some(false), Some(true)]),
+            format!("{found:?}"),
+        );
+        minimise(app, false);
+        if let Some([_, front, behind]) = three(app) {
+            set_ids(vec![front, behind]);
+            tabs::select_tab(app, behind);
+        }
+    }
+
+    pub fn check_restored(app: &AppHandle) {
+        let found = three(app).map(|[first, front, _]| {
+            assert_eq!(ids().get(1), Some(&front), "the other tab is in front");
+            low([first, front, front])
+        });
+        check(
+            "as much as they need once they are on screen",
+            found == Some([Some(false); 3]),
+            format!("{found:?}"),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+mod memory {
+    use super::AppHandle;
+
+    pub fn minimise(_: &AppHandle, _: bool) {}
+    pub fn check_spared(_: &AppHandle) {}
+    pub fn check_restored(_: &AppHandle) {}
+}

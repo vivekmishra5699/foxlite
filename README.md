@@ -4,15 +4,16 @@
 
 # Foxlite
 
-**A small, fast browser for the Mac, and now for Windows.**<br>
-Blocks ads and trackers, puts idle tabs to sleep, and stays out of your way.
+**A small, fast browser for Mac and Windows.**<br>
+Blocks ads and trackers, goes easy on memory, and stays out of your way.
 
 [![Latest release](https://img.shields.io/github/v/release/vivekmishra5699/foxlite?label=release&color=c2571a)](https://github.com/vivekmishra5699/foxlite/releases/latest)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
-[**Download for macOS**](https://github.com/vivekmishra5699/foxlite/releases/latest) ·
+[**Download**](https://github.com/vivekmishra5699/foxlite/releases/latest) ·
 [Install](#install) ·
-[Windows](docs/windows.md) ·
+[Memory use](#memory-use) ·
+[Foxlite on Windows](docs/windows.md) ·
 [All features](docs/features.md) ·
 [For AI agents](docs/agents.md) ·
 [Contributing](CONTRIBUTING.md)
@@ -26,9 +27,10 @@ Blocks ads and trackers, puts idle tabs to sleep, and stays out of your way.
 
 ## Why Foxlite
 
-Most browsers bring their own copy of a browser engine. Foxlite uses WebKit, the
-engine that is already on your Mac and that Safari runs on. That keeps the
-download at about 15 MB, and engine updates arrive with macOS.
+Most browsers bring their own copy of a browser engine. Foxlite uses the one your
+computer already has: WebKit on a Mac, which Safari runs on, and WebView2 on
+Windows, which Edge runs on. That keeps the download at about 15 MB for the Mac
+and 5 MB for Windows, and engine updates arrive with the system.
 
 Everything around the engine is Foxlite's own: tabs, blocking, passwords,
 profiles and the interface, written in Rust and plain JavaScript with
@@ -38,31 +40,33 @@ profiles and the interface, written in Rust and plain JavaScript with
 
 **Tabs your way.** Tab groups, pinned tabs, split view and several windows. Put
 the tabs on top, in one compact row or in a sidebar, or hide everything with
-Zen. ⌃⇥ switches between your most recent tabs.
+Zen. Ctrl+Tab switches between your most recent tabs.
 
 **Quiet pages.** Ads, trackers, cookie banners, malware and phishing sites are
 blocked by about 200,000 built-in rules, which update themselves. If a site
 breaks, turn blocking off for that site alone.
 
 **Low memory use.** Tabs you haven't used for 30 minutes go to sleep, and wake up
-where you left them.
+where you left them. On Windows, tabs you can't see give memory back after a few
+seconds: [the numbers](#memory-use).
 
 **Passwords.** Foxlite saves your logins, fills the one you pick and suggests
-strong ones. They are encrypted with a key in your Mac's Keychain, and filling
-asks for Touch ID or your Mac's password.
+strong ones. They are encrypted with a key that only your account on this computer
+can use, and filling asks for Touch ID, Windows Hello or your password.
 
-**Privacy.** HTTPS is tried first, and WebKit's tracking and fingerprinting
-protection are on. Private tabs keep no history, and their cookies and logins go
-when you close them. Profiles keep work and personal logins apart.
+**Privacy.** HTTPS is tried first, and protection from tracking and
+fingerprinting is on. Private tabs keep no history, and their cookies and logins
+go when you close them. Profiles keep work and personal logins apart.
 
 **Easy reading.** A reader for articles, find in page, page translation and zoom
 that is remembered for each site.
 
 **An address bar that finds things.** It searches your open tabs, bookmarks and
-history on your Mac. Shortcuts like `!w fox` go straight to Wikipedia and about
-400 other sites.
+history on your computer. Shortcuts like `!w fox` go straight to Wikipedia and
+about 400 other sites.
 
-**Web apps.** Turn any site into an app with its own window and Dock icon.
+**Web apps.** Turn any site into an app with its own window, and its own icon in
+the Dock or the taskbar.
 
 The details are in [the full feature list](docs/features.md).
 
@@ -87,7 +91,40 @@ The details are in [the full feature list](docs/features.md).
   </tr>
 </table>
 
+## Memory use
+
+RAM in use on Windows 11, with the same pages open in each browser:
+
+| | New tab | 1 site | 5 sites | 10 sites |
+| --- | ---: | ---: | ---: | ---: |
+| **Foxlite** | **172 MB** | **210 MB** | **468 MB** | **1,104 MB** |
+| Foxlite, graphics acceleration off | 107 MB | 158 MB | 350 MB | 904 MB |
+| Brave 1.101 | 178 MB | 239 MB | 613 MB | 1,429 MB |
+| Chrome 158 | 202 MB | 232 MB | 768 MB | 1,783 MB |
+| Edge 159 | 416 MB | 442 MB | 775 MB | 1,794 MB |
+
+Each number is the median of three runs with a fresh profile, for all of a
+browser's processes together (the private working set, which is what Task Manager
+shows). The pages are real ones, from Wikipedia to YouTube and CNN, in the same
+order and in windows of the same size. Two things to know when you compare:
+
+- Brave and Foxlite block ads; Chrome and Edge ran as they come, and Edge's new
+  tab page shows news.
+- Part of Foxlite's saving is RAM that Windows takes back from tabs you can't see,
+  and loads again when you open them. Counted with that part, Foxlite needs the
+  least, too, but by less.
+
+Your numbers will differ with your sites, screen and graphics card. [Memory on
+Windows](docs/windows.md#memory) says how this was measured and what Foxlite does.
+
+Turning off **Settings ▸ Performance ▸ Graphics acceleration** saves the most, but
+scrolling and video then use more of the processor. It is on unless you change it.
+
+There are no such numbers for the Mac yet.
+
 ## Install
+
+### On a Mac
 
 You need macOS 12 or later, on Apple Silicon or Intel.
 
@@ -100,46 +137,59 @@ You need macOS 12 or later, on Apple Silicon or Intel.
    to the message about Foxlite. You only do this once. (On macOS 14 or earlier,
    you can right-click the app and choose **Open** instead.)
 
-To bring your bookmarks and history from another browser, open **Settings ▸
-Bookmarks**. To make Foxlite your default browser, open **Settings ▸ General**.
-
 Some features need a newer macOS: the reader needs 13.3, and profiles and
 fingerprinting protection need 14.
 
-**On Windows**, run the `…_x64-setup.exe` installer. It isn't signed yet, so
-Windows warns about it the first time. [Foxlite on Windows](docs/windows.md) has
-the steps, and what is different or missing there. This page describes the Mac
-version.
+### On Windows
+
+You need Windows 11, or Windows 10 version 1809 or later.
+
+1. Download `Foxlite_<version>_windows_x64.zip` from the
+   [latest release](https://github.com/vivekmishra5699/foxlite/releases/latest).
+   (If that release has no Windows file yet, you can
+   [build it yourself](docs/windows.md#build-it).)
+2. Open the zip and run the installer in it. It installs for your account only and
+   doesn't ask for an administrator.
+3. It isn't signed yet, so Windows may say "Windows protected your PC". Choose
+   **More info**, then **Run anyway**.
+
+[Foxlite on Windows](docs/windows.md) says what is different from the Mac.
+
+### Then
+
+To bring your bookmarks and history from another browser, open **Settings ▸
+Bookmarks**. To make Foxlite your default browser, open **Settings ▸ General**.
 
 ## What it sends, and to whom
 
 Foxlite has no account, no telemetry and no server of its own. Your history,
-bookmarks and passwords stay on your Mac. Besides the pages you open, it makes
+bookmarks and passwords stay on your computer. Besides the pages you open, it makes
 two kinds of requests by itself:
 
 - **Blocking lists:** every three days, straight from the people who publish them.
 - **Update check:** once a day, it asks GitHub for the latest release. It never
   installs anything by itself.
 
-Neither says anything about you, and you can switch both off in Settings. WebKit
-also warns about fraudulent sites with its own check (Safe Browsing), as it does
-in Safari.
+Neither says anything about you, and you can switch both off in Settings. The
+engine also warns about fraudulent sites with a check of its own: Safe Browsing on
+a Mac, as in Safari, and on Windows SmartScreen, as in Edge, which asks Microsoft
+about addresses and downloaded programs.
 
 ## A few keys worth knowing
 
-| To do this | Press |
-| --- | --- |
-| Search your open tabs | ⇧⌘A |
-| Reopen the tab you just closed | ⇧⌘T |
-| Two pages side by side | ⌃⌘S |
-| Tabs on top or in the sidebar | ⇧⌘S |
-| Hide everything but the page | ⇧⌘F |
-| Reader | ⌥⌘R |
-| Fill a saved password | ⌘\ |
-| Private tab | ⇧⌘N |
+| To do this | On a Mac | On Windows |
+| --- | --- | --- |
+| Search your open tabs | ⇧⌘A | Ctrl+Shift+A |
+| Reopen the tab you just closed | ⇧⌘T | Ctrl+Shift+T |
+| Two pages side by side | ⌃⌘S | Ctrl+Shift+E |
+| Tabs on top or in the sidebar | ⇧⌘S | Ctrl+Shift+S |
+| Hide everything but the page | ⇧⌘F | Ctrl+Shift+F |
+| Reader | ⌥⌘R | F9 |
+| Fill a saved password | ⌘\ | Ctrl+\ |
+| Private tab | ⇧⌘N | Ctrl+Shift+N |
 
-You can change every shortcut in **Settings ▸ Keyboard shortcuts**. Here is
-[the whole list](docs/features.md#default-keyboard-shortcuts).
+You can see and change every shortcut in **Settings ▸ Keyboard shortcuts**. Here is
+[the whole list for the Mac](docs/features.md#default-keyboard-shortcuts).
 
 ## For AI agents and scripts
 
@@ -150,20 +200,26 @@ unless you allow it. This is off until you switch it on in **Settings ▸ Agents
 automation**.
 
 ```bash
+# On a Mac
 claude mcp add --scope user foxlite -- /Applications/Foxlite.app/Contents/MacOS/foxlite mcp
 ```
 
-[On Windows](docs/windows.md#for-ai-agents-and-scripts) the path is another one.
+```powershell
+# On Windows
+claude mcp add --scope user foxlite -- "$env:LOCALAPPDATA\Foxlite\foxlite.exe" mcp
+```
 
 Setup for other tools, the command line and the safety rules are in
 [docs/agents.md](docs/agents.md).
 
 ## What's missing
 
-- Notarization by Apple, so the first launch just works
+- Notarization by Apple and a signed installer for Windows, so the first launch
+  just works
 - Extensions
-- Sync between Macs
-- Passkeys (they need a permission that Apple grants to browsers)
+- Sync between computers
+- Passkeys: on a Mac they need a permission that Apple grants to browsers, and on
+  Windows nobody has tried them yet
 - Notifications from sites
 - A Linux (WebKitGTK) version, planned in this repository
 

@@ -700,6 +700,12 @@ function wireControls() {
     toast("Takes effect after restarting Foxlite");
   });
 
+  $("graphics").addEventListener("change", async (e) => {
+    settings.graphics_acceleration = e.target.checked;
+    await save();
+    toast("Takes effect after restarting Foxlite");
+  });
+
   $("wpurl").addEventListener("change", (e) => {
     const v = e.target.value.trim();
     if (v) setWallpaper("url", v);
@@ -844,6 +850,7 @@ async function init() {
   layoutSettings.render();
   $("mrutabs").checked = !!s.mru_tab_switching;
   $("discard").value = String(s.discard_after_min);
+  $("graphics").checked = s.graphics_acceleration !== false;
   $("blockads").checked = !!s.block_ads;
   $("blockmalware").checked = !!s.block_malware;
   $("blockpopups").checked = !!s.block_popups;
