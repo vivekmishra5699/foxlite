@@ -27,8 +27,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Console::{
-    AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
-    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    AttachConsole, GetConsoleMode, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, CONSOLE_MODE,
+    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::{
@@ -78,19 +78,27 @@ pub fn folders() -> (PathBuf, PathBuf) {
 /// Read from and write to the terminal this was started from. What already
 /// goes elsewhere (`> file`, a pipe) stays.
 pub fn join_terminal() {
-    let missing = |h: windows::core::Result<HANDLE>| {
-        h.map_or(true, |h| {
-            h.is_invalid() || h.0.is_null() || unsafe { GetFileType(h) } == FILE_TYPE_UNKNOWN
+    let there = |h: windows::core::Result<HANDLE>| {
+        h.ok().filter(|h| {
+            !h.is_invalid() && !h.0.is_null() && unsafe { GetFileType(*h) } != FILE_TYPE_UNKNOWN
         })
     };
     let all = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
     unsafe {
+        // Joining points all three at the terminal, so what goes elsewhere
+        // has to be known before.
+        let before = all.map(|which| there(GetStdHandle(which)));
         // (Fails when there is none: then there is nothing to join.)
         if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
             return;
         }
-        for which in all {
-            if !missing(GetStdHandle(which)) {
+        for (which, before) in all.into_iter().zip(before) {
+            let mut mode = CONSOLE_MODE::default();
+            if let Some(h) = before.filter(|h| GetConsoleMode(*h, &mut mode).is_err()) {
+                let _ = SetStdHandle(which, h);
+                continue;
+            }
+            if there(GetStdHandle(which)).is_some() {
                 continue;
             }
             let name = if which == STD_INPUT_HANDLE {

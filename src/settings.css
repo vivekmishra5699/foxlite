@@ -30,6 +30,7 @@ html {
   width: 232px;
   height: 100vh;
   overflow-y: auto;
+  scrollbar-width: thin;
   padding: var(--space-6) var(--space-3);
   background: color-mix(in srgb, var(--p-sink) 22%, transparent);
 }

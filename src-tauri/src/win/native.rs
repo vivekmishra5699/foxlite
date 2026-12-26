@@ -160,7 +160,8 @@ pub fn enable_page_gestures(webview: &Webview) {
         if let Ok(s) = settings.cast::<ICoreWebView2Settings5>() {
             let _ = s.SetIsPinchZoomEnabled(true);
         }
-        // (wry switches it off; it says where a link leads.)
+        // (wry switches it off; it says where a link leads. Not in our own
+        // pages: `nav::starting`.)
         let _ = settings.SetIsStatusBarEnabled(true);
         // Ctrl and the wheel: Foxlite has its own zoom, per site.
         let _ = settings.SetIsZoomControlEnabled(false);

@@ -218,6 +218,7 @@ pub fn own_sid() -> Option<String> {
     }
 }
 
+/// (Session 0 is no desktop: the services are there, whoever they run as.)
 fn same_session(pid: i32) -> bool {
     let of = |pid: u32| {
         let mut s = 0u32;
@@ -226,7 +227,7 @@ fn same_session(pid: i32) -> bool {
             .map(|()| s)
     };
     let mine = of(std::process::id());
-    mine.is_some() && of(pid as u32) == mine
+    mine.is_some_and(|s| s != 0) && of(pid as u32) == mine
 }
 
 /// Does this process run as administrator while the desktop doesn't?
