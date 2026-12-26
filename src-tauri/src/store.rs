@@ -114,7 +114,7 @@ pub struct Settings {
     /// GPU/compositing work). Takes effect on the next launch.
     pub reduce_transparency: bool,
     /// Windows: put pages together on the graphics card. Without it Foxlite
-    /// needs some 70 MB less, and more of the processor. Takes effect on the
+    /// needs 50 MB less or more, but more of the processor. Takes effect on the
     /// next launch.
     pub graphics_acceleration: bool,
     /// Arrangement of the chrome: "standard" | "compact" | "sidebar" | "zen"

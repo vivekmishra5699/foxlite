@@ -3529,6 +3529,7 @@ pub fn memory_report(app: &AppHandle) -> MemoryReport {
         .collect();
     let pids: Vec<i32> = pages.iter().map(|p| p.3).collect();
     let mut tabs = Vec::with_capacity(pages.len());
+    #[cfg_attr(not(windows), allow(unused_variables))]
     for (id, label, title, pid) in pages {
         // Tabs that share a process share what it uses.
         let sharing = pids.iter().filter(|p| **p == pid).count() as u64;
