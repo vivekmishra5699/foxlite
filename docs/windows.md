@@ -1,9 +1,9 @@
 # Foxlite on Windows
 
 Foxlite is made for Windows 10 (version 1809 or later) and Windows 11, on PCs
-with an Intel, AMD or ARM processor. It is tested on Windows 11 and on Windows 10
-22H2. It uses Microsoft Edge WebView2, the engine that Windows keeps up to date,
-in the way the Mac version uses WebKit.
+with an Intel, AMD or ARM processor. It is tested on Windows 11, with Intel and
+ARM processors, and on Windows 10 22H2. It uses Microsoft Edge WebView2, the
+engine that Windows keeps up to date, in the way the Mac version uses WebKit.
 
 ## Install
 
@@ -126,8 +126,8 @@ a short folder name: the path of its socket may have 107 characters at most.
 ignores these variables. Leave the window alone while a test runs: minimised, it
 has no position to check.
 
-CI runs the ones that need no other site on Windows Server and on Windows 11 with
-an ARM processor, then installs Foxlite and removes it again.
+CI runs `ui` and the ones that need no other site, on Windows Server and on
+Windows 11 with an ARM processor, then installs Foxlite and removes it again.
 
 ## How it is put together
 
