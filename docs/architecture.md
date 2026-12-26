@@ -82,6 +82,10 @@ new executable only from the path Foxlite recorded when it made the app —
 never one looked up by bundle id — so after moving Foxlite, open each app
 once from Settings ▸ Web apps.
 
+On Windows an app is a folder with its `webapp.json` and data, and a shortcut
+in the Start menu that starts Foxlite itself with the app's id
+(`win/apps.rs`): there is no copy to renew.
+
 ```
 src/                          chrome UI + bundled internal pages
   index.html / styles.css / chrome.js   tab strip, toolbar, bookmarks/find bars, switcher
@@ -102,6 +106,7 @@ src/                          chrome UI + bundled internal pages
   fonts/geist.woff2           the interface typeface (subset)
   ipc.js                      20-line IPC bridge (no `withGlobalTauri` bundle)
   util.js, appearance.js, theme.css, pages.css    shared helpers, tokens, colour themes
+  platform.js                 what the pages say differently on Windows
 src-tauri/src/
   lib.rs                      app setup: services, page hooks, menu, key monitor
   windows.rs                  browser windows: create / close / remember frames, move
@@ -116,6 +121,7 @@ src-tauri/src/
   native.rs                   WKWebView hooks: KVO URL observer, WebContent pid, page
                               teardown via WebKit, content blocker, key monitor, z-order,
                               JS dialogs + ⌘-click policy on wry's delegates, clipboard
+  win/                        all of that on Windows, over WebView2 (windows.md)
   native_split.rs             split view's divider and focus ring (AppKit views)
   native_panel.rs             native list under a page's field and question over the page
                               (AppKit; saved logins, "Save password?", a pop-up's notices)
@@ -229,6 +235,8 @@ tools/agent-tests/            page-helper tests in headless WebKit (saved fixtur
 
 An earlier prototype on the Servo engine was dropped: no MSE/DRM meant no
 streaming video. Every shipping browser (Zen, Arc, Brave, Orion) is a shell on
-a production engine — so is this one. Windows (WebView2) and Linux (WebKitGTK)
-are planned in this repository: the `#[cfg(not(target_os = "macos"))]` stubs in
-the Rust code are the starting point, and are untested until those builds land.
+a production engine — so is this one. On Windows it is one on WebView2:
+`src-tauri/src/win/` stands in for `native.rs` and its kind there
+([windows.md](windows.md#how-it-is-put-together)). Linux (WebKitGTK) is planned in
+this repository: the stubs in the Rust code for neither system are the starting
+point, and are untested until that build lands.

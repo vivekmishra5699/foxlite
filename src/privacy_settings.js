@@ -4,6 +4,7 @@
 
 import { brand, brandKeyFor, icon, loadBrands } from "./icons.js";
 import { invoke } from "./ipc.js";
+import { here } from "./platform.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -23,12 +24,15 @@ async function showStatus() {
   const st = await invoke("privacy_status").catch(() => null);
   const itp = $("itpstatus");
   if (!st || st.tracking_prevention == null) {
-    itp.textContent = "This version of macOS doesn't say whether it is on.";
+    itp.textContent = `This version of ${here("macOS", "WebView2")} doesn't say whether it is on.`;
   } else if (st.tracking_prevention) {
-    itp.textContent = "On — WebKit blocks other sites' cookies and limits known trackers.";
+    itp.textContent = here(
+      "On — WebKit blocks other sites' cookies and limits known trackers.",
+      "On — other sites' cookies and known trackers are blocked."
+    );
     $("itpmore").hidden = false;
   } else {
-    itp.textContent = "Off — WebKit says it is switched off for this session.";
+    itp.textContent = `Off — ${here("WebKit", "WebView2")} says it is switched off for this session.`;
   }
   if (st && !st.fingerprint_supported) {
     $("fpprotect").disabled = true;

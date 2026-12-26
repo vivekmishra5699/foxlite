@@ -71,7 +71,9 @@ fn check_frames(app: &AppHandle, what: &str) -> Option<layout::Geometry> {
         page.is_some_and(|p| near(p, g.page)),
         format!("{page:?} want {:?}", g.page),
     );
-    if let Some(window) = app.get_window(WIN) {
+    let window = app.get_window(WIN);
+    // (Windows' own title bar has the buttons.)
+    if let Some(window) = window.filter(|_| cfg!(target_os = "macos")) {
         let lights = native::traffic_lights_visible(&window);
         check(
             &format!(

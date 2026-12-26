@@ -1,11 +1,12 @@
 //! `FOXLITE_SELFTEST=webapp` (debug builds): installed web apps, on the real
 //! engine. Logs `CHECK <name>: OK|FAIL (…)`. Two runs, both with a scratch
-//! HOME (`HOME=<s> CFFIXED_USER_HOME=<s>`) and `FOXLITE_WEBAPP_ROOT=<s>/apps`:
+//! HOME (`HOME=<s> CFFIXED_USER_HOME=<s>`; on Windows `FOXLITE_DATA_DIR=<s>`)
+//! and `FOXLITE_WEBAPP_ROOT=<s>/apps`:
 //!
 //! 1. `FOXLITE_SELFTEST=webapp` — the browser: a local test site with a
 //!    manifest and icons, "Install Page as App…" (no sheet in self-tests),
-//!    the bundle it made (plist, icon, signature, config), "Open in App" on
-//!    that site, Settings' list, then uninstall (bundle + data gone). It
+//!    the bundle it made (plist, icon, signature, config; on Windows the
+//!    folder, the icon and the shortcut), "Open in App" on that site, Settings' list, then uninstall (bundle + data gone). It
 //!    leaves `$HOME/foxlite-webapp-selftest.json`, an app config for run 2.
 //! 2. `FOXLITE_SELFTEST=webapp FOXLITE_WEBAPP_CONFIG=$HOME/foxlite-webapp-selftest.json`
 //!    — app mode from the debug binary: one window, the title bar, the page
@@ -19,7 +20,7 @@
 //! installer skips both, and links for the browser are only recorded.
 //! (Run 2 uses the unbundled debug binary, so WebKit keys its data by the
 //! process name — the per-bundle cookie isolation of a real installed app
-//! is not exercised here.)
+//! is not exercised here. On Windows an app's folder is all it has.)
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -30,7 +31,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Listener, Manager};
 
 use super::{check, fw, Step};
-use crate::webapp::{self, bundle, install};
+use crate::webapp::{self, bundle, icon, install};
 use crate::{layout, menu, native, state, store, tabs};
 
 /// The test site (both runs). `localhost` on the same port is "another
@@ -72,7 +73,8 @@ fn home() -> PathBuf {
     webapp::home()
 }
 
-/// Where run 1 leaves the app config for run 2.
+/// Where run 1 leaves the app config for run 2. (On Windows the scratch home
+/// is `home` in the scratch folder, `store::scratch_home`.)
 fn handoff() -> PathBuf {
     home().join("foxlite-webapp-selftest.json")
 }
@@ -193,6 +195,135 @@ fn snapshot(dir: &std::path::Path) -> Vec<(String, u64, u64)> {
     v
 }
 
+// ---- what an app is made of -----------------------------------------------------
+
+/// The name of the test app's folder or bundle.
+const APP_FILE: &str = if cfg!(windows) {
+    "1.0.0.127.p47819"
+} else {
+    "TestMail.app"
+};
+
+/// The picture for Settings: the test site's icon, not the letter that
+/// stands in for a missing one.
+fn check_icon(a: &bundle::Installed, png: &[u8]) {
+    let size = bundle::png_size(png);
+    check(
+        "128 px icon for Settings",
+        size == Some((128, 128)),
+        format!("{size:?}"),
+    );
+    let look = icon::Look {
+        name: a.config.name.clone(),
+        seed: String::new(),
+        background: None,
+        theme: Some((0x33, 0x55, 0x77)),
+    };
+    let letter = icon::render(None, &look, 128).unwrap_or_default();
+    check("…it is the site's own", png != letter, png.len());
+}
+
+#[cfg(target_os = "macos")]
+fn check_files(a: &bundle::Installed) {
+    let plist = std::fs::read_to_string(a.path.join("Contents/Info.plist")).unwrap_or_default();
+    check(
+        "Info.plist names the app",
+        plist.contains(&format!("<string>{}</string>", a.config.id))
+            && plist.contains("<string>TestMail</string>")
+            && !plist.contains("CFBundleURLTypes"),
+        plist.len(),
+    );
+    let icns = std::fs::read(a.path.join("Contents/Resources/AppIcon.icns")).unwrap_or_default();
+    check(
+        "an .icns with the 1024 px entry",
+        icns.starts_with(b"icns") && icns.windows(4).any(|w| w == b"ic10"),
+        icns.len(),
+    );
+    let png = std::fs::read(a.path.join("Contents/Resources/icon.png")).unwrap_or_default();
+    check_icon(a, &png);
+    let verify = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(&a.path)
+        .output();
+    check(
+        "the bundle's ad-hoc signature verifies",
+        verify.as_ref().is_ok_and(|o| o.status.success()),
+        verify
+            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+            .unwrap_or_default(),
+    );
+    let quarantined = std::process::Command::new("/usr/bin/xattr")
+        .args(["-p", "com.apple.quarantine"])
+        .arg(
+            a.path
+                .join("Contents/MacOS")
+                .join(bundle::exe_name(&a.config.name)),
+        )
+        .output()
+        .is_ok_and(|o| o.status.success());
+    check("no quarantine flag", !quarantined, quarantined);
+}
+
+#[cfg(windows)]
+fn check_files(a: &bundle::Installed) {
+    use crate::win::apps;
+    let ico = std::fs::read(a.path.join("icon.ico")).unwrap_or_default();
+    check(
+        "an .ico with every size",
+        ico.starts_with(&[0, 0, 1, 0, apps::ICON_SIZES.len() as u8, 0]),
+        ico.len(),
+    );
+    let png = std::fs::read(a.path.join("icon.png")).unwrap_or_default();
+    check_icon(a, &png);
+    // (Found by what it hands to Foxlite, `--app=<id>`.)
+    let link = apps::shortcut_of(&a.config.id);
+    check(
+        "a shortcut that starts it, by its name",
+        link.as_ref()
+            .and_then(|l| l.file_name())
+            .is_some_and(|n| n == "TestMail.lnk"),
+        format!("{link:?}"),
+    );
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn check_files(_a: &bundle::Installed) {}
+
+/// Something of the app's outside of its data folder, as the system leaves
+/// it, that has to go with it.
+#[cfg(not(windows))]
+fn leftover(id: &str) -> PathBuf {
+    let cookies = home().join(format!("Library/HTTPStorages/{id}.binarycookies"));
+    let _ = std::fs::create_dir_all(cookies.parent().unwrap_or(&home()));
+    let _ = std::fs::write(&cookies, "x");
+    cookies
+}
+
+#[cfg(windows)]
+fn leftover(id: &str) -> PathBuf {
+    crate::win::apps::shortcut_of(id).unwrap_or_default()
+}
+
+/// The browser's own folder, as seen from an app.
+fn browser_dir(app: &AppHandle) -> PathBuf {
+    if cfg!(windows) {
+        home().parent().map(PathBuf::from).unwrap_or_default()
+    } else {
+        app.path().app_data_dir().unwrap_or_default()
+    }
+}
+
+/// Is the menu item `id` in the app's menu (the menu bar, or ☰ where there is
+/// none)? `None`: no menu.
+fn in_menu(app: &AppHandle, id: &str) -> Option<bool> {
+    let menu = if cfg!(windows) {
+        menu::build_popup(app, &[]).ok()
+    } else {
+        app.menu()
+    };
+    menu.map(|m| find(&m, id))
+}
+
 // ---- run 1: the browser ---------------------------------------------------------
 
 pub const STEPS: &[Step] = &[
@@ -259,8 +390,7 @@ pub const STEPS: &[Step] = &[
             check("one app installed", apps.len() == 1, apps.len());
             check(
                 "named from the manifest's short_name",
-                a.config.name == "TestMail"
-                    && a.path.file_name().is_some_and(|n| n == "TestMail.app"),
+                a.config.name == "TestMail" && a.path.file_name().is_some_and(|n| n == APP_FILE),
                 format!("{} at {}", a.config.name, a.path.display()),
             );
             check(
@@ -275,49 +405,7 @@ pub const STEPS: &[Step] = &[
                 std::path::Path::new(&a.config.source.exe).is_file() && a.config.source.size > 0,
                 &a.config.source.exe,
             );
-            let plist =
-                std::fs::read_to_string(a.path.join("Contents/Info.plist")).unwrap_or_default();
-            check(
-                "Info.plist names the app",
-                plist.contains(&format!("<string>{}</string>", a.config.id))
-                    && plist.contains("<string>TestMail</string>")
-                    && !plist.contains("CFBundleURLTypes"),
-                plist.len(),
-            );
-            let icns =
-                std::fs::read(a.path.join("Contents/Resources/AppIcon.icns")).unwrap_or_default();
-            check(
-                "an .icns with the 1024 px entry",
-                icns.starts_with(b"icns") && icns.windows(4).any(|w| w == b"ic10"),
-                icns.len(),
-            );
-            let png = std::fs::read(a.path.join("Contents/Resources/icon.png")).unwrap_or_default();
-            check(
-                "128 px icon for Settings",
-                bundle::png_size(&png) == Some((128, 128)),
-                format!("{:?}", bundle::png_size(&png)),
-            );
-            let verify = std::process::Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict"])
-                .arg(&a.path)
-                .output();
-            check(
-                "the bundle's ad-hoc signature verifies",
-                verify.as_ref().is_ok_and(|o| o.status.success()),
-                verify
-                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
-                    .unwrap_or_default(),
-            );
-            let quarantined = std::process::Command::new("/usr/bin/xattr")
-                .args(["-p", "com.apple.quarantine"])
-                .arg(
-                    a.path
-                        .join("Contents/MacOS")
-                        .join(bundle::exe_name(&a.config.name)),
-                )
-                .output()
-                .is_ok_and(|o| o.status.success());
-            check("no quarantine flag", !quarantined, quarantined);
+            check_files(&a);
             // The site is now "Open in App".
             let (text, enabled) = webapp::install_item(app);
             check(
@@ -339,9 +427,15 @@ pub const STEPS: &[Step] = &[
             // Hand run 2 an app config on the same site.
             let mut cfg = a.config.clone();
             cfg.id = "org.foxlite.webapp.selftest".into();
-            let _ = std::fs::write(
+            let _ = std::fs::create_dir_all(home());
+            let left = std::fs::write(
                 handoff(),
                 serde_json::to_vec_pretty(&cfg).unwrap_or_default(),
+            );
+            check(
+                "the app config for run 2",
+                left.is_ok(),
+                format!("{left:?}"),
             );
             note("id", &a.config.id);
             note("path", a.path.display());
@@ -362,9 +456,12 @@ pub const STEPS: &[Step] = &[
             let data = bundle::app_data_dir(&home(), &id);
             let _ = std::fs::create_dir_all(&data);
             let _ = std::fs::write(data.join("settings.json"), "{}");
-            let cookies = home().join(format!("Library/HTTPStorages/{id}.binarycookies"));
-            let _ = std::fs::create_dir_all(cookies.parent().unwrap_or(&home()));
-            let _ = std::fs::write(&cookies, "x");
+            let leftover = leftover(&id);
+            check(
+                "it has something outside its folder",
+                leftover.is_file(),
+                leftover.display(),
+            );
             // What the browser's folder holds now (a fresh HOME may not have
             // a settings.json yet): all of it must still be there after.
             let browser_dir = store::data_dir(app).unwrap_or_default();
@@ -375,7 +472,7 @@ pub const STEPS: &[Step] = &[
                 let path = PathBuf::from(noted("path"));
                 check(
                     "uninstall removes the bundle and its data",
-                    r.is_ok() && !path.exists() && !data.exists() && !cookies.exists(),
+                    r.is_ok() && !path.exists() && !data.exists() && !leftover.exists(),
                     format!("{r:?}"),
                 );
                 let missing: Vec<&String> = files
@@ -430,7 +527,7 @@ pub const APP_STEPS: &[Step] = &[
             if let Some(url) = webapp::mode().and_then(|m| m.config.start_url.parse().ok()) {
                 tabs::navigate_active(app, url);
             }
-            let browser_dir = app.path().app_data_dir().unwrap_or_default();
+            let browser_dir = browser_dir(app);
             note("browser_dir", browser_dir.display());
             note("browser_snapshot", format!("{:?}", snapshot(&browser_dir)));
             let w = fw(app);
@@ -446,10 +543,14 @@ pub const APP_STEPS: &[Step] = &[
             let m = webapp::mode()
                 .map(|m| m.data_dir.clone())
                 .unwrap_or_default();
+            let own = if cfg!(windows) {
+                webapp::install_root().join("selftest").join("data")
+            } else {
+                PathBuf::from("org.foxlite.webapp.selftest")
+            };
             check(
                 "the store lives in the app's own folder",
-                store::data_dir(app).as_ref() == Some(&m)
-                    && m.ends_with("org.foxlite.webapp.selftest"),
+                store::data_dir(app).as_ref() == Some(&m) && m.ends_with(own),
                 m.display(),
             );
             let titled = app
@@ -457,16 +558,11 @@ pub const APP_STEPS: &[Step] = &[
                 .and_then(|w| w.title().ok())
                 .unwrap_or_default();
             check("window titled", !titled.is_empty(), titled);
-            let bar = app
-                .menu()
-                .map(|m| format!("{:?}", m.items().unwrap_or_default().len()))
-                .unwrap_or_default();
-            check("menu bar built", !bar.is_empty(), bar);
+            let items = [webapp::MENU_UNINSTALL, "new-tab"].map(|id| in_menu(app, id));
             check(
                 "app menu has Uninstall, no New Tab",
-                app.menu().is_some_and(|m| find(&m, webapp::MENU_UNINSTALL))
-                    && !app.menu().is_some_and(|m| find(&m, "new-tab")),
-                "",
+                items == [Some(true), Some(false)],
+                format!("{items:?}"),
             );
         },
     },

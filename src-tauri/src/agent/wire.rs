@@ -36,8 +36,9 @@ pub const APP_IDENTIFIER: &str = "org.foxlite.app";
 /// enter), as `control.sock`.
 pub const SOCKET_DIR: &str = "agent";
 pub const SOCKET_NAME: &str = "control.sock";
-/// macOS limit on a Unix socket path (`sockaddr_un.sun_path`, with its NUL).
-pub const SUN_PATH_MAX: usize = 103;
+/// Longest path a Unix socket may have (`sockaddr_un.sun_path`, with its
+/// NUL: 104 bytes on macOS, 108 on Windows).
+pub const SUN_PATH_MAX: usize = if cfg!(windows) { 107 } else { 103 };
 
 /// What the client is: the MCP bridge (`foxlite mcp`, one long connection
 /// per agent session) or the shell CLI (`foxlite ctl`, one per command).
@@ -267,7 +268,8 @@ pub fn write_line<T: Serialize>(w: &mut impl Write, value: &T) -> io::Result<()>
 }
 
 /// Foxlite's data folder for a home folder (Tauri's `app_data_dir` on
-/// macOS: it follows `HOME`).
+/// macOS: it follows `HOME`). On Windows there are two: `win/command.rs`.
+#[cfg(any(unix, test))]
 pub fn data_dir_for(home: &str) -> std::path::PathBuf {
     std::path::Path::new(home)
         .join("Library")
@@ -354,12 +356,14 @@ pub fn clean_error(e: &mut WireError) {
 /// 16 random hex digits (for fences and handler names).
 pub fn random_hex() -> String {
     let mut b = [0u8; 8];
+    #[cfg(windows)]
+    let _ = getrandom::fill(&mut b);
     #[cfg(target_os = "macos")]
     // SAFETY: `b` is a valid buffer of the given length.
     unsafe {
         libc::arc4random_buf(b.as_mut_ptr().cast(), b.len());
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         use std::hash::{BuildHasher, Hasher};
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -499,8 +503,10 @@ mod tests {
     fn socket_path_is_in_the_data_folder() {
         let p = socket_path_in(&data_dir_for("/Users/a"));
         assert_eq!(
-            p.to_str().unwrap(),
-            "/Users/a/Library/Application Support/org.foxlite.app/agent/control.sock"
+            p,
+            std::path::Path::new(
+                "/Users/a/Library/Application Support/org.foxlite.app/agent/control.sock"
+            )
         );
         assert!(p.to_str().unwrap().len() <= SUN_PATH_MAX);
     }

@@ -14,9 +14,21 @@ mod mcp;
 /// anything else (`None`) is the browser starting.
 pub fn maybe_run() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("mcp") => Some(mcp::main(&args[1..])),
-        Some("ctl") => Some(ctl::main(&args[1..])),
+    let which = args.first().map(String::as_str)?;
+    #[cfg(windows)]
+    match which {
+        "mcp" | "ctl" => crate::win::command::join_terminal(),
+        // The uninstaller asks for this (`installer.nsh`).
+        "--remove-command" => {
+            let exe = std::env::current_exe().ok()?;
+            crate::win::command::remove(&crate::agent::procinfo::canonical(&exe));
+            return Some(0);
+        }
+        _ => {}
+    }
+    match which {
+        "mcp" => Some(mcp::main(&args[1..])),
+        "ctl" => Some(ctl::main(&args[1..])),
         _ => None,
     }
 }

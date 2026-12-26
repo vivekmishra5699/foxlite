@@ -12,6 +12,7 @@ use crate::{menu, native, state, tabs};
 
 /// `FOXLITE_SELFTEST=agent`: agent control end to end (socket, tools,
 /// isolation, background tabs).
+#[cfg(any(target_os = "macos", windows))]
 mod agent;
 /// `FOXLITE_SELFTEST=layouts`: the four layouts, revealing tucked-away
 /// chrome, full screen, the customised toolbar.
@@ -652,6 +653,18 @@ const UI_STEPS: &[Step] = &[
 // Keyboard focus, paste in the address bar, JS dialogs, ⌘-click → new tab,
 // pop-up windows, tab context-menu actions, the dropdown overlay. Each check
 // logs `CHECK <name>: OK|FAIL (…)`.
+
+/// The scratch home folder a test runs with.
+pub fn home() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let home = crate::store::scratch_home().unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&home);
+        home
+    }
+    #[cfg(not(windows))]
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+}
 
 fn check(name: &str, ok: bool, detail: impl std::fmt::Display) {
     crate::dbg_log!(
@@ -1925,7 +1938,15 @@ const DAILY_STEPS: &[Step] = &[
             let ok = titles.iter().any(|t| t == "Open Link in New Tab")
                 && titles.iter().any(|t| t == "Open Link in New Window")
                 && titles.iter().any(|t| t == "Open Link in Private Tab")
-                && titles.iter().any(|t| t == "Download Linked File [ours]");
+                && titles.iter().any(|t| {
+                    // (Chromium's own item, whose download is ours.)
+                    let download = if cfg!(windows) {
+                        "Save link as"
+                    } else {
+                        "Download Linked File [ours]"
+                    };
+                    t == download
+                });
             check(
                 "link context menu: New Tab / New Window / Private Tab / our download",
                 ok,
@@ -2357,6 +2378,13 @@ struct RunEnv {
     webapp_root: Option<String>,
 }
 
+/// What names the scratch folder.
+const DATA_ENV: &str = if cfg!(windows) {
+    "FOXLITE_DATA_DIR"
+} else {
+    "CFFIXED_USER_HOME"
+};
+
 impl RunEnv {
     fn read() -> Self {
         let var = |k: &str| std::env::var(k).ok();
@@ -2366,8 +2394,9 @@ impl RunEnv {
         RunEnv {
             selftest: var("FOXLITE_SELFTEST"),
             stall: std::env::var_os("FOXLITE_SELFTEST_STALL").is_some(),
-            fixed_home: path("CFFIXED_USER_HOME"),
-            home: path("HOME"),
+            // (Windows: one folder, `store::root_dir`.)
+            fixed_home: path(DATA_ENV),
+            home: path(if cfg!(windows) { DATA_ENV } else { "HOME" }),
             real_home: account_home().map(|p| real_path(&p)),
             real_profile_ok: var(REAL_PROFILE_ENV).as_deref() == Some("1"),
             webapp_root: path("FOXLITE_WEBAPP_ROOT"),
@@ -2421,7 +2450,14 @@ fn account_home() -> Option<String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// On Windows Foxlite's real data folder.
+#[cfg(windows)]
+fn account_home() -> Option<String> {
+    let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("org.foxlite.app");
+    Some(dir.to_string_lossy().into_owned())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn account_home() -> Option<String> {
     None
 }
@@ -2522,6 +2558,11 @@ fn needs_fresh_start(mode: Mode) -> bool {
     )
 }
 
+fn only_on_a_mac() -> ! {
+    eprintln!("[foxlite] selftest: SKIP — this is only on macOS");
+    std::process::exit(3);
+}
+
 pub fn maybe_start(app: &AppHandle) {
     let Some(&mode) = MODE.get() else {
         return;
@@ -2558,10 +2599,15 @@ pub fn maybe_start(app: &AppHandle) {
             crate::selftest_privacy::start(app);
             return;
         }
+        #[cfg(any(target_os = "macos", windows))]
         Mode::Agent => {
             agent::start(app);
             return;
         }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        Mode::Agent => only_on_a_mac(),
+        // (The inspector docked in the window; elsewhere it is a window.)
+        Mode::Devtools if !cfg!(target_os = "macos") => only_on_a_mac(),
         Mode::Lifecycle => STEPS,
         Mode::Ui => UI_STEPS,
         Mode::Basics => BASICS_STEPS,
@@ -2693,7 +2739,8 @@ mod tests {
         assert_eq!(real_path(&format!("{tmp}/.")), real_path(&tmp));
         let missing = real_path(&format!("{tmp}/foxlite-no-such-dir/apps"));
         assert!(missing.starts_with(&real_path(&tmp)), "{missing}");
-        assert!(missing.ends_with("foxlite-no-such-dir/apps"), "{missing}");
+        let end = std::path::Path::new(&missing);
+        assert!(end.ends_with("foxlite-no-such-dir/apps"), "{missing}");
         assert_eq!(real_path(""), "");
     }
 

@@ -26,7 +26,7 @@ use url::Url;
 use super::bundle::{self, BundleSpec, Config, Installed, Source};
 use super::icon::{self, Look};
 use super::manifest::{self, Manifest, PageInfo};
-use super::{install_root, macos, scope};
+use super::{install_root, scope, system};
 use crate::{state, tabs};
 
 /// Largest icon file we download / decode.
@@ -109,13 +109,8 @@ pub fn open_installed(app: &Installed, url: Option<&str>) {
         crate::dbg_log!("web app: (self-test) would open {}", app.path.display());
         return;
     }
-    let mut cmd = std::process::Command::new("/usr/bin/open");
-    cmd.arg("-a").arg(&app.path);
-    if let Some(u) =
-        url.filter(|u| Url::parse(u).is_ok_and(|p| scope::in_app(&p, &app.config.start_url)))
-    {
-        cmd.arg(u);
-    }
+    let url = url.filter(|u| Url::parse(u).is_ok_and(|p| scope::in_app(&p, &app.config.start_url)));
+    let open = opener(app, url);
     let own = self_source().ok();
     let recorded = &app.config.source;
     let recorded_usable = bundle::source_location_ok(Path::new(&recorded.exe)).is_ok()
@@ -128,13 +123,29 @@ pub fn open_installed(app: &Installed, url: Option<&str>) {
                 .name("foxlite-webapp".into())
                 .spawn(move || {
                     adopt(&app, own);
-                    let _ = cmd.spawn();
+                    open();
                 });
         }
-        None => {
-            let _ = cmd.spawn();
-        }
+        None => open(),
     }
+}
+
+/// What starts `app`, on `url` if there is one.
+#[cfg(not(windows))]
+fn opener(app: &Installed, url: Option<&str>) -> impl FnOnce() + Send + 'static {
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    cmd.arg("-a").arg(&app.path).args(url);
+    move || {
+        let _ = cmd.spawn();
+    }
+}
+
+#[cfg(windows)]
+fn opener(app: &Installed, url: Option<&str>) -> impl FnOnce() + Send + 'static {
+    // (Its owner may have thrown the shortcut away.)
+    system::register(&app.path);
+    let (id, url) = (app.config.id.clone(), url.map(str::to_string));
+    move || system::launch(&id, url.as_deref())
 }
 
 /// Should an app whose recorded Foxlite is `recorded` (`recorded_usable`:
@@ -153,7 +164,7 @@ pub fn should_adopt(recorded: &Source, recorded_usable: bool, own: &Source) -> b
 /// Copy this Foxlite into `app` and record where it is (not while the app
 /// runs: it keeps its copy until next time).
 fn adopt(app: &Installed, own: Source) {
-    if !macos::running(&app.config.id).is_empty() {
+    if !system::running(&app.config.id).is_empty() {
         crate::dbg_log!("web app: {} is running — not re-pointing it", app.config.id);
         return;
     }
@@ -297,7 +308,7 @@ fn fetch(url: &str, cap: usize) -> Option<Vec<u8>> {
     if !fetchable(url) {
         return None;
     }
-    match macos::fetch(url, cap, FETCH_TIMEOUT) {
+    match system::fetch(url, cap, FETCH_TIMEOUT) {
         Ok(b) => Some(b),
         Err(e) => {
             crate::dbg_log!("web app: fetch {url}: {e}");
@@ -358,7 +369,22 @@ fn prepare(page_url: Url, info: PageInfo) -> Prepared {
     }
 }
 
+/// What the install dialog says.
+#[cfg(windows)]
+pub fn sheet_text(host: &str) -> String {
+    format!(
+        "{host} opens in a window of its own, with its own icon in the Start \
+         menu and on the taskbar. Links to other sites open in Foxlite, and \
+         any page that isn't on {host} (a sign-in page, say) shows its \
+         address in the app's title bar.\n\n\
+         It signs in separately from Foxlite: its cookies and site data are \
+         its own (you sign in once, inside the app), and uninstalling it \
+         deletes them.\n\nYou find it in the Start menu, under Foxlite Apps."
+    )
+}
+
 /// What the install sheet says.
+#[cfg(not(windows))]
 pub fn sheet_text(host: &str) -> String {
     format!(
         "{host} opens in a window of its own, with its own icon in the Dock, \
@@ -387,7 +413,7 @@ fn confirm(app: &AppHandle, win: &str, p: Prepared) {
     let host = p.start.host_str().unwrap_or_default().to_string();
     let h = app.clone();
     let (preview, name) = (p.preview.clone(), p.name.clone());
-    macos::install_sheet(
+    system::install_sheet(
         &window,
         preview.as_deref(),
         &name,
@@ -407,6 +433,12 @@ fn confirm(app: &AppHandle, win: &str, p: Prepared) {
     );
 }
 
+const MOVE_FIRST: &str = if cfg!(windows) {
+    "Install Foxlite First"
+} else {
+    "Move Foxlite to Applications First"
+};
+
 /// Main thread: say why nothing can be installed right now (a sheet on
 /// window `win`).
 fn refuse(app: &AppHandle, win: &str, why: &str) {
@@ -417,7 +449,7 @@ fn refuse(app: &AppHandle, win: &str, why: &str) {
         return;
     }
     match app.get_window(win) {
-        Some(window) => macos::info_sheet(&window, "Move Foxlite to Applications First", why),
+        Some(window) => system::info_sheet(&window, MOVE_FIRST, why),
         None => tabs::notice(app, why),
     }
 }
@@ -428,16 +460,20 @@ fn refuse(app: &AppHandle, win: &str, why: &str) {
 fn self_source() -> Result<Source, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Foxlite's executable: {e}"))?;
     bundle::source_location_ok(&exe).map_err(|why| {
+        let first = if cfg!(windows) {
+            "install Foxlite on this PC, open it from the Start menu,"
+        } else {
+            "move Foxlite to the Applications folder, open it from there,"
+        };
         format!(
             "{why}. Apps made from it would break when it goes away — \
-             move Foxlite to the Applications folder, open it from there, \
-             and install the app again."
+             {first} and install the app again."
         )
     })?;
     let (size, mtime) = bundle::stamp(&exe).ok_or("can't read Foxlite's executable")?;
     // An unbundled (development) build: WebKit keys its data by the
     // process name instead.
-    let bundle_id = macos::own_bundle_id().unwrap_or_else(|| {
+    let bundle_id = system::own_bundle_id().unwrap_or_else(|| {
         exe.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
@@ -519,6 +555,7 @@ fn build_app(p: &Prepared, chosen: &str) -> Result<Installed, String> {
     let root = install_root();
     let existing = rescan();
     let taken: Vec<String> = existing.iter().map(|a| a.config.id.clone()).collect();
+    #[cfg(not(windows))]
     let names: Vec<String> = std::fs::read_dir(&root)
         .map(|d| {
             d.flatten()
@@ -555,10 +592,13 @@ fn build_app(p: &Prepared, chosen: &str) -> Result<Installed, String> {
     let spec = BundleSpec {
         config: config.clone(),
         source_exe: Path::new(&config.source.exe),
-        icns: bundle::icns(&pngs),
+        icon: bundle::icon_file(&pngs),
         png,
     };
+    #[cfg(not(windows))]
     let file = bundle::bundle_file_name(&name, &names);
+    #[cfg(windows)]
+    let file = bundle::folder_name(&config.id);
     let path = bundle::build(&root, &file, &spec)?;
     crate::dbg_log!(
         "web app: installed {} as {} from {}",
@@ -580,7 +620,7 @@ fn launch_new(app: &Installed) {
     if std::env::var_os("FOXLITE_SELFTEST").is_some() {
         return;
     }
-    macos::register(&app.path);
+    system::register(&app.path);
     open_installed(app, None);
 }
 
@@ -596,10 +636,10 @@ pub fn uninstall(id: &str) -> Result<(), String> {
         .into_iter()
         .find(|a| a.config.id == id)
         .map(|a| a.path);
-    if !macos::running(id).is_empty() {
-        macos::terminate(id, false);
+    if !system::running(id).is_empty() {
+        system::terminate(id, false);
         if !wait_gone(id, Duration::from_secs(6)) {
-            macos::terminate(id, true);
+            system::terminate(id, true);
             wait_gone(id, Duration::from_secs(3));
         }
         // Its WebKit networking process writes cookies on the way out.
@@ -613,12 +653,12 @@ pub fn uninstall(id: &str) -> Result<(), String> {
 fn wait_gone(id: &str, max: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < max {
-        if macos::running(id).is_empty() {
+        if system::running(id).is_empty() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(150));
     }
-    macos::running(id).is_empty()
+    system::running(id).is_empty()
 }
 
 /// App mode ▸ "Uninstall …": ask, then quit; a small helper process
@@ -641,12 +681,15 @@ pub fn uninstall_self(app: &AppHandle) {
         .and_then(|b| std::fs::read(bundle::resources(b).join(bundle::PNG_FILE)).ok());
     let name = m.config.name.clone();
     let h = app.clone();
-    macos::confirm_sheet(
+    system::confirm_sheet(
         &window,
         icon.as_deref(),
         &format!("Uninstall “{name}”?"),
-        "The app, its sign-in, cookies and site data are removed from this Mac. \
-         Foxlite and the site itself are not affected.",
+        &format!(
+            "The app, its sign-in, cookies and site data are removed from this {}. \
+             Foxlite and the site itself are not affected.",
+            if cfg!(windows) { "PC" } else { "Mac" }
+        ),
         "Uninstall",
         Box::new(move |ok| {
             if ok {
@@ -659,6 +702,7 @@ pub fn uninstall_self(app: &AppHandle) {
 
 /// Paths a self-uninstall removes: the bundle (when it is really ours) and
 /// the data paths of our id.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn self_removal_paths(bundle: Option<&Path>, home: &Path, id: &str) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = bundle
         .filter(|b| bundle::is_removable_bundle(b, id))
@@ -673,10 +717,25 @@ pub fn self_removal_paths(bundle: Option<&Path>, home: &Path, id: &str) -> Vec<P
 /// then remove the rest of the arguments — twice, a few seconds apart, in
 /// case WebKit's helpers flushed something on their way out. Paths are
 /// arguments, never part of the script text.
+#[cfg_attr(windows, allow(dead_code))]
 pub const REMOVAL_SCRIPT: &str = "pid=$1; shift; n=0; \
     while kill -0 \"$pid\" 2>/dev/null && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done; \
     sleep 2; rm -rf -- \"$@\"; sleep 4; rm -rf -- \"$@\"";
 
+#[cfg(windows)]
+fn schedule_self_removal() {
+    let Some(m) = super::mode() else {
+        return;
+    };
+    #[cfg(debug_assertions)]
+    if std::env::var_os("FOXLITE_SELFTEST").is_some() {
+        crate::dbg_log!("web app: (self-test) would remove {}", m.config.id);
+        return;
+    }
+    system::remove_after_us(&m.config.id);
+}
+
+#[cfg(unix)]
 fn schedule_self_removal() {
     let Some(m) = super::mode() else {
         return;
@@ -721,6 +780,15 @@ pub struct AppRow {
     running: bool,
 }
 
+/// What "Show" shows of an app: on Windows its shortcut.
+fn shown_at(a: &Installed) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(shortcut) = system::shortcut_of(&a.config.id) {
+        return shortcut;
+    }
+    a.path.clone()
+}
+
 fn row(a: &Installed) -> AppRow {
     use base64::Engine;
     let icon = std::fs::read(bundle::resources(&a.path).join(bundle::PNG_FILE))
@@ -739,8 +807,8 @@ fn row(a: &Installed) -> AppRow {
         url: a.config.start_url.clone(),
         host: a.config.host(),
         icon,
-        path: a.path.to_string_lossy().into_owned(),
-        running: !macos::running(&a.config.id).is_empty(),
+        path: shown_at(a).to_string_lossy().into_owned(),
+        running: !system::running(&a.config.id).is_empty(),
     }
 }
 
@@ -803,6 +871,7 @@ mod tests {
         assert!(fetch(&huge, 1000).is_none());
     }
 
+    #[cfg(unix)]
     fn src(exe: &str, id: &str) -> Source {
         Source {
             exe: exe.into(),
@@ -811,6 +880,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_this_foxlite_re_points_an_app_whose_foxlite_is_gone() {
         let own = src(
@@ -917,7 +987,12 @@ mod tests {
         assert!(t.contains("address in the app's title bar"));
         assert!(t.contains("signs in separately"));
         assert!(t.contains("uninstalling it deletes them"));
-        assert!(t.contains("~/Applications/Foxlite Apps"));
+        let place = if cfg!(windows) {
+            "Start menu, under Foxlite Apps"
+        } else {
+            "~/Applications/Foxlite Apps"
+        };
+        assert!(t.contains(place));
     }
 
     /// Manual check (`cargo test -- --ignored demo_bundles`): build real app
@@ -983,10 +1058,13 @@ mod tests {
             let spec = BundleSpec {
                 config: cfg.clone(),
                 source_exe: &exe,
-                icns: bundle::icns(&pngs),
+                icon: bundle::icon_file(&pngs),
                 png,
             };
+            #[cfg(not(windows))]
             let file = bundle::bundle_file_name(&name, &[]);
+            #[cfg(windows)]
+            let file = bundle::folder_name(&cfg.id);
             let path = bundle::build(&root, &file, &spec).expect("build");
             println!("built {} ({})", path.display(), cfg.id);
         }

@@ -254,11 +254,13 @@ pub fn without_login(url: &str) -> Cow<'_, str> {
 }
 
 /// Longest host shown whole in the link preview.
+#[cfg_attr(windows, allow(dead_code))]
 const LINK_HOST: usize = 48;
 
 /// `url` for the link preview, which leaves out the middle of what doesn't
 /// fit: no login in front of the host, and a long host loses its start,
 /// never its end (whose it is).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn shown_link(url: &str) -> Cow<'_, str> {
     let url = without_login(url);
     let long = Url::parse(&url)
@@ -364,6 +366,17 @@ pub fn page_of(url: &str) -> Option<&'static str> {
     let path = app_path(url)?;
     let name = path.rsplit('/').next().unwrap_or("");
     INTERNAL_PAGES.into_iter().find(|p| *p == name)
+}
+
+/// The address of `page` of Foxlite's on this system, for tests.
+#[cfg(test)]
+pub fn own(page: &str) -> String {
+    let origin = if cfg!(windows) {
+        "http://tauri.localhost"
+    } else {
+        "tauri://localhost"
+    };
+    format!("{origin}/{page}")
 }
 
 #[cfg(test)]
@@ -533,7 +546,7 @@ mod tests {
     #[test]
     fn internal_only_on_app_origin() {
         assert!(is_internal(""));
-        assert!(is_internal("tauri://localhost/settings.html?x=1"));
+        assert!(is_internal(own("settings.html?x=1").as_str()));
         // Windows' form of it is a web address anywhere else.
         for u in ["http", "https"].map(|s| format!("{s}://tauri.localhost/history.html")) {
             assert_eq!(is_internal(&u), cfg!(windows), "{u}");
@@ -542,15 +555,15 @@ mod tests {
         assert!(!is_internal("https://example.com/?ref=tauri.localhost"));
         assert!(!is_internal("https://tauri.localhost.evil.com/newtab.html"));
         assert_eq!(
-            page_of("tauri://localhost/settings.html#a"),
+            page_of(own("settings.html#a").as_str()),
             Some("settings.html")
         );
         assert_eq!(
-            page_of("tauri://localhost/newtab.html?incognito=1"),
+            page_of(own("newtab.html?incognito=1").as_str()),
             Some("newtab.html")
         );
         assert_eq!(page_of("https://example.com/settings.html"), None);
-        assert_eq!(page_of("tauri://localhost/other.html"), None);
+        assert_eq!(page_of(own("other.html").as_str()), None);
     }
 
     #[test]
@@ -602,7 +615,7 @@ mod tests {
         ] {
             assert!(made_up(u), "{u}");
         }
-        for u in ["", "https://a.example/", "file:///x", "tauri://localhost/a"] {
+        for u in ["", "https://a.example/", "file:///x", own("a").as_str()] {
             assert!(!made_up(u), "{u}");
             assert_eq!(lasting(u).as_deref(), Some(u));
         }

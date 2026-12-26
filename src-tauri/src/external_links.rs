@@ -74,10 +74,55 @@ pub struct Link {
     pub private: bool,
 }
 
+/// The same for Windows: its own ways to a file, a script, a help file or a
+/// setting. Programs behind these were made for the owner's hand, not for a
+/// web page's.
+const NEVER_ON_WINDOWS: &[&str] = &[
+    "shell",
+    "search",
+    "search-ms",
+    "ms-search",
+    "ms-msdt",
+    "ms-officecmd",
+    "ms-appinstaller",
+    "ms-cxh",
+    "ms-cxh-full",
+    "ms-gamingoverlay",
+    "ms-help",
+    "ms-its",
+    "ms-itss",
+    "its",
+    "mk",
+    "res",
+    "hcp",
+    "mhtml",
+    "ldap",
+    "nntp",
+    "news",
+    "wsd",
+    "wab",
+    "jnlp",
+    "jnlps",
+    "windowsdefender",
+    "windows.internal.immersivecontrolpanel",
+    "ie.http",
+    "ie.https",
+    "microsoft-edge",
+    "microsoft-edge-holographic",
+    "vnd.ms.radio",
+    "vbefile",
+    "vbs",
+    "wscript",
+    "local",
+    "explorer.exe",
+];
+
 /// The scheme of `url` if it may be another app's.
 pub fn app_scheme(url: &str) -> Option<String> {
     let scheme = Url::parse(url).ok()?.scheme().to_string();
-    let ours = NEVER.contains(&scheme.as_str()) || url_util::is_app_scheme(&scheme);
+    // ("c:" is a drive.)
+    let windows = cfg!(windows) && (scheme.len() < 2 || NEVER_ON_WINDOWS.contains(&&*scheme));
+    let ours = windows || NEVER.contains(&scheme.as_str()) || url_util::is_app_scheme(&scheme);
     (!ours).then_some(scheme)
 }
 
@@ -136,7 +181,8 @@ fn wording(app: &str, host: &str, url: &str) -> (String, String) {
 }
 
 fn no_app(scheme: &str) -> String {
-    format!("No app on this Mac opens “{scheme}:” links")
+    let here = if cfg!(windows) { "PC" } else { "Mac" };
+    format!("No app on this {here} opens “{scheme}:” links")
 }
 
 // ---- what was allowed -------------------------------------------------------
@@ -578,17 +624,37 @@ use imp::{ask, asking, open, put_away};
 #[cfg(target_os = "macos")]
 pub use imp::{install, on_link, takes};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::links::{asking, on_link, put_away};
+
+#[cfg(windows)]
+fn ask(app: &AppHandle, link: Link, scheme: String, id: String, name: String) {
+    let always = can_remember(&link).then(|| format!("Always allow this for {}", link.host));
+    let question = wording(&name, &link.host, &link.url);
+    let (h, label) = (app.clone(), link.label.clone());
+    crate::win::links::ask(app, &label, question, always, move |yes, always| {
+        answered(&h, &link, &scheme, &id, yes, always)
+    });
+}
+
+#[cfg(windows)]
+fn open(url: &str, _id: &str) {
+    if app_scheme(url).is_some() {
+        crate::win::links::open(url);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn on_link(_f: Box<dyn Fn(Link)>) {}
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn asking(_label: &str) -> bool {
     false
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn put_away(_label: &str) {}
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn ask(_app: &AppHandle, _link: Link, _scheme: String, _id: String, _name: String) {}
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn open(_url: &str, _id: &str) {}
 
 #[cfg(test)]

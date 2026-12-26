@@ -2,8 +2,8 @@
 
 Bug reports and ideas are welcome in the
 [issues](https://github.com/vivekmishra5699/foxlite/issues). For a bug, please
-say which Foxlite version (☰ ▸ Settings ▸ About), which macOS version and which
-page.
+say which Foxlite version (☰ ▸ Settings ▸ About), which macOS or Windows version
+and which page.
 
 For code: [docs/architecture.md](docs/architecture.md) explains how Foxlite is
 put together and what lives in which file. Please read the
@@ -23,6 +23,10 @@ npm run build:mac  # universal (Apple Silicon + Intel) .app + .dmg for testers,
 ```
 
 `cd src-tauri && cargo run` works without the Tauri CLI.
+
+This page describes the Mac. For Windows, [docs/windows.md](docs/windows.md) says
+what to install, how to run the self-tests and what lives in `src-tauri/src/win/`.
+A change to shared code has to build on both: CI checks them.
 
 ## Checks
 

@@ -61,8 +61,8 @@ impl Space {
     }
 
     /// The site for the password store; a proxy's login isn't a site's.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    fn site(&self) -> Option<crate::passwords::site::Site> {
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    pub fn site(&self) -> Option<crate::passwords::site::Site> {
         let scheme = if self.https { "https" } else { "http" };
         (!self.proxy)
             .then(|| crate::passwords::site::Site::from_parts(scheme, &self.host, self.port))
@@ -72,36 +72,37 @@ impl Space {
 
 /// Hosts whose question the owner cancelled, per tab. Three, and nobody asks
 /// in that tab until the owner takes it elsewhere.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 #[derive(Default)]
-struct Refusals(Vec<(String, String, bool)>);
+pub(crate) struct Refusals(Vec<(String, String, bool)>);
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 impl Refusals {
     const ENOUGH: usize = 3;
 
-    const fn new() -> Refusals {
+    pub const fn new() -> Refusals {
         Refusals(Vec::new())
     }
 
-    fn add(&mut self, label: &str, space: &Space) {
+    pub fn add(&mut self, label: &str, space: &Space) {
         if !self.covers(label, space) {
             self.0
                 .push((label.to_string(), space.host.clone(), space.proxy));
         }
     }
 
-    fn covers(&self, label: &str, space: &Space) -> bool {
+    pub fn covers(&self, label: &str, space: &Space) -> bool {
         let mut here = self.0.iter().filter(|(l, ..)| l == label);
         here.clone().count() >= Self::ENOUGH
             || here.any(|(_, host, proxy)| *host == space.host && *proxy == space.proxy)
     }
 
-    fn any(&self, label: &str) -> bool {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn any(&self, label: &str) -> bool {
         self.0.iter().any(|(l, ..)| l == label)
     }
 
-    fn forget(&mut self, label: &str) {
+    pub fn forget(&mut self, label: &str) {
         self.0.retain(|(l, ..)| l != label);
     }
 }
@@ -127,8 +128,8 @@ pub(crate) fn tame(realm: &str) -> String {
 }
 
 /// The sheet's headline and text. `page` is the host in the address bar.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn wording(space: &Space, page: &str, failed: bool) -> (String, String) {
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub(crate) fn wording(space: &Space, page: &str, failed: bool) -> (String, String) {
     let name = space.name();
     let title = if space.proxy {
         format!("The proxy server {name} wants a login")
@@ -932,7 +933,10 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use imp::*;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::http_auth as imp;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     pub fn init(_app: &tauri::AppHandle) {}
     pub fn sync() {}
@@ -940,7 +944,7 @@ mod imp {
     pub fn finished(_label: &str) {}
 }
 #[cfg(not(target_os = "macos"))]
-pub use imp::*;
+pub use imp::{finished, init, sync, taken};
 
 #[cfg(test)]
 mod tests {

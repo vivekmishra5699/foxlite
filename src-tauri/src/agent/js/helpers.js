@@ -1447,8 +1447,11 @@
   /** What a picture of the owner's tab must not show: the boxes of filled
    *  fields and of frames (whose fields nothing here can see), in shadow
    *  trees too. `all`: they could all be found and measured — closed shadow
-   *  trees are open to this world, and the page isn't pinched larger. */
+   *  trees are open to this world (or, on Windows, their fields were handed
+   *  to it just now: win/agent.rs), and the page isn't pinched larger. */
   function fields() {
+    const shadowed = globalThis.__foxliteShadowed;
+    delete globalThis.__foxliteShadowed;
     const boxes = [];
     const covered = (el) => {
       const tag = el.localName;
@@ -1457,19 +1460,22 @@
       if (tag === "input" && /^(button|submit|reset|image|hidden|checkbox|radio)$/.test(el.type)) return false;
       return (tag === "input" || tag === "textarea") && (!!el.value || el.validity.badInput);
     };
+    const cover = (el) => {
+      if (!covered(el) || (styleOf(el) || {}).visibility === "hidden") return;
+      const r = el.getBoundingClientRect();
+      if (r.width && r.height) boxes.push([r.x, r.y, r.width, r.height]);
+    };
     const walk = (root) => {
       for (const el of root.querySelectorAll("*")) {
-        if (covered(el) && (styleOf(el) || {}).visibility !== "hidden") {
-          const r = el.getBoundingClientRect();
-          if (r.width && r.height) boxes.push([r.x, r.y, r.width, r.height]);
-        }
+        cover(el);
         if (el.shadowRoot) walk(el.shadowRoot);
       }
     };
     walk(document);
+    for (const el of shadowed || []) cover(el);
     const closed = document.createElement("div");
     closed.attachShadow({ mode: "closed" });
-    return { width: innerWidth, height: innerHeight, all: !!closed.shadowRoot && visualViewport.scale === 1, boxes };
+    return { width: innerWidth, height: innerHeight, all: (!!closed.shadowRoot || !!shadowed) && visualViewport.scale === 1, boxes };
   }
 
   async function wait(a) {

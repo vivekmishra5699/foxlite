@@ -13,6 +13,7 @@ import { initAppMode } from "./appmode.js";
 import { icon, paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
 import { initLayouts } from "./layouts.js";
+import { fitPage, here } from "./platform.js";
 import { createProfileBadge } from "./profile_badge.js";
 import { attachSuggest } from "./suggest.js";
 import { actionOf, createToolbar } from "./toolbar.js";
@@ -104,6 +105,7 @@ const ICONS = {
 
 // Paint the static icons (<i data-icon> in index.html; modules run after the
 // DOM is parsed) and the downloads button with its progress ring.
+fitPage();
 paintIcons();
 dlBtn.innerHTML =
   ICONS.download +
@@ -1011,7 +1013,7 @@ function renderProgress(tab) {
 }
 
 // ---- bookmarks bar -----------------------------------------------------------
-let bookmarksSig = "";
+let bookmarksSig = null; // (not drawn yet; "" is an empty bar)
 function renderBookmarks() {
   const list = chromeData.bar || [];
   // Rebuild only when the bar really changed (any settings change re-sends it).
@@ -1878,7 +1880,7 @@ function downloadRow(d) {
     acts.appendChild(b);
   };
   if (d.state === "active") act("x", "cancel_download", "Cancel");
-  else if (d.state === "done") act("show", "reveal_download", "Show in Finder");
+  else if (d.state === "done") act("show", "reveal_download", here("Show in Finder", "Show in Folder"));
   else act("retry", "retry_download", d.resumable ? "Continue where it stopped" : "Download again");
   if (d.state !== "active") act("x", "remove_download", "Remove from the list");
   row.append(glyph, name, acts, status);

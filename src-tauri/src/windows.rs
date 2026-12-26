@@ -102,8 +102,10 @@ pub fn set_frame_dark(app: &AppHandle, dark: bool) {
         for (window, chrome) in &frames {
             if let Some(w) = app.get_window(window) {
                 let _ = w.set_background_color(color);
+                paint_title_bar(&w, dark);
             }
-            if let Some(v) = app.get_webview(chrome) {
+            // (Windows: see-through, see `add_chrome`.)
+            if let Some(v) = app.get_webview(chrome).filter(|_| !cfg!(windows)) {
                 let _ = v.set_background_color(color);
             }
         }
@@ -164,6 +166,9 @@ pub fn create_window_in(
                 w.chrome_height = layout::initial_strip_height(prefs, bookmarks_bar);
             }
         }
+    }
+    if let Some(w) = state::lock(app).win_mut(&label) {
+        w.frame = frame;
     }
     let window = match build_window(app, &label, frame, look) {
         Ok(w) => w,
@@ -262,6 +267,7 @@ fn torn_frame(app: &AppHandle, source: Option<String>, x: f64, y: f64) -> Window
         y: (y - 20.0).max(0.0),
         w: size.0,
         h: size.1,
+        maximized: false,
     }
 }
 
@@ -283,7 +289,10 @@ fn drag_cancelled() -> bool {
     buttons & 1 != 0 || unsafe { CGEventSourceKeyState(COMBINED_SESSION_STATE, VK_ESCAPE) }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+use crate::win::system::drag_cancelled;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn drag_cancelled() -> bool {
     false
 }
@@ -453,7 +462,7 @@ fn move_to(
         }
     }
     if let Some(window) = app.get_window(&target) {
-        let _ = window.set_focus();
+        to_front(&window);
     }
     state::lock(app).focused = target;
     layout::relayout(app);
@@ -496,6 +505,10 @@ fn build_window(
         Some(f) => b.position(f.x, f.y),
         None => b.center(),
     };
+    #[cfg(windows)]
+    if frame.is_some_and(|f| f.maximized) {
+        b = b.maximized(true);
+    }
     #[cfg(target_os = "macos")]
     {
         b = b
@@ -514,7 +527,36 @@ fn build_window(
     if look.opaque {
         b = b.background_color(tabs::frame_color(look.dark));
     }
-    b.build()
+    let window = b.build()?;
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        crate::win::apps::dress(hwnd);
+        crate::win::system::fit_on_screen(hwnd);
+    }
+    paint_title_bar(&window, look.dark);
+    Ok(window)
+}
+
+/// Bring `window` to the front. (Tauri's own way types an Alt key when
+/// Windows says no, and the program in front gets it.)
+pub fn to_front(window: &Window) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        crate::win::system::to_front(hwnd);
+    }
+    #[cfg(not(windows))]
+    let _ = window.set_focus();
+}
+
+/// Windows draws the title bar: in the frame's colour, so the tabs below it
+/// don't look like another window's.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn paint_title_bar(window: &Window, dark: bool) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        let c = tabs::frame_color(dark);
+        crate::win::system::paint_title_bar(hwnd, (c.0, c.1, c.2), dark);
+    }
 }
 
 /// Chrome UI across the top. Disable Tauri's native drag-drop handler so HTML5
@@ -552,7 +594,21 @@ fn add_chrome(app: &AppHandle, window: &Window, chrome: &str, look: Look) -> tau
         // The chrome fetches site icons: with its own profile's cookies.
         builder = builder.data_store_identifier(store);
     }
-    if look.opaque {
+    #[cfg(windows)]
+    {
+        // Profiles are folders here (`win::data_folder`).
+        builder = builder
+            .data_directory(crate::win::data_folder(app, store_id))
+            .additional_browser_args(crate::win::BROWSER_ARGS)
+            // (In a window that starts minimised it can't take the keyboard,
+            // and wouldn't be made at all.)
+            .focused(!crate::win::system::is_minimised(window));
+    }
+    if cfg!(windows) {
+        // The strip paints itself; where the chrome reaches over the page
+        // (dropdowns, notices, the switcher) the page must show through.
+        builder = builder.transparent(true);
+    } else if look.opaque {
         builder = builder.background_color(tabs::frame_color(look.dark));
     } else {
         // Transparent so the window's vibrancy shows through the chrome
@@ -583,6 +639,10 @@ fn watch_window(app: &AppHandle, window: &Window) {
             crate::translate::sync_menu(&h);
             crate::webapp::on_focus(&h);
             crate::reopen::sync_menu(&h);
+            #[cfg(windows)]
+            if let Ok(hwnd) = w.hwnd() {
+                crate::win::keys::window_in_front(hwnd);
+            }
         }
         tauri::WindowEvent::Focused(false) => {
             tabs::switcher_cancel(&h);
@@ -878,6 +938,8 @@ fn on_close(app: &AppHandle, label: &str) {
     tabs::sync_session(app);
     let label = label.to_string();
     tabs::defer_main(app, move |app| {
+        #[cfg(windows)]
+        native::move_parked(app, &label, &focus_next);
         if let Some(window) = app.get_window(&label) {
             let _ = window.destroy();
         }
@@ -885,7 +947,7 @@ fn on_close(app: &AppHandle, label: &str) {
             retire_page(app, page);
         }
         if let Some(window) = app.get_window(&focus_next) {
-            let _ = window.set_focus();
+            to_front(&window);
         }
     });
 }
@@ -935,6 +997,17 @@ pub fn watch_popup(app: &AppHandle, window: &tauri::WebviewWindow) {
     let page = Mutex::new(native::retain_page(window.as_ref()));
     let h = app.clone();
     window.on_window_event(move |event| {
+        // It has a download running: out of sight until that is over.
+        #[cfg(windows)]
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if let Some(w) = h.get_webview_window(&label) {
+                if native::park(w.as_ref()) {
+                    api.prevent_close();
+                    let _ = w.hide();
+                    return;
+                }
+            }
+        }
         if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
             // Its status bubble (the window is still there to find it by).
             if let Some(w) = h.get_window(&label) {
@@ -959,8 +1032,28 @@ fn note_frame(app: &AppHandle, window: &Window) {
     let Some(frame) = frame_of(window) else {
         return;
     };
+    // A minimised or full-screen window will be back where it was; so will a
+    // maximised one, and it is to be maximised the next time.
+    #[cfg(windows)]
+    let maximized = {
+        let (minimized, maximized) = window
+            .hwnd()
+            .map(crate::win::system::shown_as)
+            .unwrap_or_default();
+        if minimized || window.is_fullscreen().unwrap_or(false) {
+            return;
+        }
+        maximized
+    };
+    #[cfg(not(windows))]
+    let maximized = false;
     let changed = {
         let mut state = state::lock(app);
+        let before = state.win(window.label()).and_then(|w| w.frame);
+        let frame = WindowFrame {
+            maximized,
+            ..before.filter(|_| maximized).unwrap_or(frame)
+        };
         match state.win_mut(window.label()) {
             Some(w) if w.frame != Some(frame) => {
                 w.frame = Some(frame);
@@ -983,6 +1076,7 @@ fn frame_of(window: &Window) -> Option<WindowFrame> {
         y: pos.y as f64 / scale,
         w: size.width as f64 / scale,
         h: size.height as f64 / scale,
+        maximized: false,
     })
 }
 
@@ -1050,7 +1144,7 @@ pub fn open_startup_windows(app: &AppHandle, startup: &str, mut session: Vec<Ses
     }
     let first = state::lock(app).windows.first().map(|w| w.label.clone());
     if let Some(window) = first.and_then(|l| app.get_window(&l)) {
-        let _ = window.set_focus();
+        to_front(&window);
     }
 }
 
@@ -1076,6 +1170,7 @@ mod tests {
             y,
             w: 1200.0,
             h: 800.0,
+            ..Default::default()
         };
         assert!(frame_visible(&f(100.0, 50.0), screen));
         assert!(
@@ -1099,6 +1194,7 @@ mod tests {
             y: 0.0,
             w: 10.0,
             h: 10.0,
+            ..Default::default()
         };
         assert!(!frame_visible(&tiny, screen));
     }

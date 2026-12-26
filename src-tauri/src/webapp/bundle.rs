@@ -25,6 +25,9 @@
 //!
 //! Everything here is file work and pure helpers; nothing registers the
 //! bundle with LaunchServices or launches it (`install.rs` does that).
+//!
+//! On Windows an app is a folder and a shortcut (`win/apps.rs`): there the
+//! functions that make, find and remove one are those.
 
 use std::fs;
 use std::io;
@@ -95,6 +98,12 @@ impl Config {
 }
 
 // ---- names and identifiers ----------------------------------------------------
+
+#[cfg(windows)]
+pub use crate::win::apps::{
+    build, folder_name, ico as icon_file, is_removable as is_removable_bundle, refresh,
+    source_location_ok, ICON_SIZES,
+};
 
 /// Bundle identifier for an app starting at `host` (`mail.google.com` →
 /// `org.foxlite.webapp.com.google.mail`), unique among `taken`. Only
@@ -272,10 +281,12 @@ const ICNS_TYPES: &[(&[u8; 4], u32)] = &[
 ];
 
 /// Pixel sizes an icon set needs.
+#[cfg(not(windows))]
 pub const ICON_SIZES: [u32; 7] = [16, 32, 64, 128, 256, 512, 1024];
 
 /// Build an `.icns` file from PNGs (`(pixel size, png bytes)`); every size
 /// in `ICON_SIZES` that is present gets all its ICNS types.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn icns(pngs: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut body = Vec::new();
     for (kind, size) in ICNS_TYPES {
@@ -291,6 +302,9 @@ pub fn icns(pngs: &[(u32, Vec<u8>)]) -> Vec<u8> {
     out.extend_from_slice(&body);
     out
 }
+
+#[cfg(not(windows))]
+pub use icns as icon_file;
 
 /// Width × height of a PNG, from its IHDR chunk. Only the unit tests and the
 /// debug-build web-app self-test read it.
@@ -393,6 +407,7 @@ pub fn macho_slice(bin: &[u8], cpu: u32) -> Result<&[u8], String> {
 /// a translocated copy (`…/AppTranslocation/…`: macOS runs a quarantined
 /// app that hasn't been moved from a random read-only path that changes
 /// every launch). The `Err` says why, for the user.
+#[cfg(not(windows))]
 pub fn source_location_ok(exe: &Path) -> Result<(), &'static str> {
     use std::path::Component;
     if !exe.is_absolute()
@@ -433,8 +448,8 @@ pub struct BundleSpec<'a> {
     pub config: Config,
     /// Foxlite's executable to copy.
     pub source_exe: &'a Path,
-    /// `.icns` bytes and a 128 px PNG.
-    pub icns: Vec<u8>,
+    /// The icon file's bytes (`icon_file`) and a 128 px PNG.
+    pub icon: Vec<u8>,
     pub png: Vec<u8>,
 }
 
@@ -446,10 +461,15 @@ fn err(context: &str, e: impl std::fmt::Display) -> String {
 /// carried over — a copied quarantine flag would make Gatekeeper block the
 /// app).
 fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     fs::write(path, bytes).map_err(|e| err(&path.display().to_string(), e))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|e| err(&path.display().to_string(), e))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| err(&path.display().to_string(), e))?;
+    }
+    let _ = mode;
+    Ok(())
 }
 
 /// Put Foxlite's executable (this Mac's slice) at `dest`, atomically.
@@ -506,6 +526,9 @@ pub fn contents(bundle: &Path) -> PathBuf {
     bundle.join("Contents")
 }
 pub fn resources(bundle: &Path) -> PathBuf {
+    if cfg!(windows) {
+        return bundle.to_path_buf();
+    }
     contents(bundle).join("Resources")
 }
 pub fn config_path(bundle: &Path) -> PathBuf {
@@ -529,6 +552,7 @@ pub fn read_config(bundle: &Path) -> Option<Config> {
 /// assembled under a hidden temporary name and renamed into place only
 /// once it is complete and signed, so a half-made app is never visible.
 /// Returns the bundle's path.
+#[cfg(not(windows))]
 pub fn build(root: &Path, file_name: &str, spec: &BundleSpec) -> Result<PathBuf, String> {
     let cfg = &spec.config;
     if !is_webapp_id(&cfg.id) {
@@ -554,7 +578,7 @@ pub fn build(root: &Path, file_name: &str, spec: &BundleSpec) -> Result<PathBuf,
             0o644,
         )?;
         write_new(&contents(&tmp).join("PkgInfo"), b"APPL????", 0o644)?;
-        write_new(&resources(&tmp).join(ICNS_FILE), &spec.icns, 0o644)?;
+        write_new(&resources(&tmp).join(ICNS_FILE), &spec.icon, 0o644)?;
         write_new(&resources(&tmp).join(PNG_FILE), &spec.png, 0o644)?;
         write_config(&tmp, cfg)?;
         place_executable(spec.source_exe, &contents(&tmp).join("MacOS").join(&exe))?;
@@ -570,6 +594,7 @@ pub fn build(root: &Path, file_name: &str, spec: &BundleSpec) -> Result<PathBuf,
 /// Replace the bundle's executable with a fresh copy of Foxlite's (after a
 /// Foxlite update), record the new source and re-sign. The running process
 /// keeps its old (unlinked) image; the caller re-executes.
+#[cfg(not(windows))]
 pub fn refresh(bundle: &Path, cfg: &Config, source: Source) -> Result<(), String> {
     let exe = exe_name(&cfg.name);
     let dest = contents(bundle).join("MacOS").join(&exe);
@@ -606,7 +631,7 @@ pub fn scan(root: &Path) -> Vec<Installed> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.extension().is_some_and(|x| x == "app")
+            (cfg!(windows) || p.extension().is_some_and(|x| x == "app"))
                 && !p
                     .file_name()
                     .is_some_and(|n| n.to_string_lossy().starts_with('.'))
@@ -643,7 +668,11 @@ pub fn data_paths(home: &Path, id: &str) -> Vec<PathBuf> {
 
 /// Our own data folder for app `id` (settings of its own: permissions, zoom,
 /// window frame, downloads list).
+#[cfg_attr(windows, allow(unused_variables))]
 pub fn app_data_dir(home: &Path, id: &str) -> PathBuf {
+    #[cfg(windows)]
+    return crate::win::apps::data_dir(id);
+    #[cfg(not(windows))]
     home.join("Library").join("Application Support").join(id)
 }
 
@@ -659,6 +688,7 @@ pub fn remove_path(p: &Path) -> io::Result<()> {
 
 /// Is `bundle` an installed web app we may delete (a `.app` holding our
 /// config, whose id matches)?
+#[cfg(not(windows))]
 pub fn is_removable_bundle(bundle: &Path, id: &str) -> bool {
     bundle.extension().is_some_and(|x| x == "app")
         && read_config(bundle).is_some_and(|c| c.id == id)
@@ -666,6 +696,7 @@ pub fn is_removable_bundle(bundle: &Path, id: &str) -> bool {
 
 /// Uninstall: the bundle and every data path of its id. Returns the first
 /// error, after trying everything.
+#[cfg(not(windows))]
 pub fn remove_all(bundle: Option<&Path>, home: &Path, id: &str) -> Result<(), String> {
     if !is_webapp_id(id) {
         return Err("not a web app".into());
@@ -684,6 +715,11 @@ pub fn remove_all(bundle: Option<&Path>, home: &Path, id: &str) -> Result<(), St
         }
     }
     first_err.map_or(Ok(()), Err)
+}
+
+#[cfg(windows)]
+pub fn remove_all(folder: Option<&Path>, _home: &Path, id: &str) -> Result<(), String> {
+    crate::win::apps::remove_all(folder, id)
 }
 
 #[cfg(test)]
@@ -807,7 +843,12 @@ mod tests {
     #[test]
     fn icns_layout() {
         let png = |n: u8| vec![n; 10];
+        #[cfg(not(windows))]
         let set: Vec<(u32, Vec<u8>)> = ICON_SIZES.iter().map(|&s| (s, png(s as u8))).collect();
+        #[cfg(windows)]
+        let set: Vec<(u32, Vec<u8>)> = [16, 32, 64, 128, 256, 512, 1024]
+            .map(|s| (s, png(s as u8)))
+            .to_vec();
         let f = icns(&set);
         assert_eq!(&f[..4], b"icns");
         assert_eq!(
@@ -830,6 +871,7 @@ mod tests {
         assert_eq!(icns(&[(1024, png(1))]).len(), 8 + 18);
     }
 
+    #[cfg(unix)]
     #[test]
     fn foxlite_is_only_copied_from_a_settled_location() {
         let ok = |p: &str| source_location_ok(Path::new(p)).is_ok();
@@ -965,7 +1007,7 @@ mod tests {
         let spec = BundleSpec {
             config: cfg.clone(),
             source_exe: Path::new("/usr/bin/true"),
-            icns: icns(&[(128, png.clone())]),
+            icon: icns(&[(128, png.clone())]),
             png,
         };
         let path = build(&root, "Example.app", &spec).expect("build");
