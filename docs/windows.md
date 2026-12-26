@@ -66,6 +66,10 @@ Install command** puts it on your Path, for terminals you open after that.
 `foxlite.exe ctl` works, too, but Command Prompt and PowerShell don't wait for it
 to finish.
 
+PowerShell takes what programs print for an old character set. Before you put
+text from `foxlite ctl` in a variable or a file, tell it once per window that it is
+UTF-8: `[Console]::OutputEncoding = [Text.Encoding]::UTF8`.
+
 Who asks to control Foxlite comes from Windows (the process at the other end of
 the socket, its file, and the signature on that file). Foxlite refuses a program
 that runs as another user, and doesn't start itself for one that runs as
