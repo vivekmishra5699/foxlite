@@ -64,11 +64,10 @@ Windows:
 - **Tabs of the same site share a process.** If one of them crashes, the others of
   that site reload, too. Different sites, profiles, private tabs and agents' tabs
   never share one.
-- **Scripts** run in V8's memory saver mode.
 - **The 200,000 blocking rules** are kept in a compact form. Foxlite's own process
   needs 16 to 18 MB of RAM with them; it used to need 37.
 - **Graphics acceleration** can be turned off in **Settings ▸ Performance**. The
-  processor then puts pages together. That saves 50 to 220 MB, and scrolling took
+  processor then puts pages together. That saves 50 to 200 MB, and scrolling took
   about 40% more processor time in a test. 3D stays with the graphics card.
 
 ### The numbers
@@ -77,8 +76,8 @@ RAM in use (private working set, as in Task Manager):
 
 | | New tab | 1 site | 5 sites | 10 sites |
 | --- | ---: | ---: | ---: | ---: |
-| **Foxlite** | **164 MB** | **208 MB** | **454 MB** | **1,176 MB** |
-| Foxlite, graphics acceleration off | 107 MB | 158 MB | 340 MB | 953 MB |
+| **Foxlite** | **172 MB** | **210 MB** | **468 MB** | **1,104 MB** |
+| Foxlite, graphics acceleration off | 107 MB | 158 MB | 350 MB | 904 MB |
 | Brave 1.101 | 178 MB | 239 MB | 613 MB | 1,429 MB |
 | Chrome 158 | 202 MB | 232 MB | 768 MB | 1,783 MB |
 | Edge 159 | 416 MB | 442 MB | 775 MB | 1,794 MB |
@@ -88,8 +87,8 @@ Committed memory (also counts what Windows has moved out of RAM):
 
 | | New tab | 1 site | 5 sites | 10 sites |
 | --- | ---: | ---: | ---: | ---: |
-| **Foxlite** | **226 MB** | **294 MB** | **733 MB** | **1,747 MB** |
-| Foxlite, graphics acceleration off | 166 MB | 242 MB | 610 MB | 1,445 MB |
+| **Foxlite** | **233 MB** | **295 MB** | **767 MB** | **1,673 MB** |
+| Foxlite, graphics acceleration off | 166 MB | 242 MB | 633 MB | 1,530 MB |
 | Brave 1.101 | 394 MB | 437 MB | 900 MB | 2,238 MB |
 | Chrome 158 | 349 MB | 376 MB | 1,157 MB | 2,595 MB |
 | Edge 159 | 507 MB | 549 MB | 939 MB | 2,120 MB |
@@ -100,18 +99,20 @@ tabs you can't see falls much more than what is committed for them: a good part 
 the saving is memory that Windows can give to other programs until the tab needs it
 again.
 
-How they were measured, on 26 December 2026: Windows 11 Pro, 32 GB of RAM, Intel
+How they were measured, on 26 and 27 December 2026: Windows 11 Pro, 32 GB of RAM, Intel
 Iris Xe graphics, WebView2 159.0.4402.78, Brave 1.101.68, Chrome 158.0.8127.110 and
 Edge 159.0.4402.78. Each run started from a fresh profile, in a window of 630 × 860
 pixels, and opened these pages, each in a tab: Wikipedia, GitHub, BBC News, MDN,
 The Guardian, YouTube, Stack Overflow, Amazon, CNN and IMDb. The memory of all
 processes was added up on the new tab page, and 14 seconds or more after the first,
 the fifth and the tenth page was opened. The tables show the median of three runs.
-With ten sites, single runs were up to 12% away from it, because news sites show
+With ten sites, single runs were up to 16% away from it, because news sites show
 other videos and ads each time.
 
-Speed didn't suffer: Speedometer 3.1 gave 20.0 before and 20.1 after with the same
-settings, which is no difference given how much runs vary.
+Pages are as fast as before, as far as this PC can tell: Speedometer 3.1 averaged
+17.7 before and 17.5 after, in three runs each that took turns. Single runs went from
+15 to 21. V8's own memory switches were tried, too, and left out: scripts ran 10 to
+20% slower for next to no RAM.
 
 ## For AI agents and scripts
 

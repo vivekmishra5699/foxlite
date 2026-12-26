@@ -97,8 +97,8 @@ RAM in use on Windows 11, with the same pages open in each browser:
 
 | | New tab | 1 site | 5 sites | 10 sites |
 | --- | ---: | ---: | ---: | ---: |
-| **Foxlite** | **164 MB** | **208 MB** | **454 MB** | **1,176 MB** |
-| Foxlite, graphics acceleration off | 107 MB | 158 MB | 340 MB | 953 MB |
+| **Foxlite** | **172 MB** | **210 MB** | **468 MB** | **1,104 MB** |
+| Foxlite, graphics acceleration off | 107 MB | 158 MB | 350 MB | 904 MB |
 | Brave 1.101 | 178 MB | 239 MB | 613 MB | 1,429 MB |
 | Chrome 158 | 202 MB | 232 MB | 768 MB | 1,783 MB |
 | Edge 159 | 416 MB | 442 MB | 775 MB | 1,794 MB |
@@ -106,10 +106,16 @@ RAM in use on Windows 11, with the same pages open in each browser:
 Each number is the median of three runs with a fresh profile, for all of a
 browser's processes together (the private working set, which is what Task Manager
 shows). The pages are real ones, from Wikipedia to YouTube and CNN, in the same
-order and in windows of the same size. Brave and Foxlite block ads, which is part
-of the difference; Chrome and Edge ran as they come. Your numbers will differ with
-your sites, screen and graphics card. [How it was measured, and what Foxlite
-does](docs/windows.md#memory) has the details, committed memory included.
+order and in windows of the same size. Two things to know when you compare:
+
+- Brave and Foxlite block ads; Chrome and Edge ran as they come, and Edge's new
+  tab page shows news.
+- Part of Foxlite's saving is RAM that Windows takes back from tabs you can't see,
+  and loads again when you open them. Counted with that part, Foxlite needs the
+  least, too, but by less.
+
+Your numbers will differ with your sites, screen and graphics card. [Memory on
+Windows](docs/windows.md#memory) says how this was measured and what Foxlite does.
 
 Turning off **Settings ▸ Performance ▸ Graphics acceleration** saves the most, but
 scrolling and video then use more of the processor. It is on unless you change it.
