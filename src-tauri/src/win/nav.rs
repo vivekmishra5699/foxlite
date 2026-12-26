@@ -705,6 +705,12 @@ fn starting(v: &Rc<View>, args: &ICoreWebView2NavigationStartingEventArgs) {
     } else if !redirect && own.is_none() {
         note_start(v, &url, user, step);
     }
+    // Where a link leads is shown on sites; links in our own pages have
+    // addresses that mean nothing outside Foxlite.
+    if let Ok(settings) = unsafe { v.core.Settings() } {
+        let site = own.is_none() && !is_app_address(&url);
+        let _ = unsafe { settings.SetIsStatusBarEnabled(site) };
+    }
     {
         let mut s = v.nav.0.borrow_mut();
         s.error_comes = s.error_comes.take().filter(|_| own.is_some());
