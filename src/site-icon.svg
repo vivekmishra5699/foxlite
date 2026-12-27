@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <!-- Site icons in the dark theme (theme.css, img.site-icon). One that is
+       black through and through can't be seen on a dark bar: it is drawn in
+       light grey. One with any other colour in it stays as it is. The pixels
+       of another site's picture are out of reach for a script, not for this. -->
+  <filter id="dark" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+    <!-- What isn't black … -->
+    <feColorMatrix result="colour" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  8 8 8 8 -13.6"/>
+    <!-- … anywhere in the icon (28px at most) … -->
+    <feMorphology in="colour" operator="dilate" radius="28" result="any"/>
+    <!-- … keeps its shape in grey from being laid over it. -->
+    <feColorMatrix in="SourceGraphic" result="grey" values="0 0 0 0 .84  0 0 0 0 .84  0 0 0 0 .87  0 0 0 1 0"/>
+    <feComposite in="grey" in2="any" operator="out" result="over"/>
+    <feMerge>
+      <feMergeNode in="SourceGraphic"/>
+      <feMergeNode in="over"/>
+    </feMerge>
+  </filter>
+</svg>

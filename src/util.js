@@ -80,6 +80,7 @@ export function paintFavicon(el, src) {
     return;
   }
   const img = document.createElement("img");
+  img.className = "site-icon"; // theme.css
   img.src = src;
   img.alt = "";
   img.decoding = "async";

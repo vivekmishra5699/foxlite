@@ -445,6 +445,20 @@ pub fn reveal_path(path: String) {
     }
 }
 
+/// A right-click on the empty part of the tab row (Windows): the menu that
+/// a title bar has there.
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn show_window_menu(webview: tauri::Webview) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = webview.window().hwnd() {
+        let hwnd = hwnd.0 as isize;
+        crate::win::post(move || {
+            crate::win::frame::show_menu(windows::Win32::Foundation::HWND(hwnd as *mut _));
+        });
+    }
+}
+
 // ---- developer --------------------------------------------------------------
 
 #[tauri::command]
@@ -612,6 +626,9 @@ const BACKEND_OWNED_SETTINGS: &[&str] = &[
     // "Always Allow" answers are given in Foxlite's own prompt only.
     "agents_trusted",
     "home_hidden",
+    "tools_below",
+    "tools_width",
+    "tools_height",
 ];
 
 /// `current` with the fields a settings page changed (`patch`: field name →
@@ -659,6 +676,8 @@ pub fn set_settings(
     app: AppHandle,
     patch: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    let theme_before = store::lock(&app).settings.theme.clone();
     let (protections_changed, ua_changed, layout, privacy_changed, passwords_changed) = {
         let mut s = store::lock(&app);
         let mut settings = merge_settings_patch(&s.settings, &patch)?;
@@ -687,6 +706,13 @@ pub fn set_settings(
         )
     };
     store::touch(&app, Dirty::Settings);
+    #[cfg(windows)]
+    {
+        let theme = store::lock(&app).settings.theme.clone();
+        if theme != theme_before {
+            crate::windows::tell_theme(&app, &theme);
+        }
+    }
     if protections_changed {
         tabs::apply_protections_all(&app);
     }

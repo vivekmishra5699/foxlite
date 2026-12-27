@@ -14,9 +14,15 @@ use crate::{menu, native, state, tabs};
 /// isolation, background tabs).
 #[cfg(any(target_os = "macos", windows))]
 mod agent;
+/// `FOXLITE_SELFTEST=devtools` on Windows: the tools beside the page.
+#[cfg(windows)]
+mod devtools;
 /// `FOXLITE_SELFTEST=layouts`: the four layouts, revealing tucked-away
 /// chrome, full screen, the customised toolbar.
 mod layouts;
+/// `FOXLITE_SELFTEST=motion`: tabs open, change and close without a flash.
+#[cfg(windows)]
+mod motion;
 /// `FOXLITE_SELFTEST=profiles`: two profiles kept apart, one deleted.
 mod profiles;
 /// `FOXLITE_SELFTEST=system`: links from other apps, shortcuts, translate,
@@ -1223,7 +1229,58 @@ const BASICS_STEPS: &[Step] = &[
         },
     },
     Step {
-        at_ms: 27500,
+        at_ms: 27000,
+        name: "⇧⌘A (Search Tabs)",
+        run: |app| menu::handle(app, "search-tabs"),
+    },
+    Step {
+        at_ms: 27600,
+        name: "every open tab is in the list; type a word none has",
+        run: |app| {
+            let tabs = fw(app).tabs.len();
+            chrome_eval_then(
+                app,
+                "[document.querySelectorAll('.suggest.show .sg-row').length, document.activeElement.id, document.querySelector('.sg-row.sel .sg-here') ? 'current' : ''].join()",
+                move |r| {
+                    let want = format!("{tabs},address,current");
+                    check("tab search lists every tab, from the current one", r.contains(&want), r);
+                },
+            );
+            chrome_eval(app, "(function(){var a=document.getElementById('address');a.value='zzqqx';a.dispatchEvent(new InputEvent('input',{inputType:'insertText',data:'x',bubbles:true}));})()");
+        },
+    },
+    Step {
+        at_ms: 28200,
+        name: "Esc leaves the tab search",
+        run: |app| {
+            chrome_eval_then(
+                app,
+                "document.querySelectorAll('.suggest.show .sg-row').length + document.querySelector('.sg-head').textContent",
+                |r| check("tab search says when no tab matches", r.contains("0No open tab"), r),
+            );
+            chrome_eval(app, "document.getElementById('address').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))");
+        },
+    },
+    Step {
+        at_ms: 28800,
+        name: "the page's address is back",
+        run: |app| {
+            let url = fw(app)
+                .active_tab()
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            chrome_eval_then(
+                app,
+                "document.getElementById('address').value + '|' + document.querySelectorAll('.suggest.show').length",
+                move |r| {
+                    let want = format!("{url}|0");
+                    check("Esc puts the address back", r.contains(&want), r);
+                },
+            );
+        },
+    },
+    Step {
+        at_ms: 29500,
         name: "quit",
         run: |app| {
             crate::dbg_log!("BASICS SELFTEST FINISHED");
@@ -1238,6 +1295,7 @@ const BASICS_STEPS: &[Step] = &[
 // through a dock-side change, a toolbar height change, a window resize and a
 // tab switch.
 
+#[cfg(not(windows))]
 /// Check the active tab's dock geometry (window coordinates, bottom-left).
 fn check_dock(app: &AppHandle, what: &str, expect_inspector: bool, expect_right: Option<bool>) {
     let Some(v) = active_view(app) else {
@@ -1283,6 +1341,7 @@ fn check_dock(app: &AppHandle, what: &str, expect_inspector: bool, expect_right:
     );
 }
 
+#[cfg(not(windows))]
 const DEVTOOLS_STEPS: &[Step] = &[
     Step {
         at_ms: 2500,
@@ -1391,7 +1450,7 @@ const DEVTOOLS_STEPS: &[Step] = &[
         name: "resize the window",
         run: |app| {
             if let Some(w) = app.get_window("main") {
-                let _ = w.set_size(tauri::LogicalSize::new(1000.0, 700.0));
+                crate::layout::set_inner_size(&w, 1000.0, 700.0);
             }
         },
     },
@@ -2281,7 +2340,7 @@ const FRAME_STEPS: &[Step] = &[
             };
             if std::env::var_os("FOXLITE_FRAME_SET").is_some() {
                 let _ = w.set_position(tauri::LogicalPosition::new(FRAME_WANT.0, FRAME_WANT.1));
-                let _ = w.set_size(tauri::LogicalSize::new(FRAME_WANT.2, FRAME_WANT.3));
+                crate::layout::set_inner_size(&w, FRAME_WANT.2, FRAME_WANT.3);
             } else {
                 let f = state::lock(app).win("main").and_then(|w| w.frame);
                 let ok = f.is_some_and(|f| {
@@ -2337,6 +2396,7 @@ enum Mode {
     Privacy,
     Webapp,
     Agent,
+    Motion,
     /// `FOXLITE_SELFTEST_STALL`: the hang watchdog.
     Stall,
 }
@@ -2357,6 +2417,7 @@ const MODES: &[(&str, Mode)] = &[
     ("privacy", Mode::Privacy),
     ("webapp", Mode::Webapp),
     ("agent", Mode::Agent),
+    ("motion", Mode::Motion),
 ];
 
 /// What the environment says about a run (read once, so `vet` is pure).
@@ -2555,9 +2616,11 @@ fn needs_fresh_start(mode: Mode) -> bool {
             | Mode::System
             | Mode::Layouts
             | Mode::Agent
+            | Mode::Motion
     )
 }
 
+#[cfg(not(windows))]
 fn only_on_a_mac() -> ! {
     eprintln!("[foxlite] selftest: SKIP — this is only on macOS");
     std::process::exit(3);
@@ -2606,11 +2669,28 @@ pub fn maybe_start(app: &AppHandle) {
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         Mode::Agent => only_on_a_mac(),
+        #[cfg(windows)]
+        Mode::Motion => {
+            motion::start(app);
+            return;
+        }
+        #[cfg(not(windows))]
+        Mode::Motion => {
+            eprintln!("[foxlite] selftest: SKIP — this is only on Windows");
+            std::process::exit(3);
+        }
+        #[cfg(windows)]
+        Mode::Devtools => {
+            devtools::start(app);
+            return;
+        }
         // (The inspector docked in the window; elsewhere it is a window.)
+        #[cfg(not(windows))]
         Mode::Devtools if !cfg!(target_os = "macos") => only_on_a_mac(),
         Mode::Lifecycle => STEPS,
         Mode::Ui => UI_STEPS,
         Mode::Basics => BASICS_STEPS,
+        #[cfg(not(windows))]
         Mode::Devtools => DEVTOOLS_STEPS,
         Mode::Daily => DAILY_STEPS,
         Mode::Frame => FRAME_STEPS,

@@ -27,6 +27,7 @@ asks whether to delete your data, too.
 
 | On a Mac | On Windows |
 | --- | --- |
+| Traffic lights at the start of the tab row | Minimise, maximise and close at its end |
 | Menu bar | Everything is in **☰** |
 | ⌘ shortcuts | Ctrl shortcuts; the list is in **Settings ▸ Keyboard shortcuts** |
 | Touch ID or the Mac's password | Windows Hello, or your Windows password |
@@ -37,10 +38,26 @@ asks whether to delete your data, too.
 | Sites installed as apps, in Applications | In the Start menu, under **Foxlite Apps** |
 | `foxlite` command in `/usr/local/bin` or `~/.local/bin` | On your Path, in `%LOCALAPPDATA%\Foxlite\bin` |
 | Safe Browsing | SmartScreen, which asks Microsoft about addresses and downloaded programs |
-| Docked Web Inspector | Edge's DevTools in a window of their own |
+| Pages see the Mac's light or dark look | Pages, their menus and scroll bars follow Foxlite's own theme |
+| Docked Web Inspector | Edge's DevTools, beside the page ([more](#developer-tools)) |
 
 When SmartScreen holds back a downloaded program because few people have it,
 Foxlite asks whether to keep or delete it.
+
+## Developer tools
+
+**F12**, **Ctrl+Shift+I** and **Inspect** in a page's menu open them at the right
+of the page; the same keys close them.
+
+- Drag the gap between page and tools to change their size. A double-click on it
+  brings back the usual one. Foxlite remembers what you chose.
+- The buttons above the tools move them below the page, put them in a window of
+  their own, or close them. In a narrow window they are always below.
+- They belong to their tab: another tab doesn't show them, and a tab that has
+  them open doesn't go to sleep.
+- While you type in them, new tab, close tab, next tab and the other tab and window
+  shortcuts are still the browser's. All others are the tools' own: Ctrl+F searches
+  in them, Ctrl+L clears their console.
 
 ## What isn't there yet
 
@@ -180,14 +197,15 @@ Foxlite's files. On Windows `FOXLITE_DATA_DIR` names it, in place of `HOME` and
 $env:FOXLITE_DATA_DIR = "$env:TEMP\fx"
 $env:FOXLITE_SELFTEST = "basics"   # or 1, ui, daily, tabs2, profiles, layouts,
                                    # system, coldlink, frame, privacy,
-                                   # webapp, agent
+                                   # webapp, agent, motion, devtools
 src-tauri\target\debug\foxlite.exe
 ```
 
 `webapp` also needs `FOXLITE_WEBAPP_ROOT`, a folder inside that one. `agent` needs
 a short folder name: the path of its socket may have 107 characters at most.
-`devtools` is Mac-only and ends with status 3. Debug builds only: a release build
-ignores these variables. Leave the window alone while a test runs: minimised, it
+`motion` films its own window while tabs open and close, and looks for flashes: it
+needs a screen, and nothing over the window. `devtools` checks the developer tools
+beside the page. Debug builds only: a release build ignores these variables. Leave the window alone while a test runs: minimised, it
 has no position to check.
 
 CI runs `ui` and the ones that need no other site, on Windows Server and on
@@ -209,6 +227,9 @@ shared. The main files:
 | `requests.rs`, `privacy.rs` | What pages may ask for, HTTPS-first, cookies |
 | `downloads.rs`, `closing.rs` | Downloads, and closing a tab that has one |
 | `panel.rs`, `pane.rs`, `split.rs`, `full_screen.rs` | Views Foxlite draws itself |
+| `frame.rs`, `corners.rs` | The window without a title bar, its round corners and the pages' |
+| `tools.rs`, `tool_keys.rs` | The developer tools beside the page, and the browser's shortcuts while you type in them |
+| `handover.rs` | A new page takes the place of the last one without a flash |
 | `keys.rs`, `menus.rs`, `dialogs.rs` | Shortcuts, menus and questions |
 | `secrets.rs` | The password key and the check that it is you |
 | `http_auth.rs`, `certificate.rs` | Sites that ask for a name and password over HTTP; a site's certificate |
@@ -218,6 +239,21 @@ shared. The main files:
 | `agent.rs`, `picture.rs`, `local_network.rs` | Agents' tabs: what they do, their pictures, what they can't reach |
 | `processes.rs`, `access.rs`, `command.rs` | Who connects, the folder of the socket, the `foxlite` command |
 | `incoming.rs`, `system.rs` | Links from other programs, the default browser, what Windows is set to |
+
+`src-tauri/windows/app.manifest` says that Foxlite is written for Windows 10 and
+11. Without it, Windows doesn't let one window lie half transparent in another, and
+the pages' round corners would be square.
+
+Windows 11 rounds windows by 8 pixels and has no setting for more. Foxlite's
+window has 14, like its pages: Windows is told that the window may be see-through,
+and Foxlite leaves its corners out. So whatever it paints there itself has to be
+opaque (`pane::cover`), or the desktop shows. The shadow is still Windows', for its
+own corners. The piece missing between those and ours is painted as well (`Shade` in
+`frame.rs`, measured on Windows 11 for dark and light, in front and behind). Maximised,
+snapped and on Windows 10 the window has square corners, as all others.
+
+WebView2 opens its developer tools only as a window of their own. `tools.rs` waits
+for that window and takes it into Foxlite's, without its title bar.
 
 Two rules for changes there:
 

@@ -386,6 +386,26 @@ unsafe fn read(
     found.pages.retain(|label, _| view(label).is_some());
 }
 
+/// Windows 11 or later (it rounds windows).
+pub fn windows_11() -> bool {
+    use windows::Win32::System::SystemInformation::{
+        VerSetConditionMask, VerifyVersionInfoW, OSVERSIONINFOEXW, VER_BUILDNUMBER,
+    };
+    thread_local! {
+        static IS: bool = unsafe {
+            const AT_LEAST: u8 = 3; // VER_GREATER_EQUAL
+            let mut want = OSVERSIONINFOEXW {
+                dwOSVersionInfoSize: size_of::<OSVERSIONINFOEXW>() as u32,
+                dwBuildNumber: 22000,
+                ..Default::default()
+            };
+            let how = VerSetConditionMask(0, VER_BUILDNUMBER, AT_LEAST);
+            VerifyVersionInfoW(&mut want, VER_BUILDNUMBER, how).is_ok()
+        };
+    }
+    IS.with(|is| *is)
+}
+
 /// Colour the title bar of `window` like the frame below it.
 pub fn paint_title_bar(window: HWND, (r, g, b): (u8, u8, u8), dark: bool) {
     use windows::Win32::Graphics::Dwm::{
@@ -443,36 +463,37 @@ fn work_area(window: HWND) -> Option<RECT> {
     .then_some(screen.rcWork)
 }
 
-pub fn is_minimised(window: &tauri::Window) -> bool {
-    window.hwnd().is_ok_and(|w| shown_as(w).0)
+/// Can something in `window` be given the keyboard? (Not while it is
+/// minimised, or a dialog of its own is in front of it.)
+pub fn takes_keyboard(window: &tauri::Window) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    window
+        .hwnd()
+        .is_ok_and(|w| !shown_as(w).0 && unsafe { IsWindowEnabled(w) }.as_bool())
 }
 
 /// The size inside of `window`, which is minimised, once it is back.
 pub fn size_when_back(window: HWND) -> Option<(u32, u32)> {
-    use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, GetWindowPlacement, GWL_EXSTYLE, GWL_STYLE, WINDOWPLACEMENT,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WPF_RESTORETOMAXIMIZED,
+        GetWindowPlacement, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     };
     let mut place = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
-    // What Windows draws around it: the rectangle grows by that.
-    let mut border = RECT::default();
-    unsafe {
-        GetWindowPlacement(window, &mut place).ok()?;
-        let style = WINDOW_STYLE(GetWindowLongW(window, GWL_STYLE) as u32);
-        let ex = WINDOW_EX_STYLE(GetWindowLongW(window, GWL_EXSTYLE) as u32);
-        AdjustWindowRectExForDpi(&mut border, style, false, ex, GetDpiForWindow(window)).ok()?;
-    }
+    unsafe { GetWindowPlacement(window, &mut place) }.ok()?;
+    let mut border = super::frame::borders(window);
+    let ours = super::frame::is_ours(window);
     let (w, h) = if place.flags.contains(WPF_RESTORETOMAXIMIZED) {
         // (Its other three borders are off the screen then.)
         let room = work_area(window)?;
-        let title = -border.top - border.bottom;
+        let title = if ours { 0 } else { -border.top - border.bottom };
         (room.right - room.left, room.bottom - room.top - title)
     } else {
         let at = place.rcNormalPosition;
+        if ours {
+            border.top = 0;
+        }
         (
             at.right - at.left - (border.right - border.left),
             at.bottom - at.top - (border.bottom - border.top),

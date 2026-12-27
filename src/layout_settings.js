@@ -10,6 +10,7 @@
 // Saved as `settings.toolbar` (toolbar.rs keeps it sane).
 
 import { icon } from "./icons.js";
+import { WINDOWS } from "./platform.js";
 import { DEFAULT_TOOLBAR, ITEM_ORDER, ITEMS, sanitizeToolbar } from "./toolbar.js";
 
 const LAYOUTS = [
@@ -19,24 +20,26 @@ const LAYOUTS = [
   { id: "zen", name: "Zen", desc: "Just the page; the rest on demand" },
 ];
 
-/// The miniature: a window with the lights, then the layout's shapes.
+/// The miniature: a window with its buttons (on Windows at the right), then
+/// the layout's shapes.
 function drawing(id) {
-  const dots = '<span class="lp-dots"><i></i><i></i><i></i></span>';
+  const buttons = `<span class="lp-dots${WINDOWS ? " win" : ""}"><i></i><i></i><i></i></span>`;
+  const [dots, right] = WINDOWS ? ["", buttons] : [buttons, ""];
   const tabs = '<span class="lp-tab on"></span><span class="lp-tab"></span><span class="lp-tab"></span>';
   const page = '<span class="lp-page"><span class="lp-line"></span><span class="lp-line short"></span></span>';
   switch (id) {
     case "compact":
-      return `<span class="lp-row">${dots}<span class="lp-addr narrow"></span>${tabs}</span>${page}`;
+      return `<span class="lp-row">${dots}<span class="lp-addr narrow"></span>${tabs}${right}</span>${page}`;
     case "sidebar":
       return (
         `<span class="lp-side">${dots}<span class="lp-addr"></span>` +
         '<span class="lp-tab on"></span><span class="lp-tab"></span><span class="lp-tab"></span><span class="lp-tab"></span></span>' +
-        page
+        (right ? `<span class="lp-beside">${right}${page}</span>` : page)
       );
     case "zen":
       return `<span class="lp-edge"></span>${page}`;
     default:
-      return `<span class="lp-row">${dots}${tabs}</span><span class="lp-row"><span class="lp-addr"></span></span>${page}`;
+      return `<span class="lp-row">${dots}${tabs}${right}</span><span class="lp-row"><span class="lp-addr"></span></span>${page}`;
   }
 }
 

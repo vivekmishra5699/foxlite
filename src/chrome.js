@@ -13,8 +13,9 @@ import { initAppMode } from "./appmode.js";
 import { icon, paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
 import { initLayouts } from "./layouts.js";
-import { fitPage, here } from "./platform.js";
+import { fitPage, here, WINDOWS } from "./platform.js";
 import { createProfileBadge } from "./profile_badge.js";
+import { arrange, stripMotion } from "./strip_motion.js";
 import { attachSuggest } from "./suggest.js";
 import { actionOf, createToolbar } from "./toolbar.js";
 import { engineName, hostOf, paintFavicon } from "./util.js";
@@ -48,8 +49,8 @@ let chromeData = { settings: null, bookmarks: [] };
 let findVisible = false;
 
 // Opaque ("reduce transparency") mode and the host OS are decided at launch
-// by the backend (`os-macos` keeps room for the traffic lights; other OSes
-// have a native title bar above us).
+// by the backend (`os-macos` keeps room for the traffic lights on the left,
+// `os-windows` for the window's buttons on the right).
 const launchParams = new URLSearchParams(location.search);
 if (launchParams.has("opaque")) document.body.classList.add("opaque");
 document.body.classList.add(`os-${launchParams.get("os") || "macos"}`);
@@ -59,6 +60,7 @@ for (const [param, prop] of [
   ["sidebar", "--sidebar-w"],
   ["rail", "--rail-w"],
   ["gap", "--gap"],
+  ["buttons", "--window-buttons"],
 ]) {
   const v = parseFloat(launchParams.get(param));
   if (v > 0) document.documentElement.style.setProperty(prop, `${v}px`);
@@ -216,22 +218,96 @@ const PAGE_META = {
 
 // What a tab's icon slot should show, as a cache key + renderer.
 function tabIconKey(tab) {
-  if (tab.discarded) return "sleep";
-  if (tab.loading) return "spin";
+  if (tab.discarded && !tab.favicon) return "sleep";
   if (tab.favicon) return "img:" + tab.favicon;
   if (tab.url) return "globe";
   if (tab.incognito) return "incognito";
   return PAGE_META[tab.page]?.icon || "home";
 }
 function paintTabIcon(el, key) {
-  el.className = key === "spin" ? "tab-spinner" : "tab-fav";
-  if (key === "spin") {
-    el.innerHTML = "";
-  } else if (key.startsWith("img:")) {
-    paintFavicon(el, key.slice(4));
-  } else {
-    el.innerHTML = ICONS[key] || ICONS.globe;
+  if (key.startsWith("img:")) paintFavicon(el, key.slice(4));
+  else el.innerHTML = ICONS[key] || ICONS.globe;
+}
+
+// A ring that is gone again after a blink, or a globe right before the site's
+// own icon, is only a flicker: both have to last this long to be shown.
+const ICON_WAITS = 120; // ms
+
+/// While its page loads a ring turns round the tab's icon, which stays. It is
+/// in the document only then: a turning thing costs memory in every tab.
+/// (Foxlite's own pages are there at once.)
+const RING = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="11"/><circle cx="12" cy="12" r="11"/></svg>';
+function setTabLoading(rec, on) {
+  if (rec.loading === on) return;
+  rec.loading = on;
+  rec.el.setAttribute("aria-busy", String(on));
+  clearTimeout(rec.ringTimer);
+  if (on) {
+    rec.ringTimer = setTimeout(() => {
+      rec.ring = document.createElement("span");
+      rec.ring.className = "tab-ring";
+      rec.ring.innerHTML = RING;
+      rec.fav.parentElement.append(rec.ring);
+    }, ICON_WAITS);
+    return;
   }
+  const ring = rec.ring;
+  rec.ring = null;
+  if (!ring) return;
+  ring.addEventListener("transitionend", () => ring.remove());
+  setTimeout(() => ring.remove(), 400); // (no transition: "reduce motion", or out of sight)
+  ring.classList.add("done");
+}
+
+// A site's icon that didn't come (the network was away) is asked for again.
+const ICON_AGAIN = [2000, 15000]; // ms
+function setTabIcon(rec, key, site) {
+  rec.site = site;
+  if (rec.iconKey === key) return;
+  rec.iconKey = key;
+  clearTimeout(rec.iconTimer);
+  if (rec.painted === key) return;
+  if (key.startsWith("img:")) {
+    loadTabIcon(rec, key, 0);
+  } else if (key === "globe") {
+    rec.iconTimer = setTimeout(showTabIcon, ICON_WAITS, rec, key);
+  } else {
+    showTabIcon(rec, key);
+  }
+}
+function showTabIcon(rec, key) {
+  if (rec.painted === key) return;
+  rec.painted = key;
+  rec.paintedFor = rec.site;
+  paintTabIcon(rec.fav, key);
+}
+
+/// The site's own picture. What the tab shows stays until it is there, so the
+/// place is never empty in between — but another site's icon not for long.
+function loadTabIcon(rec, key, tries) {
+  const img = new Image();
+  img.className = "site-icon"; // theme.css
+  img.alt = "";
+  const wanted = () => rec.iconKey === key;
+  const settle = () => {
+    clearTimeout(rec.iconTimer);
+    if (!rec.painted || rec.paintedFor !== rec.site) showTabIcon(rec, "globe");
+  };
+  rec.iconTimer = setTimeout(settle, 5 * ICON_WAITS);
+  img.addEventListener("load", () => {
+    if (!wanted()) return;
+    clearTimeout(rec.iconTimer);
+    rec.painted = key;
+    rec.paintedFor = rec.site;
+    rec.fav.replaceChildren(img);
+  });
+  img.addEventListener("error", () => {
+    if (!wanted()) return;
+    settle();
+    const again = ICON_AGAIN[tries];
+    if (again) rec.iconTimer = setTimeout(loadTabIcon, again, rec, key, tries + 1);
+  });
+  img.src = key.slice(4);
 }
 
 function tabLabel(tab) {
@@ -323,8 +399,11 @@ function createTabEl(id) {
   el.setAttribute("role", "tab");
   el.draggable = true;
   el.dataset.id = id;
+  const slot = document.createElement("span");
+  slot.className = "tab-fav";
   const fav = document.createElement("span");
-  fav.className = "tab-fav";
+  fav.className = "tab-icon";
+  slot.append(fav);
   const title = document.createElement("span");
   title.className = "tab-title";
   // Speaker: shown while the tab plays sound (or is muted); click mutes.
@@ -343,7 +422,7 @@ function createTabEl(id) {
   const badge = document.createElement("span");
   badge.className = "tab-agent";
   badge.innerHTML = ICONS.robot;
-  el.append(fav, badge, title, audio, pin, close);
+  el.append(slot, badge, title, audio, pin, close);
   return { el, fav, title, audio, badge, iconKey: "", audioKey: "" };
 }
 
@@ -518,7 +597,7 @@ function clearDropMarks() {
 }
 
 function updateTabEl(rec, tab, active) {
-  const { el, fav, title, audio } = rec;
+  const { el, title, audio } = rec;
   if (el.classList.contains("active") !== active || !el.hasAttribute("aria-selected")) {
     el.classList.toggle("active", active);
     el.setAttribute("aria-selected", String(active));
@@ -547,76 +626,14 @@ function updateTabEl(rec, tab, active) {
     el.dataset.tip = tip;
     el.title = tip;
   }
-  const key = tabIconKey(tab);
-  if (rec.iconKey !== key) {
-    rec.iconKey = key;
-    paintTabIcon(fav, key);
-  }
+  setTabIcon(rec, tabIconKey(tab), hostOf(tab.url));
+  setTabLoading(rec, !!tab.loading && !!tab.url);
 }
 
-// A tab opened after the first render grows in (styles.css `.tab.entering`);
-// the tabs a window starts with just appear. When tabs open, close or move,
-// the others glide to their new places (FLIP: transform only, through the
-// Web Animations API) and a closed tab leaves a fading ghost — a plain copy
-// outside #tabs (class `tab-ghost`, not `tab`), so the DOM, counts and sizes
-// are final at once. All of it is skipped with "reduce motion".
+// The tabs a window starts with just appear; after that the strip moves
+// (strip_motion.js).
 let tabsRendered = false;
-const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-const springEase = () =>
-  getComputedStyle(document.documentElement).getPropertyValue("--ease-spring").trim() || "ease-out";
-
-function tabRects() {
-  return new Map([...tabsEl.children].map((el) => [el, el.getBoundingClientRect()]));
-}
-
-function glideTabs(first, els) {
-  const easing = springEase();
-  for (const el of els) {
-    const a = first.get(el);
-    if (!a || !a.width) continue; // was folded away in a collapsed group
-    const b = el.getBoundingClientRect();
-    if (!b.width) continue; // folded away now
-    const dx = a.left - b.left;
-    const dy = a.top - b.top;
-    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
-    try {
-      el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], { duration: 260, easing });
-    } catch {}
-  }
-}
-
-function tabGhost(el, rect) {
-  if (!rect || !rect.width) return;
-  const bar = tabbar.getBoundingClientRect();
-  const ghost = el.cloneNode(true);
-  ghost.className = "tab-ghost" + (el.classList.contains("active") ? " active" : "");
-  ghost.removeAttribute("data-id");
-  ghost.removeAttribute("draggable");
-  ghost.setAttribute("aria-hidden", "true");
-  Object.assign(ghost.style, {
-    left: `${rect.left - bar.left}px`,
-    top: `${rect.top - bar.top}px`,
-    width: `${rect.width}px`,
-    height: `${rect.height}px`,
-  });
-  tabbar.appendChild(ghost);
-  const done = () => ghost.remove();
-  try {
-    ghost
-      .animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: "scale(0.9)" }], {
-        duration: 160,
-        easing: "cubic-bezier(0.55, 0.055, 0.675, 0.19)",
-      })
-      .finished.then(done, done);
-  } catch {
-    done();
-  }
-}
-/// Grow `el` in (a new tab or chip, a tab whose group opened).
-function enter(el) {
-  el.classList.add("entering");
-  el.addEventListener("animationend", () => el.classList.remove("entering"), { once: true });
-}
+const strip = stripMotion(tabsEl, tabbar);
 
 /// Split-view and group classes of tab `tab` at strip index `i`.
 function placeTabEl(rec, tab, i, ctx) {
@@ -668,17 +685,22 @@ function renderTabs() {
   const counts = new Map();
   for (const t of current.tabs) if (t.group != null) counts.set(t.group, (counts.get(t.group) || 0) + 1);
   // Something moved, opened, closed, folded or paired: remember where
-  // everything was, so it can glide to its new place (only then — never per
-  // state event). Measured before any class changes.
+  // everything was (only then — never per state event). Measured before any
+  // class changes.
   const sig = [
     current.tabs.map((t) => `${t.id}:${t.group ?? ""}`).join(),
     [...groups.values()].map((g) => `${g.id}${g.collapsed ? "c" : ""}`).join(),
     (current.splits || []).map((s) => `${s.left}|${s.right}`).join(),
   ].join("/");
-  const first = sig !== stripSig && tabsRendered && !reduceMotion.matches ? tabRects() : null;
+  const first = sig !== stripSig && tabsRendered ? strip.rects() : null;
   stripSig = sig;
-  const seen = new Set();
+  const growing = strip.growing();
+  const opened = [];
+  const alive = new Set(current.tabs.map((t) => t.id));
+  const closed = [...tabEls].filter(([id]) => !alive.has(id)).map(([, rec]) => rec.el);
+  if (closed.length) strip.hold(first, closed);
   const seenChips = new Set();
+  let folded = false;
   const order = [];
   current.tabs.forEach((tab, i) => {
     const g = tab.group != null ? groups.get(tab.group) : null;
@@ -688,7 +710,7 @@ function renderTabs() {
       if (!chip) {
         chip = createChipEl(g.id);
         chipEls.set(g.id, chip);
-        if (tabsRendered) enter(chip.el);
+        opened.push(chip.el);
       }
       updateChipEl(chip, g, counts.get(g.id) || 0);
       seenChips.add(g.id);
@@ -698,40 +720,39 @@ function renderTabs() {
     if (!rec) {
       rec = createTabEl(tab.id);
       tabEls.set(tab.id, rec);
-      if (tabsRendered) enter(rec.el);
-    } else if (rec.folded && !g?.collapsed && tabsRendered && !reduceMotion.matches) {
-      enter(rec.el); // its group opened
+      opened.push(rec.el);
+    } else if (rec.folded && !g?.collapsed) {
+      opened.push(rec.el); // its group opened
+    } else if (!rec.folded && g?.collapsed && first) {
+      strip.shrink(rec.el, first.get(rec.el), true);
+      folded = true;
     }
     rec.folded = !!g?.collapsed;
     updateTabEl(rec, tab, i === current.active);
     placeTabEl(rec, tab, i, ctx);
-    seen.add(tab.id);
     order.push(rec.el);
   });
-  // Only touch the DOM order when it actually changed (moving nodes keeps
-  // their <img> loaded, but avoiding it entirely is cheaper still).
-  const kids = tabsEl.children;
-  let same = kids.length === order.length;
-  for (let i = 0; same && i < order.length; i++) same = kids[i] === order[i];
   for (const [id, rec] of tabEls) {
-    if (!seen.has(id)) {
-      if (first) tabGhost(rec.el, first.get(rec.el));
-      rec.el.remove();
-      tabEls.delete(id);
-    }
+    if (alive.has(id)) continue;
+    strip.shrink(rec.el, first?.get(rec.el));
+    tabEls.delete(id);
   }
   for (const [gid, chip] of chipEls) {
-    if (!seenChips.has(gid)) {
-      chip.el.remove();
-      chipEls.delete(gid);
-    }
+    if (seenChips.has(gid)) continue;
+    strip.shrink(chip.el, first?.get(chip.el));
+    chipEls.delete(gid);
+    folded = true;
   }
-  if (!same) tabsEl.replaceChildren(...order);
-  if (first) glideTabs(first, order);
+  const same = arrange(tabsEl, order) && !closed.length;
+  const act = tabEls.get(activeTab()?.id);
+  if (first && opened.length) strip.grow(opened, growing);
+  // (A tab that is still opening and no longer in front gets less room.)
+  else if (growing.size && (closed.length || shownTab !== act)) strip.grow([], growing);
+  // (With one closed the neighbours move because the room between them does.)
+  if (first && !opened.length && !closed.length && !folded) strip.glide(first, order);
   // Keep the active tab in view when many are open: when the strip changed,
   // and when another tab came to the front (⌃⇥, ⌘9, "Switch to tab").
-  const act = tabEls.get(activeTab()?.id);
-  if (act && (!same || shownTab !== act)) act.el.scrollIntoView({ inline: "nearest", block: "nearest" });
+  if (act && (!same || shownTab !== act)) strip.show(act.el, same);
   shownTab = act;
   if (current.tabs.length) tabsRendered = true;
   // A name editor asked for before its chip existed (a group just made).
@@ -894,7 +915,7 @@ function renderAddressAndStar() {
     addressUrl = active.url;
     addressEdited = false;
   }
-  if (active && !addressFocused && !addressEdited) {
+  if (active && !addressFocused && !addressEdited && !suggest.inTabs()) {
     const url = active.url || "";
     if (addressEl.value !== url) addressEl.value = url;
   }
@@ -913,7 +934,7 @@ function renderAddressAndStar() {
   backEl.disabled = !active?.can_back;
   forwardEl.disabled = !active?.can_forward;
 
-  const loading = !!active?.loading;
+  const loading = !!active?.loading && !!active.url;
   setIcon(reloadEl, loading ? "x" : "reload");
   const reloadTip = loading ? tip("Stop", "stop") : tip("Reload", "reload");
   if (reloadEl.title !== reloadTip) reloadEl.title = reloadTip;
@@ -923,7 +944,8 @@ function renderAddressAndStar() {
 // ---- padlock, zoom, progress ------------------------------------------------------
 let siteKey = null;
 function renderSite(tab) {
-  const sec = tab?.security || "";
+  // While something else is typed, there is nothing to say about the page.
+  const sec = addressEdited || suggest.inTabs() ? "" : tab?.security || "";
   if (sec === siteKey) return;
   siteKey = sec;
   addressBox.classList.remove("secure", "mixed", "insecure");
@@ -1293,10 +1315,22 @@ function showToast(
   if (!brief) toastEl.appendChild(close);
   toastEl.title = text;
   toastEl.classList.add("show");
+  placeToast();
   placeZenToast();
   clearTimeout(toastTimer);
   toastTimer = setTimeout(hideToast, brief ? 1800 : long ? 20000 : 6000);
 }
+/// Over the end of the address field: the buttons beside it (the downloads!)
+/// stay in reach. (Where styles.css has no other place for it.)
+function placeToast() {
+  if (!toastEl.classList.contains("show")) return;
+  const r = addressBox.getBoundingClientRect();
+  const put = (name, px) => toastEl.style.setProperty(`--toast-${name}`, `${Math.round(px)}px`);
+  put("w", Math.max(240, Math.min(420, r.width)));
+  put("x", Math.max(r.left, r.right - toastEl.offsetWidth));
+  put("y", r.top + (r.height - toastEl.offsetHeight) / 2);
+}
+window.addEventListener("resize", placeToast);
 /// Zen with the chrome hidden: the notice gets a box of its own over the
 /// page, top centre (layout.rs) — the webview is only the frame's edge.
 /// (Also when a reveal ends while a notice is still up: the backend gave
@@ -1343,7 +1377,7 @@ function renderSwitcher(view) {
   const groups = new Map((current.groups || []).map((g) => [g.id, g]));
   const favOf = (tab) => {
     const fav = document.createElement("span");
-    paintTabIcon(fav, tabIconKey(tab).replace(/^spin$/, "globe"));
+    paintTabIcon(fav, tabIconKey(tab));
     fav.className = "sw-fav";
     return fav;
   };
@@ -1396,7 +1430,42 @@ switcherEl.addEventListener("mousedown", (e) => {
 });
 
 // ---- events ------------------------------------------------------------------
-/// ⌘L / ⇧⌘A. In the rail the field is hidden until the sidebar is out, so
+/// ⇧⌘A, and the button at the end of a full strip.
+function searchTabs() {
+  layouts.whenShown(() => {
+    suggest.showTabs();
+    renderSite(activeTab());
+    paintRest();
+  });
+}
+
+/// The rows of the tab search: this window's tabs in the strip's order, then
+/// those of other windows that match what is typed.
+async function openTabRows(text) {
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+  const own = current.tabs.map((tab) => {
+    const g = tab.group != null && current.groups?.find((g) => g.id === tab.group);
+    return {
+      kind: "tab",
+      tab: tab.id,
+      title: tabLabel(tab),
+      url: tab.url,
+      favicon: tab.favicon,
+      glyph: ICONS[tab.url ? "globe" : tab.incognito ? "incognito" : PAGE_META[tab.page]?.icon || "home"],
+      group: g && g.name ? [g.name, g.color] : null,
+      current: tab.id === activeTab()?.id,
+    };
+  }).filter((r) => {
+    const all = `${r.title} ${r.url} ${r.group?.[0] || ""}`.toLowerCase();
+    return words.every((w) => all.includes(w));
+  });
+  if (!words.length) return own;
+  const found = await invoke("suggestions", { query: text, limit: 8 }).catch(() => []);
+  const here = new Set(current.tabs.map((t) => t.id));
+  return own.concat(found.filter((r) => r.kind === "tab" && !here.has(r.tab)));
+}
+
+/// ⌘L. In the rail the field is hidden until the sidebar is out, so
 /// the focus waits for that (the backend has started the reveal).
 function focusAddress() {
   layouts.whenShown(() => {
@@ -1411,6 +1480,7 @@ async function init() {
       const before = activeTab()?.id;
       current = event.payload;
       renderTabs();
+      suggest.refreshTabs();
       renderAddressAndStar();
       profileBadge.render(current.profile || null);
       toolbar.setState({ split: !!pairOf(activeTab()?.id) });
@@ -1448,7 +1518,8 @@ async function init() {
       if (event.payload === "find") toggleFind(true);
       else if (event.payload === "find-next") findAgain(true);
       else if (event.payload === "find-previous") findAgain(false);
-      else if (event.payload === "focus-address" || event.payload === "search-tabs") focusAddress();
+      else if (event.payload === "focus-address") focusAddress();
+      else if (event.payload === "search-tabs") searchTabs();
       else if (event.payload === "downloads") toggleDownloads();
     }),
     listen("switcher", (event) => renderSwitcher(event.payload)),
@@ -1507,6 +1578,14 @@ init();
 
 // ---- toolbar wiring ----------------------------------------------------------
 document.getElementById("newtab").addEventListener("click", () => invoke("new_tab"));
+const allTabsEl = document.getElementById("alltabs");
+allTabsEl.addEventListener("mousedown", (e) => e.preventDefault()); // (an open list stays, for the click to close it)
+allTabsEl.addEventListener("click", () => {
+  if (!suggest.inTabs()) return searchTabs();
+  suggest.hide();
+  addressEl.blur();
+  invoke("focus_page");
+});
 backEl.addEventListener("click", () => invoke("go_back"));
 forwardEl.addEventListener("click", () => invoke("go_forward"));
 // Right-click them, or press and hold: the pages they go to (reopen.rs).
@@ -1611,6 +1690,9 @@ const suggest = attachSuggest(addressEl, {
   // Hang from the whole field so rows line up with its padlock and text.
   anchor: addressBox,
   engine: () => engineName(chromeData.settings?.search_engine),
+  openTabs: openTabRows,
+  onCloseTab: (id) => invoke("close_tab", { id }),
+  onTabsEnd: () => renderAddressAndStar(),
   onNavigate: (text, { newTab, typed = false } = {}) => {
     addressEdited = false;
     // The backend hands keyboard focus to the page (or the new tab).
@@ -1631,7 +1713,7 @@ const suggest = attachSuggest(addressEl, {
     invoke(
       "set_chrome_overlay",
       rect
-        ? { width: Math.ceil(rect.right + 16), height: Math.ceil(rect.bottom + 16) }
+        ? { width: Math.ceil(rect.right + 16), height: Math.ceil(rect.bottom + 32) } // (its shadow)
         : { width: 0, height: 0 }
     );
     if (!rect) layouts.reconsider();
@@ -1665,7 +1747,8 @@ addressEl.addEventListener("blur", () => {
   paintRest();
 });
 addressEl.addEventListener("input", () => {
-  addressEdited = true;
+  addressEdited = !suggest.inTabs();
+  renderSite(activeTab());
 });
 
 // ---- right-click menus (native) -----------------------------------------------
@@ -1694,7 +1777,23 @@ document.addEventListener("contextmenu", (e) => {
   }
   const id = tabIdOf(e.target);
   if (id !== null) popMenu("show_tab_menu", { id, x: e.clientX, y: e.clientY });
+  else if (WINDOWS && e.target.hasAttribute?.("data-tauri-drag-region")) invoke("show_window_menu");
 });
+
+// Windows: the window's top edge is inside it, under this page. (The other
+// edges are outside; the row's right end has its own, win/frame.rs.)
+if (WINDOWS) {
+  const edge = document.createElement("div");
+  edge.id = "top-edge";
+  edge.setAttribute("aria-hidden", "true");
+  edge.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const value = e.clientX < 12 ? "NorthWest" : "North";
+    invoke("plugin:window|start_resize_dragging", { value });
+  });
+  document.body.append(edge);
+}
 
 // Clicking a toolbar button or an empty bit of the strip makes the chrome
 // webview the key view, which used to leave the keyboard there — space no
@@ -1704,7 +1803,7 @@ document.addEventListener(
   "click",
   (e) => {
     const t = e.target;
-    if (t instanceof HTMLInputElement || t.closest?.("#findbar, .suggest, #dl-panel, #dl")) return;
+    if (t instanceof HTMLInputElement || t.closest?.("#findbar, .suggest, #dl-panel, #dl, #alltabs")) return;
     invoke("focus_page");
   },
   true

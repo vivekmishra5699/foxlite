@@ -12,7 +12,9 @@ Everything Foxlite does, in detail. The short version is in the
   **Pinned tabs** (icon-only, kept with the session); a speaker on tabs
   playing sound — click to **mute**. Right-click a tab for Reload /
   Duplicate / Pin / Mute / Copy Link / Move to New Window / Close Others /
-  Close to the Right. **Search open tabs** (⇧⌘A) right in the address bar.
+  Close to the Right. In a full row tabs shrink to their icons; when even
+  those don't fit, a **⌄** appears after them. It lists every open tab, as
+  does ⇧⌘A: type to **search open tabs**, ↵ goes to one, × closes one.
 - **Split view** (⌃⌘S) — two tabs side by side in one window: drag the
   divider (double-click for 50/50), swap sides; the focused pane has the
   address bar, find and the shortcuts, and a click in the other pane
@@ -20,9 +22,9 @@ Everything Foxlite does, in detail. The short version is in the
   pair moves and groups as one and is one card in the ⌃⇥ switcher; closing
   a pane leaves the other as a normal tab.
 - **Tab groups** — named runs of tabs in one of eight colours, behind a
-  chip: click it to collapse the group, drag it to move the whole group
-  (out of the window for a window of its own); sections in the sidebar.
-  Saved with the session.
+  chip and with a line in that colour under all of them: click the chip to
+  collapse the group, drag it to move the whole group (out of the window
+  for a window of its own); sections in the sidebar. Saved with the session.
 - **Windows** — ⌘N; drag a tab out of the strip for a window of its own, or
   onto another window's strip to move it there (the page keeps running).
   Every window reopens where it was, at its size; with "restore tabs on
@@ -117,8 +119,9 @@ Everything Foxlite does, in detail. The short version is in the
 - **When a page doesn't open** — a page of Foxlite's says why (no such server,
   offline, no answer in time, a bad certificate…), with **Try Again**; the
   address stays in the bar, and once you are online again it loads by itself.
-  A page that keeps crashing gets one too. The spinner and Stop are there from
-  ↵ on, before the site answers.
+  A page that keeps crashing gets one too. The ring that turns
+  round the tab's icon while it loads, and Stop, are there from ↵ on, before
+  the site answers.
 - **Zoom per site** — ⌘+/⌘− is remembered for the site and applies to all
   its tabs; the address bar shows the level, click to reset. A private
   tab's zoom applies to private tabs only and is forgotten when you quit.
@@ -208,6 +211,8 @@ Everything Foxlite does, in detail. The short version is in the
 - **Appearance** — light / dark / system, seven colour themes (each with a
   light and a dark version), accent colour, frosted-glass window (or
   "reduce transparency" for an opaque frame). Geist type, Phosphor icons.
+  Sites' icons are round everywhere; an all-black one is drawn in light grey
+  in the dark theme, where it couldn't be seen.
 - **Keyboard shortcuts** — every menu shortcut can be changed or removed in
   Settings ▸ Keyboard shortcuts (combinations macOS needs are refused).
 - **Default browser** — Settings ▸ General ▸ Make default (macOS asks to
@@ -218,7 +223,8 @@ Everything Foxlite does, in detail. The short version is in the
   private tabs are open); ☰ and Settings ▸ General offer the download. Can be
   turned off.
 - **Developer** — Web Inspector (⌥⌘I) — docked inside the page area (bottom,
-  left or right) or in its own window, never on Foxlite's own pages — View
+  left or right) or in its own window, never on Foxlite's own pages (on
+  Windows Edge's DevTools, F12, beside or below the page) — View
   Source (⌥⌘U), reload ignoring cache, custom User-Agent, clear site data.
 - **Agents & automation** — AI agents (Claude Code, Codex, any MCP client)
   and shell scripts can drive Foxlite in tabs of their own: read pages as

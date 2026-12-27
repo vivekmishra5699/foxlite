@@ -84,7 +84,8 @@ FOXLITE_SELFTEST=1  target/debug/foxlite   # tab lifecycle on real sites, blocke
 FOXLITE_SELFTEST=ui target/debug/foxlite   # ⌃⇥ switcher, address dropdown + overlay, vertical tabs
 FOXLITE_SELFTEST=basics target/debug/foxlite  # keyboard focus, paste, JS dialogs, ⌘/middle-click,
                                               # pop-ups, tab menu actions (logs CHECK … OK/FAIL)
-FOXLITE_SELFTEST=devtools target/debug/foxlite  # docked Web Inspector geometry
+FOXLITE_SELFTEST=devtools target/debug/foxlite  # docked Web Inspector geometry (on Windows the
+                                                # developer tools beside the page)
 FOXLITE_SELFTEST=daily target/debug/foxlite     # windows, padlock, zoom, find, pin/mute,
                                                 # leave-page, downloads, permissions,
                                                 # bookmarks, import, history
@@ -106,6 +107,8 @@ FOXLITE_SELFTEST=coldlink …                     # a debug .app opened by `open
 FOXLITE_SELFTEST=webapp FOXLITE_WEBAPP_ROOT=<scratch>/apps …  # install / open / uninstall;
                                                 # then run again with FOXLITE_WEBAPP_CONFIG=
                                                 # $HOME/foxlite-webapp-selftest.json (app mode)
+FOXLITE_SELFTEST=motion …                       # Windows: films tabs opening and closing,
+                                                # fails on a flash (needs a screen)
 FOXLITE_SELFTEST=agent target/debug/foxlite     # agent control: socket, approval, every
                                                 # tool on a local test page, isolation
 FOXLITE_SELFTEST_STALL=1 target/debug/foxlite   # hang watchdog: expect a hang-*.txt
@@ -185,7 +188,11 @@ broke, or would have. Please keep them.
   (`_inspectorAttachmentView`, `native::install_inspector_dock`), never in
   the window's content view — WebKit docks into the attachment view's
   superview, which would otherwise be the whole window. Layout moves and
-  hides the container with its tab.
+  hides the container with its tab. On Windows the tools are a window of
+  WebView2's that Foxlite takes in (`win/tools.rs`); they get their room from
+  the page's in `layout.rs`. Shortcuts are taken from Windows only while the
+  keyboard is in them (`win/tool_keys.rs`), never longer: they would be gone
+  for every other program.
 - One window ≠ one app: anything for "the current window" goes through
   `state.focused` (menus) or the caller's webview (`windows::focus_from` in
   commands); events go to that window's chrome with `emit_to`, and
@@ -339,8 +346,9 @@ broke, or would have. Please keep them.
   way (`webapp/bundle.rs`).
 - Foxlite's own pages can't be inspected in release builds, not even with an
   inspector that was open on the page before: `native::decide_policy` closes
-  it and switches it off before one loads, `native::allow_inspector` switches
-  it on again once a site's page is there.
+  it and switches it off before one loads (on Windows `nav.rs` does, through
+  `own_page_comes`), `native::allow_inspector` switches it on again once a
+  site's page is there.
 - The Keychain is touched only when there is something to read or save, and
   never on the main thread (macOS may ask the owner first). The vault file is
   written whole and swapped in; a file that can't be read is kept, never

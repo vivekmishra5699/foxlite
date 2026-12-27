@@ -11,7 +11,8 @@
 //   tucked      zen or the rail: the chrome stays out of the way until revealed
 //   revealed    the backend has grown the webview over the page for it
 //   shown       …and its content has slid / faded in (the CSS transition)
-//   fullscreen  native full screen: no traffic lights, so no inset for them
+//   fullscreen  native full screen: no room for the window's own buttons
+//   maximized   (Windows) no edge to resize by; the tabs reach the screen's
 //
 // Revealing: the pointer rests on zen's edge strip or on the rail; ⌘L / ⌘F /
 // ⇧⌘A / ⌘T reveal from the backend (`chrome-window`). The chrome tucks
@@ -90,6 +91,7 @@ export function initLayouts({ invoke, holds, onShape }) {
   /// The window's state (`chrome-window`): full screen, revealed.
   function applyWindow(w) {
     body.classList.toggle("fullscreen", !!w.fullscreen);
+    body.classList.toggle("maximized", !!w.maximized);
     const was = revealed();
     body.classList.toggle("revealed", !!w.reveal);
     if (w.reveal && !was) {

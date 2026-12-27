@@ -9,8 +9,9 @@
      and the other half is plain glass (.shown) — the same two steps a tab
      has between resting and selected.
    - A group is a small chip in its colour (name, or just a dot) followed by
-     its tabs, underlined in that colour (in the sidebar: a header row and a
-     rail down the left). Collapsed, only the chip shows, with a count.
+     its tabs, with one line in that colour under all of it (in the sidebar:
+     a header row and a rail down the left). Collapsed, only the chip shows,
+     with a count.
    Colours are the --group-* tokens (theme.css), picked by data-g. */
 
 [data-g="blue"] {
@@ -38,17 +39,34 @@
   --g: var(--group-grey);
 }
 
-/* Room for the group line under the tabs: #tabs clips at its padding edge,
+/* (On a Mac. Windows has more: styles.css.)
+   Room for the group line under the tabs: #tabs clips at its padding edge,
    so it reaches 2px further down without moving anything. */
-#tabs {
+body:not(.os-windows) #tabs {
   padding-block: var(--space-05);
   margin-block: calc(-1 * var(--space-05));
+}
+
+/* The group line: how thick, how far below the tabs, and how far in from the
+   round ends of the chip and the last tab it begins and ends. */
+#tabs {
+  --chip-h: var(--h-sm);
+  --line: 2px;
+  --line-gap: 0px;
+  --line-in: var(--space-25);
+}
+/* (layout::COMPACT_LINE has room for gap and line.) */
+body.os-windows #tabs {
+  --chip-h: var(--tab-h);
+  --line: 2.5px;
+  --line-gap: 2px;
+  --line-in: var(--space-3);
 }
 
 /* ---- split pairs ---- */
 .tab.split-l,
 .tab.split-r {
-  flex-basis: 180px;
+  flex-basis: var(--tab-w-split);
 }
 .tab.split-l {
   border-top-right-radius: var(--radius-xs);
@@ -80,14 +98,15 @@
   align-items: center;
   gap: var(--space-1);
   max-width: 168px;
-  height: var(--h-sm);
-  padding: 0 var(--space-25);
-  border-radius: var(--radius-pill);
+  height: var(--chip-h);
+  /* (Its name begins where the line does.) */
+  padding: 0 var(--line-in);
+  border-radius: var(--radius-ctl);
   background: color-mix(in srgb, var(--g) 20%, transparent);
   color: var(--g);
   font-size: var(--text-sm);
   font-weight: var(--weight-strong);
-  line-height: var(--h-sm);
+  line-height: var(--chip-h);
   white-space: nowrap;
   cursor: default;
   transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out),
@@ -101,9 +120,6 @@
 }
 .gchip:active {
   transform: scale(0.96);
-}
-.gchip.entering {
-  animation: tab-in var(--dur-slow) var(--ease-spring);
 }
 .gchip.dragging {
   opacity: 0.35;
@@ -127,7 +143,7 @@
   min-width: var(--space-4);
   height: var(--space-4);
   padding: 0 var(--space-1);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-in);
   background: color-mix(in srgb, var(--g) 24%, transparent);
   font-size: var(--text-xs);
   font-weight: var(--weight-strong);
@@ -140,7 +156,7 @@
 }
 /* No name: the chip is a dot in a circle. */
 .gchip.unnamed {
-  padding: 0 var(--space-2);
+  padding: 0 calc((var(--chip-h) - 8px) / 2);
 }
 .gchip.unnamed .gchip-dot {
   display: block;
@@ -153,10 +169,10 @@
   display: block;
 }
 .gchip.collapsed {
-  padding-right: var(--space-1);
+  padding-right: calc((var(--chip-h) - var(--space-4)) / 2);
 }
 .gchip.unnamed.collapsed {
-  padding-left: var(--space-2);
+  padding-left: calc((var(--chip-h) - 8px) / 2);
 }
 /* Naming it, right in the chip. */
 .gchip.editing {
@@ -199,37 +215,65 @@
 .tab.folded {
   display: none;
 }
-/* The group's line: from the chip's middle, under every tab, to the last
-   one's cap — bridging the gaps so it reads as one stroke. */
-.gchip:not(.collapsed)::after,
-.tab.grouped::after {
+/* The group's line: one stroke under the chip and all its tabs. Everyone
+   draws the part below it and the gaps on both sides, a pixel into the next
+   one's, so there is no seam. The first and the last part end within the
+   round ends above them. */
+#tabs {
+  --line-out: calc(-1px - var(--space-1));
+}
+.gchip::after,
+.tab.grouped::after,
+.tab-ghost.grouped::after {
   content: "";
   position: absolute;
-  bottom: calc(-1 * var(--space-05));
-  height: 2px;
+  left: var(--line-out);
+  right: var(--line-out);
+  bottom: calc(-1 * (var(--line-gap) + var(--line)));
+  height: var(--line);
   background: var(--g);
   pointer-events: none;
 }
-.gchip:not(.collapsed)::after {
-  left: 50%;
-  right: calc(-1 * var(--space-1));
-  bottom: calc((var(--h-md) - var(--h-sm)) / -2 - var(--space-05));
-  border-radius: 1px 0 0 1px;
+.gchip::after {
+  left: var(--line-in);
+  /* (On a Mac it is less high than the tabs, and in the middle.) */
+  bottom: calc((var(--chip-h) - var(--tab-h)) / 2 - var(--line-gap) - var(--line));
+  border-radius: calc(var(--line) / 2) 0 0 calc(var(--line) / 2);
 }
-.tab.grouped::after {
-  left: calc(-1 * var(--space-05));
-  right: calc(-1 * var(--space-05));
+.tab.grouped.g-last::after,
+.tab-ghost.grouped.g-last::after {
+  right: var(--line-in);
+  border-radius: 0 calc(var(--line) / 2) calc(var(--line) / 2) 0;
 }
-.tab.grouped.split-r::after {
-  left: calc(-1 * var(--space-05) - 2px);
+/* Its tabs were folded into the chip. */
+.gchip.collapsed::after {
+  right: calc(100% - var(--line-in));
 }
+/* What closes or folds takes its part along: only then the end draws in. */
+.gchip.collapsed::after,
 .tab.grouped.g-last::after {
-  right: var(--space-25);
-  border-radius: 0 1px 1px 0;
+  transition: right var(--dur-fast) var(--ease-out) var(--dur-move);
 }
-/* Breathing room after a group. */
+/* While a tab grows or closes, what it is made of is cut off at its edges
+   (styles.css), but not its part of the line. */
+body:not(.vertical) .tab.entering.grouped,
+body:not(.vertical) .gchip.entering:not(.collapsed),
+body:not(.vertical) .tab-ghost.grouped {
+  overflow: visible;
+  clip-path: polygon(
+    0 -8px,
+    100% -8px,
+    100% 100%,
+    calc(100% - var(--line-out)) 100%,
+    calc(100% - var(--line-out)) calc(100% + 8px),
+    var(--line-out) calc(100% + 8px),
+    var(--line-out) 100%,
+    0 100%
+  );
+}
+/* As much room after a group as before it. */
 .tab.g-last + .tab:not(.grouped) {
-  margin-left: var(--space-2);
+  margin-left: var(--space-1);
 }
 
 /* ---- the sidebar: pairs share a row, groups are sections ----
@@ -266,7 +310,7 @@ body.vertical .gchip {
   flex: 0 0 100%;
   max-width: none;
   height: var(--h-md);
-  margin: 0;
+  margin: 0 0 var(--space-05);
   /* The dot on the favicons' column (16px in). */
   padding: 0 var(--space-15) 0 calc(var(--row-pad-x) + var(--space-1));
   gap: var(--space-2);

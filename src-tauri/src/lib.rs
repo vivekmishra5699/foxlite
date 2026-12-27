@@ -175,6 +175,7 @@ pub fn run() {
             commands::navigate,
             commands::focus_page,
             commands::show_tab_menu,
+            commands::show_window_menu,
             commands::show_address_menu,
             commands::paste_and_go,
             commands::new_window,
@@ -456,6 +457,8 @@ fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionWindow>, wind
     // "system" resolved against macOS's appearance now; the chrome reports
     // later flips (`windows::set_frame_dark`).
     let dark = windows::theme_dark(&store.settings.theme);
+    #[cfg(windows)]
+    windows::tell_theme(handle, &store.settings.theme);
     {
         let prefs = layout::Prefs::of(&store.settings);
         let mut state = handle

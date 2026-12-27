@@ -762,7 +762,7 @@ pub const APP_STEPS: &[Step] = &[
             let label = fw(app).label;
             if let Some(w) = app.get_window(&label) {
                 let _ = w.set_position(tauri::LogicalPosition::new(140.0, 120.0));
-                let _ = w.set_size(tauri::LogicalSize::new(980.0, 700.0));
+                crate::layout::set_inner_size(&w, 980.0, 700.0);
             }
             // The page's own script clicking a link to another site (no user
             // gesture: > 1 s after this eval, past WebKit's forwarding) must

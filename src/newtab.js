@@ -6,6 +6,7 @@ import { applyAppearance } from "./appearance.js";
 import { homeSites } from "./home_sites.js";
 import { paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
+import { WINDOWS } from "./platform.js";
 import { attachSuggest } from "./suggest.js";
 import { setHour24, timeFormat } from "./timefmt.js";
 import { engineName, PRESETS, wallpaperSrc } from "./util.js";
@@ -38,6 +39,7 @@ const SCRIM = {
 };
 const SCRIM_PICTURE = [0.54, 0.54];
 
+/// Settles once the wallpaper can be painted (a picture has to be read first).
 function applyWallpaper(wp) {
   // Applied to <body> itself (a separate negative-z layer would hide behind the
   // body's own background).
@@ -48,12 +50,15 @@ function applyWallpaper(wp) {
   b.style.setProperty("--scrim-low", low);
   if (preset) {
     b.style.background = PRESETS[wp?.value] || PRESETS.aurora;
-  } else {
-    b.style.background = "var(--bg-sink)";
-    b.style.backgroundImage = `url("${wallpaperSrc(wp)}")`;
-    b.style.backgroundSize = "cover";
-    b.style.backgroundPosition = "center";
+    return Promise.resolve();
   }
+  const picture = new Image();
+  picture.src = wallpaperSrc(wp);
+  b.style.background = "var(--bg-sink)";
+  b.style.backgroundImage = `url("${picture.src}")`;
+  b.style.backgroundSize = "cover";
+  b.style.backgroundPosition = "center";
+  return picture.decode().catch(() => {});
 }
 
 let engine = "";
@@ -64,10 +69,11 @@ async function loadData() {
   // settings.
   const s = await invoke("get_settings");
   applyAppearance(s);
-  applyWallpaper(s.wallpaper);
+  const papered = applyWallpaper(s.wallpaper);
   engine = engineName(s.search_engine);
   qEl.placeholder = `Search with ${engine} or enter an address`;
   qEl.setAttribute("aria-label", qEl.placeholder);
+  await papered;
 }
 
 const clockEl = document.getElementById("clock");
@@ -121,7 +127,7 @@ document.getElementById("search").addEventListener("submit", (e) => {
 listen("settings-changed", loadData);
 
 tickClock();
-loadData();
+const dressed = loadData();
 
 /// What `home_sites` says beside the tiles: this Mac's clock.
 function takeAnswer(answer) {
@@ -131,7 +137,9 @@ function takeAnswer(answer) {
 }
 
 // The site tiles, after everything else. Private tabs have none.
-if (incognito) invoke("home_sites").then(takeAnswer, () => {});
+let tiled = () => {};
+const tiles = new Promise((resolve) => (tiled = resolve));
+if (incognito) invoke("home_sites").then(takeAnswer, () => {}).finally(tiled);
 else {
   homeSites(document.getElementById("sites"), qEl, (answer) => {
     takeAnswer(answer);
@@ -142,5 +150,15 @@ else {
       // Then the next page is laid out as this one was.
     }
     hadTiles = has;
+    const icons = [...document.querySelectorAll("#sites img")].map((img) => img.decode());
+    Promise.allSettled(icons).then(tiled);
   });
 }
+// Windows: the page before stays on the screen until this one is complete
+// (win/handover.rs), so all of it is there at once. What takes longer than
+// these moments comes after the rest; tiles fade in then (home.css).
+const within = (ms, what) => Promise.race([what.then(() => true), new Promise((r) => setTimeout(r, ms, false))]);
+window.foxliteReady = Promise.all([
+  within(350, dressed.catch(() => {})),
+  within(150, tiles).then((inTime) => document.documentElement.classList.toggle("whole", WINDOWS && inTime)),
+]);
