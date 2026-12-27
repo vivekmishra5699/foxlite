@@ -171,6 +171,7 @@ fn fill(
         };
         let agent = v.label.starts_with(crate::state::AGENT_LABEL_PREFIX);
         let ours = crate::own_pages::shown(&v.label).is_some();
+        super::tools::menu_opens(v);
         let (Some(hk), false, false) = (native::hooks(), agent, ours) else {
             return Ok(());
         };

@@ -23,7 +23,7 @@
   margin: 0 var(--space-1);
   padding: 0 var(--space-25) 0 var(--space-2);
   border: 0;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-ctl);
   background: color-mix(in srgb, var(--g) 16%, transparent);
   color: var(--text);
   font-size: var(--text-sm);

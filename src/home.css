@@ -149,6 +149,10 @@ form {
   mask-image: linear-gradient(transparent, #000 var(--space-2), #000 calc(100% - var(--space-8)), transparent);
   animation: fx-fade var(--dur-slow) var(--ease-out);
 }
+/* They came with the rest of the page (newtab.js). */
+.whole #sites {
+  animation: none;
+}
 #sites::-webkit-scrollbar {
   display: none;
 }

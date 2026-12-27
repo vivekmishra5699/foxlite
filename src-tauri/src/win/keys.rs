@@ -97,7 +97,7 @@ fn own_key(msg: &mut MSG) {
 pub fn window_in_front(top: HWND) {
     // Without that: the web view that was clicked has it.
     later(move || {
-        if unsafe { GetFocus() } != top {
+        if unsafe { GetFocus() } != top || super::tools::take_keyboard_back(top) {
             return;
         }
         let last = LAST.with(|l| l.borrow().get(&(top.0 as isize)).cloned());
@@ -257,6 +257,11 @@ fn pressed(label: &str, key: u16, repeated: bool) -> bool {
     act(label, key, mac_key(key), modifiers(), repeated)
 }
 
+/// A key that `tool_keys` caught in the developer tools.
+pub(super) fn from_tools(key: u16, flags: usize) {
+    act("", key, mac_key(key), flags, false);
+}
+
 /// Self-tests: a key as `shortcuts` knows it (a Mac's code and flags).
 #[cfg(debug_assertions)]
 pub fn simulate(down: bool, code: u16, flags: usize) {
@@ -352,8 +357,12 @@ const REPEATS: &[&str] = &[
     "find-previous",
 ];
 
+pub(super) fn repeats(id: &str) -> bool {
+    REPEATS.contains(&id)
+}
+
 fn run(id: &'static str, repeated: bool) {
-    if repeated && !REPEATS.contains(&id) {
+    if repeated && !repeats(id) {
         return;
     }
     later(move || {
@@ -405,6 +414,11 @@ fn extra(label: &str, key: u16, flags: usize, repeated: bool) -> bool {
     };
     run(id, repeated);
     true
+}
+
+/// The other way round of `mac_key`.
+pub(super) fn from_mac(code: u16) -> Option<u16> {
+    (1..=0xfe).find(|key| mac_key(*key) == Some(code))
 }
 
 /// `shortcuts` names keys by where they are on a Mac's keyboard; here is

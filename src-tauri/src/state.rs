@@ -242,10 +242,10 @@ pub struct Group {
     pub collapsed: bool,
 }
 
-/// Default on-screen chrome height (tab bar 32 + toolbar 40, `--tabbar-h` +
+/// Default on-screen chrome height (tab bar + toolbar, `--tabbar-h` +
 /// `--toolbar-h` in styles.css). The chrome UI measures its real height and
 /// reports it via `set_chrome_height`.
-pub const DEFAULT_CHROME_HEIGHT: f64 = 72.0;
+pub const DEFAULT_CHROME_HEIGHT: f64 = crate::layout::TAB_ROW + crate::layout::TOOLBAR;
 
 /// How many closed tabs to remember for reopening, per profile.
 const CLOSED_CAP: usize = 20;
@@ -305,8 +305,10 @@ pub struct WinState {
     /// An installed web app's window (`webapp`): a slim title bar over the
     /// page, edge to edge, no tabs.
     pub app_mode: bool,
-    /// In native macOS full screen (the traffic lights are hidden there).
+    /// In native full screen (the window's own buttons are hidden there).
     pub fullscreen: bool,
+    /// Maximised (Windows).
+    pub maximized: bool,
     /// Chrome the layout tucks away (zen, the collapsed sidebar) is shown
     /// as a floating overlay right now (`layout::set_reveal`).
     pub reveal: bool,

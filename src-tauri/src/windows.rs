@@ -53,6 +53,20 @@ pub fn theme_dark(theme: &str) -> bool {
     }
 }
 
+/// Windows: pages are told Foxlite's theme (`prefers-color-scheme`), like in
+/// other browsers, and WebView2's own menus and scroll bars follow it. (On a
+/// Mac pages get the system's.)
+#[cfg(windows)]
+pub fn tell_theme(app: &AppHandle, theme: &str) {
+    app.set_theme((theme != "system").then(|| {
+        if theme_dark(theme) {
+            tauri::Theme::Dark
+        } else {
+            tauri::Theme::Light
+        }
+    }));
+}
+
 /// The theme as last resolved (the startup look until a chrome reports).
 pub fn look_dark(app: &AppHandle) -> bool {
     match app.try_state::<Mutex<Look>>() {
@@ -481,7 +495,8 @@ fn move_to(
 
 /// Overlay title bar: the webviews fill the whole window (no native title
 /// bar stealing height); the traffic lights float over our tab bar,
-/// Arc/Helium-style. By default the window is transparent with a macOS
+/// Arc/Helium-style, and so do the window's buttons on Windows
+/// (`win::frame`). On a Mac, by default the window is transparent with a macOS
 /// vibrancy material, so the chrome strip and the margins around the
 /// floating page become frosted glass (the Zen look). With "reduce
 /// transparency" (our setting or the OS accessibility preference) the window
@@ -531,6 +546,7 @@ fn build_window(
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
         crate::win::apps::dress(hwnd);
+        crate::win::frame::take_title_bar(hwnd);
         crate::win::system::fit_on_screen(hwnd);
     }
     paint_title_bar(&window, look.dark);
@@ -548,14 +564,15 @@ pub fn to_front(window: &Window) {
     let _ = window.set_focus();
 }
 
-/// Windows draws the title bar: in the frame's colour, so the tabs below it
-/// don't look like another window's.
+/// What Windows still draws of the title bar (its edge, and all of it for a
+/// moment as the window opens): in the frame's colour.
 #[cfg_attr(not(windows), allow(unused_variables))]
 fn paint_title_bar(window: &Window, dark: bool) {
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
         let c = tabs::frame_color(dark);
         crate::win::system::paint_title_bar(hwnd, (c.0, c.1, c.2), dark);
+        crate::win::frame::repaint();
     }
 }
 
@@ -573,7 +590,8 @@ fn add_chrome(app: &AppHandle, window: &Window, chrome: &str, look: Look) -> tau
         let g = layout::geometry(state.layout, win, w, h).chrome;
         (g.pos(), g.size(), state.layout, win.store_id)
     };
-    // The chrome learns the platform (traffic-light inset, shortcut glyphs),
+    // The chrome learns the platform (room for the window's own buttons,
+    // shortcut glyphs),
     // whether it runs opaque, the dimensions it shares with `layout.rs`
     // (sidebar / rail width, the frame gap), the layout it opens in (so its
     // first measured height is right) and — for an installed web app — that
@@ -600,9 +618,10 @@ fn add_chrome(app: &AppHandle, window: &Window, chrome: &str, look: Look) -> tau
         builder = builder
             .data_directory(crate::win::data_folder(app, store_id))
             .additional_browser_args(crate::win::browser_args(app))
+            .scroll_bar_style(crate::win::SCROLL_BARS)
             // (In a window that starts minimised it can't take the keyboard,
             // and wouldn't be made at all.)
-            .focused(!crate::win::system::is_minimised(window));
+            .focused(crate::win::system::takes_keyboard(window));
     }
     if cfg!(windows) {
         // The strip paints itself; where the chrome reaches over the page
@@ -920,6 +939,8 @@ fn on_close(app: &AppHandle, label: &str) {
     tabs::teardown_window_tabs(app, label);
     // Its split divider / focus ring (native views of its own).
     crate::native_split::forget(label);
+    #[cfg(windows)]
+    crate::win::corners::forget(label);
     // Its chrome page: wry would leak it running (see `retire_page`).
     let chrome_page = chrome.as_deref().and_then(|c| retire_webview(app, c));
     if let Some(window) = app.get_window(label) {

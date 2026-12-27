@@ -20,9 +20,9 @@
    - Colour: palette-tinted neutrals; the accent only marks focus, selection,
      progress and "on". Private tabs carry the accent as a tint.
    - Icons: outline by default, the filled twin for state (on, selected).
-   - Motion: easing.dev curves — a quick ease-out for state, a soft spring for
-     things that appear; transform / opacity only, under 300ms, nothing loops
-     while idle, all of it off with "reduce motion".
+   - Motion: a quick ease-out for state; things that appear or move arrive
+     fast and settle, and never overshoot; under 300ms, nothing loops while
+     idle, all of it off with "reduce motion".
    The chrome recedes: no colour, no outline, no motion unless something
    changed or wants the user. */
 
@@ -82,12 +82,15 @@
   --h-xl: 36px; /* list rows: suggestions, history, settings navigation */
 
   /* Radii. Nested shapes are concentric: outer = inner + padding. */
-  --radius-xs: 4px; /* favicons, kbd */
+  --radius-xs: 4px; /* kbd, the inner corners of joined tabs */
   --radius-sm: 7px; /* small square-ish buttons */
   --radius-md: 10px; /* rows inside panels and lists */
   --radius-lg: 16px; /* panels, menus, the dropdown, cards (= md + 6) */
   --radius-xl: 22px; /* the ⌃⇥ switcher (= card 14 + 8) */
   --radius-pill: 999px; /* tabs, fields, buttons, toasts */
+  /* What one presses or types into in the chrome, and what lies inside that. */
+  --radius-ctl: var(--radius-pill);
+  --radius-in: var(--radius-pill);
   --radius: var(--radius-lg); /* older name */
 
   /* Type. */
@@ -113,33 +116,32 @@
   --icon-size: 16px;
   --icon-size-lg: 24px; /* switcher cards only */
 
-  /* Motion — curves from easing.dev:
+  /* Motion:
        --ease-out     "Out Quint", the default for state changes
        --ease-emph    "Snappy Out", for things that travel (progress, panels)
        --ease-in      "In Cubic", for the rare exit
-       --ease-spring  the "Elegant" spring (stiffness 150, damping 19,
-                      mass 1.2) sampled into linear(): ~4% overshoot. WebKit
-                      without linear() gets "Swift Out", its closest bezier.
-     Durations: fast = hover / press, base = state, slow = enter / spring. */
+       --ease-spring  a spring that comes to rest without swinging over, for
+                      things that appear
+       --ease-move    for what makes room or moves (the tab strip): off at
+                      once, a long soft landing
+     Durations: fast = hover / press, base = state, move = the tab strip,
+     slow = enter. */
   --dur-fast: 100ms;
   --dur: 160ms;
+  --dur-move: 220ms;
   --dur-slow: 260ms;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-emph: cubic-bezier(0.19, 1, 0.22, 1);
   --ease-in: cubic-bezier(0.55, 0.055, 0.675, 0.19);
-  --ease-spring: cubic-bezier(0.175, 0.885, 0.32, 1.1);
+  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-move: cubic-bezier(0.2, 0, 0, 1);
   --ease: var(--ease-out); /* older name */
-}
-@supports (transition-timing-function: linear(0, 1)) {
-  :root {
-    --ease-spring: linear(0, 0.041, 0.141, 0.272, 0.412, 0.547, 0.669, 0.774, 0.858, 0.924, 0.972, 1.005, 1.026,
-      1.038, 1.042, 1.042, 1.039, 1.034, 1.028, 1.022, 1.016, 1.011, 1.007, 1.004, 1);
-  }
 }
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dur-fast: 0ms;
     --dur: 0ms;
+    --dur-move: 0ms;
     --dur-slow: 0ms;
   }
   *,
@@ -149,6 +151,16 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0ms !important;
   }
+}
+
+/* A site's icon in a tab or list (util.js, paintFavicon): round, with nothing
+   behind it. A black one can be seen in the dark theme too. (Installed apps
+   keep the shape of their icons.) */
+:not(.webapp-icon) > .site-icon {
+  border-radius: 50%;
+}
+[data-theme="dark"] :not(.webapp-icon) > .site-icon {
+  filter: url("site-icon.svg#dark");
 }
 
 /* Entrances shared by every surface (panels, toasts, the switcher). They run

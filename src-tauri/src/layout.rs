@@ -91,9 +91,37 @@ pub const SIDEBAR_WIDTH: f64 = 256.0;
 /// Width of the collapsed sidebar — a rail of icons (`--rail-w`).
 pub const RAIL_WIDTH: f64 = 52.0;
 
+/// From the sidebar to the page. Its rows end `GAP` before its own edge; on
+/// Windows that is the gap, the same as on the page's other sides.
+pub const BESIDE_SIDEBAR: f64 = if cfg!(windows) { 0.0 } else { GAP };
+
 /// Room kept round revealed (floating) chrome for its shadow — the
 /// `--float-shadow` in styles.css reaches at most this far.
 pub const FLOAT_MARGIN: f64 = 16.0;
+
+/// Windows: the window's own buttons (minimise, maximise, close) are at the
+/// top right, `win::frame` draws them. How wide all three are — the chrome
+/// keeps its row clear of them (`--window-buttons`).
+pub const WINDOW_BUTTONS: f64 = if cfg!(windows) { 138.0 } else { 0.0 };
+
+/// …and the height of the row above the page for them, beside a sidebar.
+/// (Else they are as high as the row of tabs.)
+const SIDE_ROW: f64 = if cfg!(windows) { 32.0 } else { 0.0 };
+
+/// The rows of the chrome as `src/styles.css` has them, which differ on
+/// Windows: every gap round the tabs and the address field is `GAP` there,
+/// as round the page. The tab row (`--tabbar-h`)…
+pub const TAB_ROW: f64 = if cfg!(windows) { 48.0 } else { 32.0 };
+/// …the toolbar (`--toolbar-h`)…
+pub const TOOLBAR: f64 = if cfg!(windows) { 32.0 } else { 40.0 };
+/// …compact's one row (`--compact-h`)…
+const COMPACT_ROW: f64 = if cfg!(windows) { 40.0 } else { 32.0 };
+/// …and the bookmarks bar (`--bmbar-h`).
+const BOOKMARKS_BAR: f64 = if cfg!(windows) { 32.0 } else { 30.0 };
+
+/// Compact's row ends with the tabs on Windows, so the line under a group is
+/// in the gap above the page: the chrome reaches that far into it.
+const COMPACT_LINE: f64 = if cfg!(windows) { 5.0 } else { 0.0 };
 
 /// Arrangement of the browser chrome.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -306,7 +334,7 @@ impl Rect {
         Rect::new(x, y, self.w.min(w - x).max(0.0), self.h.min(h - y).max(0.0))
     }
 
-    fn overlaps(self, o: Rect) -> bool {
+    pub fn overlaps(self, o: Rect) -> bool {
         self.w > 0.0
             && self.h > 0.0
             && o.w > 0.0
@@ -329,8 +357,12 @@ pub struct Geometry {
     pub page: Rect,
     /// The chrome overlaps the page and has to be above the tab views.
     pub raised: bool,
-    /// The macOS traffic lights are shown.
+    /// The window's own buttons are shown: the macOS traffic lights, or
+    /// Windows' at the top right.
     pub lights: bool,
+    /// Windows: how high they are (0: not shown).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub title_row: f64,
     /// The chrome is tucked away (zen's edge strip, the sidebar's rail) and
     /// not revealed.
     pub tucked: bool,
@@ -349,15 +381,21 @@ fn strip_height(win: &WinState) -> f64 {
 pub fn geometry(prefs: Prefs, win: &WinState, w: f64, h: f64) -> Geometry {
     let (w, h) = (w.max(0.0), h.max(0.0));
     let ch = strip_height(win);
-    // The page as an inset card right of `left` / below `top`.
-    let card = |left: f64, top: f64| {
-        Rect::new(
-            left + GAP,
-            top + GAP,
-            w - left - 2.0 * GAP,
-            h - top - 2.0 * GAP,
-        )
-        .sane()
+    // The page as an inset card below `top`, and beside a sidebar as wide as
+    // `side`.
+    let card = |side: f64, top: f64| {
+        let left = if side > 0.0 {
+            side + BESIDE_SIDEBAR
+        } else {
+            GAP
+        };
+        Rect::new(left, top + GAP, w - left - GAP, h - top - 2.0 * GAP).sane()
+    };
+
+    // Beside a sidebar the page leaves a row to Windows' buttons.
+    let row = match win.fullscreen {
+        true => 0.0,
+        false => (SIDE_ROW - GAP).max(0.0),
     };
 
     // (own frame, page, tucked away)
@@ -372,17 +410,20 @@ pub fn geometry(prefs: Prefs, win: &WinState, w: f64, h: f64) -> Geometry {
         )
     } else {
         match prefs.layout {
-            Layout::Standard | Layout::Compact => {
-                (Rect::new(0.0, 0.0, w, ch), card(0.0, ch), false)
-            }
+            Layout::Standard => (Rect::new(0.0, 0.0, w, ch), card(0.0, ch), false),
+            Layout::Compact => (
+                Rect::new(0.0, 0.0, w, ch + COMPACT_LINE),
+                card(0.0, ch),
+                false,
+            ),
             Layout::Sidebar if prefs.collapsed => (
                 Rect::new(0.0, 0.0, RAIL_WIDTH, h),
-                card(RAIL_WIDTH, 0.0),
+                card(RAIL_WIDTH, row),
                 true,
             ),
             Layout::Sidebar => (
                 Rect::new(0.0, 0.0, SIDEBAR_WIDTH, h),
-                card(SIDEBAR_WIDTH, 0.0),
+                card(SIDEBAR_WIDTH, row),
                 false,
             ),
             Layout::Zen => {
@@ -423,21 +464,35 @@ pub fn geometry(prefs: Prefs, win: &WinState, w: f64, h: f64) -> Geometry {
         chrome = Rect::new(0.0, 0.0, w, h);
     }
     let chrome = chrome.within(w, h);
+    // Windows' buttons aren't in the rail's way; a window in full screen has
+    // none.
+    let hidden = tucked && !revealed && prefs.layout == Layout::Zen;
+    let title_row = match (win.app_mode, prefs.vertical()) {
+        _ if !cfg!(windows) || hidden || win.fullscreen => 0.0,
+        (true, _) => ch,
+        (_, true) => SIDE_ROW,
+        (_, false) => TAB_ROW,
+    };
     Geometry {
         chrome,
         page,
         raised: chrome.overlaps(page),
-        // In native full screen macOS owns the lights (they come with the
-        // menu bar): leave them be.
-        lights: !tucked || revealed || win.fullscreen,
+        lights: if cfg!(windows) {
+            title_row > 0.0
+        } else {
+            // In native full screen macOS owns the lights (they come with
+            // the menu bar): leave them be.
+            !tucked || revealed || win.fullscreen
+        },
+        title_row,
         tucked: tucked && !revealed,
     }
 }
 
 /// Launch query for the chrome page: the dimensions it shares with this
-/// file (`--sidebar-w`, `--rail-w`, `--gap`).
+/// file (`--sidebar-w`, `--rail-w`, `--gap`, `--window-buttons`).
 pub fn chrome_query() -> String {
-    format!("&sidebar={SIDEBAR_WIDTH}&rail={RAIL_WIDTH}&gap={GAP}")
+    format!("&sidebar={SIDEBAR_WIDTH}&rail={RAIL_WIDTH}&gap={GAP}&buttons={WINDOW_BUTTONS}")
 }
 
 /// The layout a new chrome page opens in, for its query string: it takes
@@ -455,17 +510,13 @@ pub fn chrome_prefs_query(prefs: Prefs, bookmarks_bar: bool) -> String {
 }
 
 /// The strip's height before its chrome has measured itself, from the CSS
-/// (`src/styles.css`): the tab row (`--tabbar-h`, 32) over the toolbar
-/// (`--toolbar-h`, 40) — compact: the one row — and the bookmarks bar
-/// (`--bmbar-h`, 30) when it is shown. A new window starts there instead of
-/// at the standard layout's height, so its page doesn't jump when the chrome
-/// reports.
+/// (`src/styles.css`): the tab row over the toolbar — compact: the one row —
+/// and the bookmarks bar when it is shown. A new window starts there instead
+/// of at the standard layout's height, so its page doesn't jump when the
+/// chrome reports.
 pub fn initial_strip_height(prefs: Prefs, bookmarks_bar: bool) -> f64 {
-    const TAB_ROW: f64 = 32.0;
-    const TOOLBAR: f64 = 40.0;
-    const BOOKMARKS_BAR: f64 = 30.0;
     let rows = if prefs.shape() == Layout::Compact {
-        TAB_ROW
+        COMPACT_ROW
     } else {
         TAB_ROW + TOOLBAR
     };
@@ -479,7 +530,19 @@ struct Frame {
     y: f64,
     w: f64,
     h: f64,
+    /// Windows: the screen's, as the window goes to another one. (A Mac's
+    /// views follow by themselves.)
+    scale: f64,
     visible: bool,
+}
+
+/// The scale to remember with a frame.
+fn scale_of(view: &tauri::Webview) -> f64 {
+    if cfg!(windows) {
+        view.window().scale_factor().unwrap_or(1.0)
+    } else {
+        1.0
+    }
 }
 
 /// Frame cache keyed by webview label.
@@ -513,6 +576,7 @@ pub fn note_created(
     pos: LogicalPosition<f64>,
     size: LogicalSize<f64>,
 ) {
+    let scale = app.get_webview(label).map_or(1.0, |v| scale_of(&v));
     applied(app)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -524,9 +588,33 @@ pub fn note_created(
                 y: pos.y,
                 w: size.width,
                 h: size.height,
+                scale,
                 visible: true,
             },
         );
+}
+
+/// Move and size `view`. (Windows: both at once, in whole pixels.)
+pub fn put(view: &tauri::Webview, pos: LogicalPosition<f64>, size: LogicalSize<f64>) {
+    #[cfg(windows)]
+    if let Ok(scale) = view.window().scale_factor() {
+        let r = Rect::new(pos.x, pos.y, size.width, size.height);
+        let _ = view.set_bounds(on_screen(r, scale));
+        return;
+    }
+    let _ = view.set_position(pos);
+    let _ = view.set_size(size);
+}
+
+/// `r` in the window's pixels.
+#[cfg(windows)]
+pub fn on_screen(r: Rect, scale: f64) -> tauri::Rect {
+    let r = crate::win::corners::pixels(r, scale);
+    let (w, h) = ((r.right - r.left).max(0), (r.bottom - r.top).max(0));
+    tauri::Rect {
+        position: tauri::PhysicalPosition::new(r.left, r.top).into(),
+        size: tauri::PhysicalSize::new(w as u32, h as u32).into(),
+    }
 }
 
 /// Show `view` at `pos`/`size`, touching only what changed.
@@ -544,15 +632,18 @@ fn place_visible(
         y: pos.y,
         w: size.width,
         h: size.height,
+        scale: scale_of(view),
         visible: true,
     };
     if prev == Some(want) {
         return;
     }
-    let same_frame = prev.is_some_and(|p| (p.x, p.y, p.w, p.h) == (want.x, want.y, want.w, want.h));
+    let same_frame = prev.is_some_and(|p| {
+        let p = Frame { visible: true, ..p };
+        p == want
+    });
     if !same_frame {
-        let _ = view.set_position(pos);
-        let _ = view.set_size(size);
+        put(view, pos, size);
         // A docked Web Inspector shares the page's frame (native.rs).
         native::inspector_dock_follow(view);
     }
@@ -598,6 +689,7 @@ fn hide(app: &AppHandle, view: &tauri::Webview) {
                     y: 0.0,
                     w: 0.0,
                     h: 0.0,
+                    scale: 0.0,
                     visible: false,
                 },
             );
@@ -628,6 +720,19 @@ fn resize_hidden(app: &AppHandle, view: &tauri::Webview, w: f64, h: f64) {
     let _ = view.set_size(LogicalSize::new(w, h));
 }
 
+/// Self-tests: give the room inside `window` this size (logical px).
+#[cfg(debug_assertions)]
+pub fn set_inner_size(window: &Window, w: f64, h: f64) {
+    #[cfg(windows)]
+    if let (Ok(hwnd), Ok(s)) = (window.hwnd(), window.scale_factor()) {
+        let px = |v: f64| (v * s).round() as i32;
+        if crate::win::frame::set_inner_size(hwnd, px(w), px(h)) {
+            return;
+        }
+    }
+    let _ = window.set_size(LogicalSize::new(w, h));
+}
+
 /// Lay out every window for the given state.
 /// (Caller must NOT hold the state lock.)
 pub fn apply(app: &AppHandle, state: &BrowserState) {
@@ -655,7 +760,10 @@ fn apply_win(app: &AppHandle, state: &BrowserState, win: &WinState) {
     let g = geometry(state.layout, win, w, h);
     // How the page area is divided: the active tab, or a split pair
     // (`panes.rs`).
-    let panes = crate::panes::panes(win, g.page);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut panes = crate::panes::panes(win, g.page);
+    #[cfg(windows)]
+    let tools = crate::win::tools::make_room(&mut panes);
 
     if let Some(chrome) = app.get_webview(&win.chrome) {
         // Newer tab webviews sit above the chrome in the view hierarchy; an
@@ -667,18 +775,40 @@ fn apply_win(app: &AppHandle, state: &BrowserState, win: &WinState) {
         place_visible(app, &chrome, g.chrome.pos(), g.chrome.size());
     }
     // Hidden with tucked-away chrome, back with it (no-op when unchanged).
+    // (Windows: and above the chrome again, if that was just raised.)
+    #[cfg(not(windows))]
     native::set_traffic_lights(&window, g.lights);
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        crate::win::frame::show(hwnd, g.title_row, !win.app_mode);
+    }
 
     // Show the tabs on screen first (the active tab, or both panes of its
     // split), then hide the rest, so there is never a moment with no page
-    // visible.
+    // visible. (Windows: a page that is yet to be painted has the one before
+    // over it.)
+    #[cfg(windows)]
+    let kept = match window.hwnd() {
+        Ok(hwnd) if crate::win::is_main() => {
+            let shown = panes.tabs.iter().map(|(id, _)| state::label_for(*id));
+            let shown = shown.collect::<Vec<_>>();
+            crate::win::handover::begin(hwnd, &shown);
+            crate::win::handover::kept(hwnd, &shown)
+        }
+        _ => Vec::new(),
+    };
+    #[cfg(not(windows))]
+    let kept: Vec<String> = Vec::new();
     for (id, frame) in &panes.tabs {
         if let Some(view) = app.get_webview(&state::label_for(*id)) {
             place_visible(app, &view, frame.pos(), frame.size());
         }
     }
     for tab in &win.tabs {
-        if tab.discarded || panes.tabs.iter().any(|(id, _)| *id == tab.id) {
+        if tab.discarded
+            || panes.tabs.iter().any(|(id, _)| *id == tab.id)
+            || kept.contains(&tab.label())
+        {
             continue;
         }
         if let Some(view) = app.get_webview(&tab.label()) {
@@ -697,6 +827,19 @@ fn apply_win(app: &AppHandle, state: &BrowserState, win: &WinState) {
     // the window's own view, in the gaps (`native_split.rs`).
     if let Some(chrome) = app.get_webview(&win.chrome) {
         crate::native_split::sync(&chrome, &win.label, panes.divider, panes.ring);
+        // Windows: and the corners of the pages. (A web app's reaches the
+        // window's edges.)
+        #[cfg(windows)]
+        {
+            crate::win::tools::sync(&chrome, &tools, &kept);
+            let pages = panes.tabs.iter().map(|(_, r)| {
+                let ring = panes.ring.is_some_and(|x| x.x < r.x && r.x < x.x + GAP);
+                (*r, ring)
+            });
+            let pages = pages.chain(tools.iter().map(|(_, t)| (t.tools, false)));
+            let pages = pages.filter(|_| !win.app_mode).collect::<Vec<_>>();
+            crate::win::corners::sync(&chrome, &win.label, &pages);
+        }
     }
 }
 
@@ -715,6 +858,9 @@ fn apply_full_screen(app: &AppHandle, win: &WinState, w: f64, h: f64) -> bool {
     };
     place_visible(app, &view, whole.pos(), whole.size());
     native::bring_to_front(&view);
+    if let Some(hwnd) = app.get_window(&win.label).and_then(|w| w.hwnd().ok()) {
+        crate::win::frame::show(hwnd, 0.0, false);
+    }
     for (id, _) in &shown {
         let label = state::label_for(*id);
         if let Some(other) = app.get_webview(&label).filter(|_| label != full) {
@@ -723,6 +869,8 @@ fn apply_full_screen(app: &AppHandle, win: &WinState, w: f64, h: f64) -> bool {
     }
     if let Some(chrome) = app.get_webview(&win.chrome) {
         crate::native_split::sync(&chrome, &win.label, None, None);
+        crate::win::tools::sync(&chrome, &[], &[]);
+        crate::win::corners::sync(&chrome, &win.label, &[]);
     }
     true
 }
@@ -736,11 +884,13 @@ pub fn relayout(app: &AppHandle) {
 // ---- layout changes ----------------------------------------------------------
 
 /// Per-window facts the chrome styles itself by (`chrome-window` event):
-/// native full screen (no traffic-light inset) and whether tucked-away
-/// chrome is revealed.
+/// native full screen (no room for the window's own buttons), maximised
+/// (Windows: no edge to resize it by), and whether tucked-away chrome is
+/// revealed.
 #[derive(Clone, serde::Serialize)]
 struct ChromeWindow {
     fullscreen: bool,
+    maximized: bool,
     reveal: bool,
 }
 
@@ -753,6 +903,7 @@ pub fn emit_window_state(app: &AppHandle, chrome: &str) {
         .find(|w| w.chrome == chrome)
         .map(|w| ChromeWindow {
             fullscreen: w.fullscreen,
+            maximized: w.maximized,
             reveal: w.reveal,
         });
     if let Some(p) = payload {
@@ -850,19 +1001,22 @@ pub fn set_toast(app: &AppHandle, chrome: &str, size: Option<(f64, f64)>) {
     relayout(app);
 }
 
-/// A window resized: did it enter or leave native full screen? (macOS
-/// hides the traffic lights there, so the chrome drops their inset.)
+/// A window resized: did it enter or leave native full screen? (The
+/// window's own buttons are gone there, so the chrome keeps no room for
+/// them.) On Windows, was it maximised or put back?
 pub fn note_fullscreen(app: &AppHandle, window: &Window) {
     let fullscreen = window.is_fullscreen().unwrap_or(false);
+    let maximized = cfg!(windows) && window.is_maximized().unwrap_or(false);
     let chrome = {
         let mut state = state::lock(app);
         let Some(w) = state.win_mut(window.label()) else {
             return;
         };
-        if w.fullscreen == fullscreen {
+        if (w.fullscreen, w.maximized) == (fullscreen, maximized) {
             return;
         }
         w.fullscreen = fullscreen;
+        w.maximized = maximized;
         w.chrome.clone()
     };
     emit_window_state(app, &chrome);
@@ -874,6 +1028,11 @@ mod tests {
 
     const R: fn(f64, f64, f64, f64) -> Rect = Rect::new;
 
+    const ALL_ROWS: f64 = TAB_ROW + TOOLBAR + BOOKMARKS_BAR;
+
+    /// The top of the page beside a sidebar.
+    const BESIDE: f64 = if SIDE_ROW > GAP { SIDE_ROW } else { GAP };
+
     fn prefs(layout: Layout) -> Prefs {
         Prefs {
             layout,
@@ -883,18 +1042,36 @@ mod tests {
 
     #[test]
     fn a_new_window_starts_at_its_layouts_strip_height() {
-        assert_eq!(initial_strip_height(prefs(Layout::Standard), false), 72.0);
-        assert_eq!(initial_strip_height(prefs(Layout::Standard), true), 102.0);
-        assert_eq!(initial_strip_height(prefs(Layout::Compact), false), 32.0);
-        assert_eq!(initial_strip_height(prefs(Layout::Compact), true), 62.0);
+        assert_eq!(
+            initial_strip_height(prefs(Layout::Standard), false),
+            TAB_ROW + TOOLBAR
+        );
+        assert_eq!(
+            initial_strip_height(prefs(Layout::Standard), true),
+            ALL_ROWS
+        );
+        assert_eq!(
+            initial_strip_height(prefs(Layout::Compact), false),
+            COMPACT_ROW
+        );
+        assert_eq!(
+            initial_strip_height(prefs(Layout::Compact), true),
+            COMPACT_ROW + BOOKMARKS_BAR
+        );
         // Zen: the strip it reveals.
         let zen_compact = Prefs {
             layout: Layout::Zen,
             zen_from: Layout::Compact,
             collapsed: false,
         };
-        assert_eq!(initial_strip_height(zen_compact, true), 62.0);
-        assert_eq!(initial_strip_height(prefs(Layout::Zen), false), 72.0);
+        assert_eq!(
+            initial_strip_height(zen_compact, true),
+            COMPACT_ROW + BOOKMARKS_BAR
+        );
+        assert_eq!(
+            initial_strip_height(prefs(Layout::Zen), false),
+            TAB_ROW + TOOLBAR
+        );
         // The standard strip without the bar is the old default.
         assert_eq!(
             initial_strip_height(prefs(Layout::Standard), false),
@@ -990,7 +1167,7 @@ mod tests {
     fn compact_is_a_shorter_strip() {
         let s = win(32.0);
         let g = geometry(prefs(Layout::Compact), &s, 1000.0, 700.0);
-        assert_eq!(g.chrome, R(0.0, 0.0, 1000.0, 32.0));
+        assert_eq!(g.chrome, R(0.0, 0.0, 1000.0, 32.0 + COMPACT_LINE));
         assert_eq!(g.page, R(GAP, 40.0, 984.0, 652.0));
         assert!(!g.raised && g.lights);
     }
@@ -1026,10 +1203,10 @@ mod tests {
         assert_eq!(
             g.page,
             R(
-                SIDEBAR_WIDTH + GAP,
-                GAP,
-                1000.0 - SIDEBAR_WIDTH - 2.0 * GAP,
-                700.0 - 2.0 * GAP
+                SIDEBAR_WIDTH + BESIDE_SIDEBAR,
+                BESIDE,
+                1000.0 - SIDEBAR_WIDTH - BESIDE_SIDEBAR - GAP,
+                700.0 - BESIDE - GAP
             )
         );
         assert!(!g.raised && g.lights && !g.tucked);
@@ -1053,14 +1230,16 @@ mod tests {
         assert_eq!(
             g.page,
             R(
-                RAIL_WIDTH + GAP,
-                GAP,
-                1000.0 - RAIL_WIDTH - 2.0 * GAP,
-                684.0
+                RAIL_WIDTH + BESIDE_SIDEBAR,
+                BESIDE,
+                1000.0 - RAIL_WIDTH - BESIDE_SIDEBAR - GAP,
+                700.0 - BESIDE - GAP
             )
         );
-        // The lights need 78px: hidden with the rail.
-        assert!(g.tucked && !g.lights && !g.raised);
+        // The lights need 78px: hidden with the rail. (Windows' buttons
+        // aren't in it.)
+        assert!(g.tucked && !g.raised);
+        assert_eq!(g.lights, cfg!(windows));
         // Hover: the whole sidebar floats over the page, lights back.
         s.reveal = true;
         let r = geometry(p, &s, 1000.0, 700.0);
@@ -1165,7 +1344,7 @@ mod tests {
     }
 
     #[test]
-    fn full_screen_keeps_the_frame_and_leaves_the_lights_to_macos() {
+    fn full_screen_keeps_the_frame_and_leaves_the_lights_to_the_system() {
         for layout in Layout::ALL {
             for collapsed in [false, true] {
                 let p = Prefs {
@@ -1180,9 +1359,16 @@ mod tests {
                     geometry(p, &windowed, 1440.0, 900.0),
                     geometry(p, &full, 1440.0, 900.0),
                 );
-                assert_eq!((a.chrome, a.page, a.raised), (b.chrome, b.page, b.raised));
-                // macOS shows them with the menu bar in full screen.
-                assert!(b.lights, "{p:?}");
+                assert_eq!((a.chrome, a.raised), (b.chrome, b.raised));
+                if layout == Layout::Sidebar {
+                    // No buttons, no row for them.
+                    assert_eq!((b.page.y, b.page.h), (GAP, 900.0 - 2.0 * GAP));
+                } else {
+                    assert_eq!(a.page, b.page);
+                }
+                // macOS shows them with the menu bar in full screen; a
+                // window on Windows has none then.
+                assert_eq!(b.lights, !cfg!(windows), "{p:?}");
             }
         }
     }
@@ -1225,7 +1411,7 @@ mod tests {
         }
         // The 480px minimum window with the sidebar still has a page.
         let g = geometry(prefs(Layout::Sidebar), &win(80.0), 480.0, 320.0);
-        assert_eq!(g.page.w, 480.0 - SIDEBAR_WIDTH - 2.0 * GAP);
+        assert_eq!(g.page.w, 480.0 - SIDEBAR_WIDTH - BESIDE_SIDEBAR - GAP);
     }
 
     #[test]

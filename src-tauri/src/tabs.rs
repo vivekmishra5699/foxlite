@@ -355,6 +355,7 @@ fn register_tab_with(
 ) -> Option<usize> {
     let default_zoom = store::lock(app).settings.default_zoom;
     let zoom = crate::sites::zoom_for(app, &url, incognito).unwrap_or(default_zoom);
+    let icon = store::lock(app).favicon_for(&url).filter(|_| !incognito);
     // (One that was closed comes back: no visit.)
     let reopened = REOPENING.with(Cell::take);
     let record = !url.is_empty() && !incognito && reopened.is_none();
@@ -363,6 +364,7 @@ fn register_tab_with(
     let w = state.win_mut(win)?;
     let profile = w.profile;
     let mut tab = new_tab_record(zoom, id, url, page, incognito);
+    tab.favicon = icon.unwrap_or_default();
     if let Some(slept) = reopened {
         native::comes_back(&tab.label(), &tab.url);
         tab.slept = slept;
@@ -475,7 +477,7 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         return false;
     };
     #[cfg(windows)]
-    let in_front;
+    let (in_front, own);
     let (pos, size, target, incognito, transparent, agent, profile, store_id) = {
         let mut state = state::lock(app);
         let with_login = state.tab_mut(id).and_then(|t| t.first_load.take());
@@ -500,7 +502,8 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         };
         #[cfg(windows)]
         {
-            in_front = win.active == id;
+            in_front = win.active_tab().is_some_and(|t| t.id == id);
+            own = tab.url.is_empty();
         }
         (
             pos,
@@ -601,10 +604,11 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         builder = builder
             .data_directory(folder)
             .additional_browser_args(crate::win::browser_args(app))
+            .scroll_bar_style(crate::win::SCROLL_BARS)
             // A web view takes the keyboard as it is made: not from the page
-            // the owner is typing in, and in a minimised window it can't
-            // (there would be no tab at all).
-            .focused(in_front && !crate::win::system::is_minimised(&window));
+            // the owner is typing in, and in a minimised window, or behind a
+            // dialog, it can't (there would be no tab at all).
+            .focused(in_front && crate::win::system::takes_keyboard(&window));
     }
     if !agent_tab {
         // Files, text and links dropped on a page are the page's (Tauri's
@@ -628,18 +632,74 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         } else {
             builder.transparent(true).background_color(FRAME_TINT)
         };
+    } else if cfg!(windows) && !agent_tab {
+        // Until its first page is there (`win::handover`).
+        builder = builder.background_color(frame_color(dark));
     }
     if !user_agent.is_empty() {
         builder = builder.user_agent(&user_agent);
     }
 
-    if let Err(e) = window.add_child(builder, pos, size) {
+    // Windows shows a web view as soon as it is made, with nothing in it yet:
+    // it is made out of sight, beside the window (`win::handover`). That takes
+    // a moment, so the tab bar shows the tab already.
+    #[cfg(windows)]
+    let made_at = {
+        if in_front {
+            emit_now(app);
+        }
+        tauri::LogicalPosition::new(-size.width - 100.0, pos.y)
+    };
+    #[cfg(not(windows))]
+    let made_at = pos;
+    // (As many whole pixels as it will have: it isn't laid out twice.)
+    #[cfg(windows)]
+    let made_size = layout::on_screen(
+        layout::Rect::new(pos.x, pos.y, size.width, size.height),
+        window.scale_factor().unwrap_or(1.0),
+    )
+    .size;
+    #[cfg(not(windows))]
+    let made_size = size;
+    if let Err(e) = window.add_child(builder, made_at, made_size) {
         crate::dbg_log!("tab {id} can't be made: {e}");
         return false;
+    }
+    // (Windows waits for it, and meanwhile the owner goes on: the tab may be
+    // closed again, or have another one in front.)
+    #[cfg(windows)]
+    let shown = {
+        let state = state::lock(app);
+        state
+            .windows
+            .iter()
+            .find(|w| w.index_of(id).is_some())
+            .map(|w| {
+                let page =
+                    layout::geometry(state.layout, w, f64::from(1 << 12), f64::from(1 << 12)).page;
+                let panes = crate::panes::panes(w, page);
+                panes.tabs.iter().any(|(t, _)| *t == id)
+            })
+    };
+    #[cfg(windows)]
+    if shown.is_none() {
+        if let Some(view) = app.get_webview(&label) {
+            native::forget(&label);
+            let _ = view.close();
+        }
+        return true;
     }
     layout::note_created(app, &label, pos, size);
 
     if let Some(view) = app.get_webview(&label) {
+        #[cfg(windows)]
+        {
+            crate::win::handover::made(&view, own);
+            if let (Some(true), Ok(hwnd)) = (shown, window.hwnd()) {
+                crate::win::handover::begin(hwnd, std::slice::from_ref(&label));
+                layout::put(&view, pos, size);
+            }
+        }
         // Loads, as WebView2 tells of them: before the first one starts.
         #[cfg(windows)]
         if let Some(v) = crate::win::of(&view) {
@@ -678,6 +738,11 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
     }
 
     layout::relayout(app);
+    // (Out of sight now: it may go where it belongs.)
+    #[cfg(windows)]
+    if let (Some(false), Some(view)) = (shown, app.get_webview(&label)) {
+        layout::put(&view, pos, size);
+    }
     emit_current(app);
     true
 }
@@ -1138,6 +1203,12 @@ pub fn open_restored(app: &AppHandle, win: &str, session: SessionWindow) {
         .iter()
         .map(|t| site_zoom(app, &t.url).unwrap_or(default_zoom))
         .collect();
+    // (Asleep or not, one finds a tab by its site's icon.)
+    let mut icons: Vec<String> = {
+        let store = store::lock(app);
+        let known = session.tabs.iter().map(|t| store.favicon_for(&t.url));
+        known.map(Option::unwrap_or_default).collect()
+    };
     let (active_id, partner) = {
         let mut state = state::lock(app);
         // Saved group ids → fresh ones (ids are unique across windows).
@@ -1162,6 +1233,7 @@ pub fn open_restored(app: &AppHandle, win: &str, session: SessionWindow) {
             let id = state.allocate_id();
             let mut tab = new_tab_record(zooms[i], id, s.url, s.page, false);
             tab.title = s.title;
+            tab.favicon = std::mem::take(&mut icons[i]);
             tab.pinned = s.pinned;
             tab.discarded = i != active;
             tab.group = s
@@ -1268,6 +1340,8 @@ fn apply_url(app: &AppHandle, id: usize, url: &str, came: bool) -> bool {
     let default_zoom = store::lock(app).settings.default_zoom;
     let site_zoom = crate::sites::zoom_for(app, url, false).unwrap_or(default_zoom);
     let private_zoom = crate::sites::zoom_for(app, url, true).unwrap_or(default_zoom);
+    // The site's icon as it was last time, until the page says which it is.
+    let icon = store::lock(app).favicon_for(url).unwrap_or_default();
     let mut visit: Option<(u64, String)> = None;
     let changed = {
         let mut state = state::lock(app);
@@ -1287,7 +1361,7 @@ fn apply_url(app: &AppHandle, id: usize, url: &str, came: bool) -> bool {
             changed
         } else if tab.url != url {
             if store::host_of(&tab.url) != store::host_of(url) {
-                tab.favicon.clear();
+                tab.favicon = if tab.owners() { icon } else { String::new() };
                 // Another site: its own zoom (applied when the load
                 // finishes). An agent's tab stays at 100 %.
                 tab.zoom = if tab.agent.is_some() {
@@ -2364,6 +2438,10 @@ fn teardown_webview(app: &AppHandle, id: usize, external: bool, incognito: bool)
 /// site made up (it couldn't be loaded again). What only its page knows is
 /// asked right before (`discard_tabs`).
 fn may_sleep(t: &Tab) -> bool {
+    #[cfg(windows)]
+    if crate::win::tools::shown(&t.label()) {
+        return false;
+    }
     !t.incognito && !t.discarded && !t.pinned && !url_util::made_up(&t.url)
 }
 
@@ -2818,9 +2896,16 @@ fn close_tab_as(app: &AppHandle, id: usize, remember: bool) {
         layout::relayout(app);
         emit_current(app);
     }
-    if !was_discarded {
-        teardown_webview(app, id, external, incognito);
+    if was_discarded {
+        return;
     }
+    // (Windows: it may have to cover the next one until that is painted.)
+    #[cfg(windows)]
+    crate::win::handover::when_gone(app, &label_for(id), move |app| {
+        teardown_webview(app, id, external, incognito);
+    });
+    #[cfg(not(windows))]
+    teardown_webview(app, id, external, incognito);
 }
 
 /// A window is closing: tear down every live tab in it (the same careful way
@@ -3125,7 +3210,12 @@ pub fn toggle_devtools(app: &AppHandle) {
     with_active(app, |v| {
         if !native::can_inspect(v) {
             notice(app, "The Web Inspector is off for this page");
-        } else if v.is_devtools_open() {
+            return;
+        }
+        #[cfg(windows)]
+        crate::win::tools::toggle(v);
+        #[cfg(not(windows))]
+        if v.is_devtools_open() {
             v.close_devtools();
         } else {
             v.open_devtools();

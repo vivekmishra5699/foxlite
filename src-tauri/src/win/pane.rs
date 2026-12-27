@@ -1,13 +1,18 @@
 //! Small windows Foxlite draws itself, inside a browser window and above its
 //! web views: a page can't draw one, cover one or see that one is there.
 //! None takes the keyboard by itself. Main thread.
+//!
+//! WebView2 has its pages composed by Windows, above anything that is drawn
+//! into the browser window, however the windows in it are piled up. A layered
+//! window is composed the same way, so it keeps its place in the pile
+//! (`windows/app.manifest`: only for programs made for Windows 8 or later).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -25,6 +30,25 @@ thread_local! {
 
 /// Gone from the screen with this.
 pub struct Pane(HWND);
+
+/// The window right above `hwnd`.
+pub fn above(hwnd: HWND) -> Option<HWND> {
+    unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok()
+}
+
+/// Is `hwnd` above every web view (but itself)?
+pub fn floats(hwnd: HWND) -> bool {
+    let mut next = above(hwnd);
+    while let Some(w) = next {
+        let mut name = [0u16; 16];
+        let n = unsafe { GetClassNameW(w, &mut name) } as usize;
+        if name[..n] != *unsafe { CLASS.as_wide() } {
+            return false;
+        }
+        next = above(w);
+    }
+    true
+}
 
 impl Pane {
     /// A hidden pane in window `parent`, read out as `name`.
@@ -49,7 +73,7 @@ impl Pane {
         CLASS_MADE.with(|_| ());
         let hwnd = unsafe {
             CreateWindowExW(
-                ex | WS_EX_NOPARENTNOTIFY,
+                ex | WS_EX_NOPARENTNOTIFY | WS_EX_LAYERED,
                 CLASS,
                 Wide::new(name).p(),
                 WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
@@ -64,8 +88,53 @@ impl Pane {
             )
         }
         .ok()?;
+        if ex & WS_EX_LAYERED == WINDOW_EX_STYLE(0) {
+            // (Nothing of it shows before this.)
+            let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
+        }
         PANES.with(|p| p.borrow_mut().insert(hwnd.0 as isize, Rc::new(on)));
         Some(Pane(hwnd))
+    }
+
+    /// A hidden pane that is but a picture (`set_picture`): the mouse
+    /// doesn't notice it.
+    pub fn picture(parent: HWND) -> Option<Pane> {
+        Pane::new(
+            parent,
+            "",
+            WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            |_, m, _, _| (m == WM_NCHITTEST).then_some(LRESULT(HTTRANSPARENT as isize)),
+        )
+    }
+
+    /// `pixel`: blue, green, red and how opaque, the colours already as
+    /// strong as that.
+    pub fn set_picture(&self, w: i32, h: i32, pixel: impl Fn(i32, i32) -> [u8; 4]) {
+        with_picture(w, h, pixel, |dc| {
+            let how = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+                ..Default::default()
+            };
+            let (size, from) = (SIZE { cx: w, cy: h }, POINT::default());
+            let r = unsafe {
+                UpdateLayeredWindow(
+                    self.0,
+                    None,
+                    None,
+                    Some(&size),
+                    Some(dc),
+                    Some(&from),
+                    COLORREF(0),
+                    Some(&how),
+                    ULW_ALPHA,
+                )
+            };
+            if let Err(e) = r {
+                crate::dbg_log!("a pane has no picture: {e}");
+            }
+        });
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -140,6 +209,60 @@ unsafe extern "system" fn on_message(
 
 // ---- drawing ---------------------------------------------------------------------
 
+/// A picture of `w`×`h` pixels (`Pane::set_picture` says what they are), in a
+/// device context for `f` to take it from.
+fn with_picture(w: i32, h: i32, pixel: impl Fn(i32, i32) -> [u8; 4], f: impl FnOnce(HDC)) {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        if let Ok(map) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let all = std::slice::from_raw_parts_mut(bits.cast::<[u8; 4]>(), (w * h) as usize);
+            for (i, p) in (0..).zip(all) {
+                *p = pixel(i % w, i / w);
+            }
+            let before = SelectObject(dc, map.into());
+            f(dc);
+            SelectObject(dc, before);
+            let _ = DeleteObject(map.into());
+        }
+        let _ = DeleteDC(dc);
+    }
+}
+
+/// Fill `r` and say that it is opaque. (What Windows fills itself counts as
+/// see-through where that matters.)
+pub fn cover(to: HDC, r: RECT, color: COLORREF) {
+    let [red, green, blue, _] = color.0.to_le_bytes();
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    with_picture(
+        1,
+        1,
+        |_, _| [blue, green, red, 255],
+        |from| {
+            let _ = unsafe { StretchBlt(to, r.left, r.top, w, h, Some(from), 0, 0, 1, 1, SRCCOPY) };
+        },
+    );
+}
+
+/// Put such a picture at `x`, `y`, in place of what is there, see-through
+/// parts and all.
+pub fn blit(to: HDC, x: i32, y: i32, w: i32, h: i32, pixel: impl Fn(i32, i32) -> [u8; 4]) {
+    with_picture(w, h, pixel, |from| {
+        let _ = unsafe { BitBlt(to, x, y, w, h, Some(from), 0, 0, SRCCOPY) };
+    });
+}
+
 /// Answer `WM_PAINT`: `draw` gets the whole pane, which appears at once.
 pub fn paint(hwnd: HWND, draw: impl FnOnce(HDC, RECT)) -> Option<LRESULT> {
     unsafe {
@@ -187,6 +310,35 @@ pub fn fill(dc: HDC, r: RECT, color: COLORREF) {
     }
 }
 
+/// A filled shape with round ends and soft edges.
+pub fn pill(dc: HDC, r: RECT, radius: i32, color: COLORREF) {
+    let [red, green, blue, _] = color.0.to_le_bytes();
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    // How far a point is from the edge, in pixels (outside: below 0).
+    let inside = |x: i32, y: i32| {
+        let from = |v: i32, n: i32| {
+            let v = f64::from(v) + 0.5;
+            (f64::from(radius) - v)
+                .max(v - f64::from(n - radius))
+                .max(0.0)
+        };
+        f64::from(radius) - from(x, w).hypot(from(y, h))
+    };
+    let pixel = |x, y| {
+        let part = (inside(x, y) + 0.5).clamp(0.0, 1.0);
+        [blue, green, red, 255].map(|c| (f64::from(c) * part).round() as u8)
+    };
+    with_picture(w, h, pixel, |from| {
+        let how = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
+        let _ = unsafe { AlphaBlend(dc, r.left, r.top, w, h, from, 0, 0, w, h, how) };
+    });
+}
+
 /// A filled rounded rectangle with a line around it.
 pub fn round(dc: HDC, r: RECT, radius: i32, inside: COLORREF, line: COLORREF) {
     unsafe {
@@ -228,7 +380,7 @@ impl Font {
                 DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
+                ANTIALIASED_QUALITY, // (as the text beside it: no coloured edges)
                 0,
                 face,
             )

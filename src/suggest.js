@@ -7,6 +7,9 @@
 // selected). ↑/↓ move the highlight (filling the box Chrome-style), ↵ opens
 // the highlighted row (or the typed text), Esc closes, click picks.
 //
+// The same list is the tab search (`showTabs`): every open tab, and what is
+// typed picks among them.
+//
 // Rendering is plain DOM, rebuilt per result set (≤ `limit` rows). The
 // backend does the ranking (`suggestions` command); this file only draws.
 
@@ -76,6 +79,11 @@ let panels = 0;
  * @param {Element} [opts.anchor]    box the dropdown hangs from (default: the
  *        input) — its left edge and width; see suggest.css for row alignment
  * @param {string} [opts.className]  extra class on the dropdown panel
+ * @param {(text: string) => Promise<object[]>} [opts.openTabs]  the rows of the
+ *        tab search for what is typed ("": all of them); `current` marks the
+ *        tab in front, `glyph` is the icon of one without a favicon
+ * @param {(id: number) => void} [opts.onCloseTab]  one was closed there
+ * @param {() => void} [opts.onTabsEnd]  the tab search is over
  * @param {() => string} [opts.engine]  name of the search engine ↵ asks
  * @param {boolean} [opts.inline]    inline host completion while typing
  * @param {boolean} [opts.showOnFocus]  open the recent list on focus (off for a
@@ -93,6 +101,9 @@ export function attachSuggest(
     anchor = input,
     className = "",
     engine = () => "",
+    openTabs = async () => [],
+    onCloseTab = () => {},
+    onTabsEnd = () => {},
   }
 ) {
   const panel = document.createElement("div");
@@ -120,6 +131,8 @@ export function attachSuggest(
   let keyed = null;
   let pasted = false;
   const isTyped = () => keyed !== null && input.value === keyed;
+  let tabSearch = false; // the list is the open tabs (`showTabs`)
+  const placeholder = input.placeholder;
 
   // The area reported to `onLayout` is the panel's *maximum* height (its CSS
   // max-height), not its current one: the row count changes on nearly every
@@ -135,8 +148,13 @@ export function attachSuggest(
     panel.style.width = `${Math.max(r.width, minWidth)}px`;
     if (!onLayout) return;
     // (Not its client rect: that is smaller while the panel zooms in.)
+    panel.style.maxHeight = "";
     const height = panel.offsetHeight;
     const maxH = parseFloat(getComputedStyle(panel).maxHeight) || height;
+    // The tabs scroll: down to the last one in a low window, too (once this
+    // view has grown).
+    const room = window.innerHeight - top - 16;
+    if (tabSearch && room > 120 && room < maxH) panel.style.maxHeight = `${room}px`;
     const area = { right: left + panel.offsetWidth, bottom: top + Math.max(height, maxH) };
     const key = `${Math.ceil(area.right)}x${Math.ceil(area.bottom)}`;
     if (key !== reported) {
@@ -155,6 +173,14 @@ export function attachSuggest(
     input.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-activedescendant");
     reported = "";
+    if (tabSearch) {
+      tabSearch = false;
+      panel.classList.remove("tabs");
+      input.placeholder = placeholder;
+      input.value = original;
+      keyed = null;
+      onTabsEnd();
+    }
     onLayout?.(null);
   }
 
@@ -204,14 +230,30 @@ export function attachSuggest(
       subText.textContent = "Search again";
     } else if (row.kind === "tab") {
       if (row.favicon) paintFavicon(glyph, row.favicon);
-      else glyph.innerHTML = icon("app-window");
+      else glyph.innerHTML = row.glyph || icon("app-window");
       mark(title, row.title || hostOf(row.url), words);
       // (A page's title can say anything: whose it is stands beside it.)
       mark(subText, hostOf(row.url).replace(/^www\./, ""), words);
+      sub.hidden = !row.url;
       const go = document.createElement("span");
-      go.className = "sg-do";
-      go.textContent = "Switch to tab";
-      extra.push(go);
+      if (!tabSearch) {
+        go.className = "sg-do";
+        go.textContent = "Switch to tab";
+        extra.push(go);
+      } else {
+        if (row.current) {
+          go.className = "sg-here";
+          go.textContent = "Current tab";
+          extra.push(go);
+        }
+        const close = document.createElement("button");
+        close.className = "sg-close";
+        close.tabIndex = -1;
+        close.title = "Close tab";
+        close.setAttribute("aria-label", "Close tab");
+        close.innerHTML = icon("x");
+        extra.push(close);
+      }
       // An open tab in a group: "· ● Name" in the group's colour
       // ([name, colour]).
       if (row.group) {
@@ -243,10 +285,12 @@ export function attachSuggest(
 
   function render() {
     const kids = [];
-    if (rows.length && rows[0].kind !== "typed") {
+    if (tabSearch ? !typed.trim() || !rows.length : rows.length && rows[0].kind !== "typed") {
       const head = document.createElement("div");
       head.className = "sg-head";
-      head.textContent = "Recent";
+      head.textContent = !tabSearch ? "Recent"
+        : !rows.length ? "No open tab matches"
+        : rows.length === 1 ? "1 open tab" : `${rows.length} open tabs`;
       kids.push(head);
     }
     rows.forEach((r, i) => kids.push(rowEl(r, i)));
@@ -281,7 +325,38 @@ export function attachSuggest(
   /// Text a row stands for (what ↵ opens / the box shows when arrowed onto).
   const rowText = (r) => (r.kind === "typed" || r.kind === "search" ? r.query : r.url);
 
+  /// The tab search: the rows for what is typed. `keep`: the tabs changed,
+  /// not the text — the same one stays picked, and the list where it is.
+  async function lookupTabs(text, keep = false) {
+    const my = ++seq;
+    const list = await openTabs(text.trim());
+    if (my !== seq || !tabSearch || document.activeElement !== input) return;
+    const [picked, nth, at] = [rows[sel]?.tab, Math.max(sel, 0), panel.scrollTop];
+    rows = list;
+    if (keep) sel = rows.findIndex((r) => r.tab === picked);
+    else sel = text.trim() ? 0 : rows.findIndex((r) => r.current);
+    // (That one was closed: the next takes its place.)
+    if (sel < 0) sel = keep ? nth : 0;
+    sel = Math.min(sel, rows.length - 1);
+    render();
+    if (keep) panel.scrollTop = at;
+    else panel.querySelector(".sel")?.scrollIntoView({ block: "center" });
+  }
+
+  function showTabs() {
+    if (tabSearch) return;
+    if (document.activeElement !== input) original = input.value;
+    tabSearch = true;
+    panel.classList.add("tabs");
+    input.placeholder = "Search open tabs";
+    input.focus();
+    input.value = "";
+    keyed = null;
+    query("");
+  }
+
   const lookup = debounce(async (text) => {
+    if (tabSearch) return;
     const my = ++seq;
     let list;
     try {
@@ -289,7 +364,7 @@ export function attachSuggest(
     } catch {
       list = [];
     }
-    if (my !== seq || document.activeElement !== input) return;
+    if (my !== seq || tabSearch || document.activeElement !== input) return;
     // The box may have changed meanwhile; `typed` tracks the raw text.
     const now = typed.trim();
     if (now !== text.trim()) return;
@@ -307,7 +382,8 @@ export function attachSuggest(
 
   function query(text) {
     typed = text;
-    lookup(text);
+    if (tabSearch) lookupTabs(text);
+    else lookup(text);
   }
 
   // Inline completion, debounced so fast typing doesn't queue a lookup per key.
@@ -351,13 +427,17 @@ export function attachSuggest(
   function move(delta) {
     if (!open || rows.length === 0) return;
     const n = rows.length;
-    const hasTyped = rows[0].kind === "typed";
+    const hasTyped = tabSearch || rows[0].kind === "typed"; // (always one picked)
     // In the recent list (nothing typed) the box itself is a position too:
     // ↓ from it goes to the first row, ↑ from the first row back to it.
     if (sel < 0) sel = delta > 0 ? 0 : n - 1;
     else if (sel === 0 && delta < 0 && !hasTyped) sel = -1;
     else sel = (sel + delta + n) % n;
     paintSel();
+    if (tabSearch) {
+      panel.querySelector(".sel")?.scrollIntoView({ block: "nearest" });
+      return;
+    }
     const r = rows[sel];
     input.value = sel < 0 ? original : r.kind === "typed" ? typed : rowText(r);
     input.setSelectionRange(input.value.length, input.value.length);
@@ -369,6 +449,7 @@ export function attachSuggest(
   // Focusing shows recent pages whatever the box holds (the current URL
   // stays selected for overtyping); typing filters.
   input.addEventListener("focus", () => {
+    if (tabSearch) return;
     original = input.value;
     // What is there already isn't the user's typing: an `http://` address
     // with only its end edited is still the page's.
@@ -379,7 +460,14 @@ export function attachSuggest(
   input.addEventListener("click", () => {
     if (!open && document.activeElement === input) query(input.value === original ? "" : input.value);
   });
-  input.addEventListener("blur", hide);
+  input.addEventListener("blur", () => {
+    if (!tabSearch) return hide();
+    // (A shortcut gives this view the keyboard twice in a few milliseconds:
+    // that isn't leaving.)
+    setTimeout(() => {
+      if (document.activeElement !== input || !document.hasFocus()) hide();
+    }, 60);
+  });
   // Replacing all of the box (the selected URL after focus, or an empty
   // box) starts afresh.
   input.addEventListener("beforeinput", () => {
@@ -397,7 +485,7 @@ export function attachSuggest(
     // Only complete while *typing* forward at the end of the text — never
     // after a paste or drop (a pasted link must stay exactly as pasted, not
     // grow a selected "completion" that ↵ would then open).
-    if (inline && e.inputType === "insertText" && input.selectionEnd === text.length) {
+    if (inline && !tabSearch && e.inputType === "insertText" && input.selectionEnd === text.length) {
       complete(text);
     }
   });
@@ -411,8 +499,8 @@ export function attachSuggest(
       e.stopImmediatePropagation();
       // ⌘↵ / ⌥↵ open in a new tab (Safari / Chrome).
       const newTab = e.metaKey || e.altKey;
-      if (open && sel >= 0 && rows[sel]) pick(rows[sel], newTab);
-      else {
+      if (open && sel >= 0 && rows[sel]) pick(rows[sel], newTab && !tabSearch);
+      else if (!tabSearch) {
         const text = input.value;
         const typedText = isTyped();
         hide();
@@ -421,6 +509,8 @@ export function attachSuggest(
       }
     } else if (e.key === "Escape" && open) {
       e.preventDefault();
+      // (Out of the tab search it is back to the page at once.)
+      if (tabSearch) return hide();
       e.stopImmediatePropagation();
       hide();
     }
@@ -429,7 +519,10 @@ export function attachSuggest(
   panel.addEventListener("mousedown", (e) => e.preventDefault());
   panel.addEventListener("click", (e) => {
     const el = e.target.closest(".sg-row");
-    if (el) pick(rows[parseInt(el.dataset.i, 10)], e.metaKey);
+    const row = el && rows[parseInt(el.dataset.i, 10)];
+    if (!row) return;
+    if (e.target.closest(".sg-close")) onCloseTab(row.tab);
+    else pick(row, e.metaKey && !tabSearch);
   });
   panel.addEventListener("mouseover", (e) => {
     const el = e.target.closest(".sg-row");
@@ -439,5 +532,13 @@ export function attachSuggest(
   });
   window.addEventListener("resize", () => open && place());
 
-  return { hide, isOpen: () => open, isTyped };
+  return {
+    hide,
+    isOpen: () => open,
+    isTyped,
+    showTabs,
+    inTabs: () => tabSearch,
+    /// The tabs changed.
+    refreshTabs: () => tabSearch && open && lookupTabs(typed, true),
+  };
 }

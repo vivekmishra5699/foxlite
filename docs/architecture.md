@@ -90,10 +90,11 @@ in the Start menu that starts Foxlite itself with the app's id
 src/                          chrome UI + bundled internal pages
   index.html / styles.css / chrome.js   tab strip, toolbar, bookmarks/find bars, switcher
   tabs.css                    split pairs and tab groups, in the strip and the sidebar
+  strip_motion.js             how tabs open, close and move
   layouts.js · toolbar.js     the four layouts, zen / rail reveal; the customisable toolbar
   profile_badge.js / profiles.css   the toolbar's profile badge (css: Settings ▸ Profiles too)
   appmode.js / appmode.css    an installed web app's title bar
-  suggest.js / suggest.css    address-bar & home-search suggestion dropdown
+  suggest.js / suggest.css    address-bar & home-search suggestion dropdown, tab search
   home.css / home_sites.js    the new-tab page's look and its site tiles
   timefmt.js                  12 or 24 hours, as this Mac shows them
   newtab, settings, history, source (.html/.js)   internal pages

@@ -35,11 +35,14 @@ mod cdp;
 mod certificate;
 mod closing;
 pub mod command;
+pub mod corners;
 pub mod dialogs;
 pub mod downloads;
 mod find;
 mod fingerprint;
+pub mod frame;
 pub mod full_screen;
+pub mod handover;
 pub mod history;
 pub mod http;
 pub mod http_auth;
@@ -65,6 +68,8 @@ pub mod secrets;
 pub mod split;
 pub mod sqlite;
 pub mod system;
+mod tool_keys;
+pub mod tools;
 pub mod world;
 
 /// What a web view is for.
@@ -94,6 +99,7 @@ pub struct View {
     pub closing: closing::Closing,
     pub protection: fingerprint::Protection,
     pub memory: memory::Told,
+    pub stage: handover::Stage,
     /// DevTools-protocol events with a listener on them.
     pub cdp: RefCell<HashSet<&'static str>>,
     /// Windows no click asked for don't open (Settings).
@@ -182,6 +188,10 @@ pub fn leave() {
     panel::leave();
     full_screen::leave();
     split::leave();
+    corners::leave();
+    frame::leave();
+    tools::leave();
+    handover::leave();
     drop(WAITING.take());
     drop(LATER.take());
     drop(VIEWS.take());
@@ -317,6 +327,7 @@ pub fn of(webview: &Webview) -> Option<Rc<View>> {
         closing: Default::default(),
         protection: Default::default(),
         memory: Default::default(),
+        stage: Default::default(),
         cdp: Default::default(),
         block_popups: Cell::new(true),
     });
@@ -348,6 +359,7 @@ fn parts(webview: &Webview) -> Option<(ICoreWebView2Controller, ICoreWebView2Env
 fn attach(view: &Rc<View>) {
     keys::attach(view);
     if view.kind == Kind::Chrome {
+        see_through(view.container());
         return;
     }
     nav::attach(view);
@@ -361,6 +373,18 @@ fn attach(view: &Rc<View>) {
     closing::attach(view);
     http_auth::attach(view);
     split::attach(view);
+}
+
+/// The chrome is over the page while a list or a panel is open, and there is
+/// nothing in most of it. Without this, Windows leaves out what our own
+/// windows draw below it: the page's round corners, a split's ring. (It is
+/// about painting only: the mouse goes where it went.)
+fn see_through(chrome: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let ex = GetWindowLongPtrW(chrome, GWL_EXSTYLE) | WS_EX_TRANSPARENT.0 as isize;
+        SetWindowLongPtrW(chrome, GWL_EXSTYLE, ex);
+    }
 }
 
 /// The web view is gone.
@@ -471,6 +495,11 @@ const BROWSER_ARGS: &str =
      --test-third-party-cookie-phaseout \
      --disable-background-networking --no-first-run \
      --process-per-site";
+
+/// Windows 11's slim scroll bars, over the page. (All web views of a profile
+/// need the same, like the arguments; WebView2 before 125 has its usual ones.)
+pub const SCROLL_BARS: tauri::webview::ScrollBarStyle =
+    tauri::webview::ScrollBarStyle::FluentOverlay;
 
 /// `BROWSER_ARGS`, and what Settings adds. It stays as it was when Foxlite
 /// started, for the reason above.

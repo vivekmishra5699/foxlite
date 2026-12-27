@@ -110,8 +110,8 @@ static MODE: OnceLock<AppMode> = OnceLock::new();
 const REFRESHED_ENV: &str = "FOXLITE_WEBAPP_REFRESHED";
 
 /// Height (logical px) of the app-mode title bar before the chrome measures
-/// itself — `--app-bar-h` in `src/appmode.css`; the browser's tab row height.
-pub const APP_CHROME_HEIGHT: f64 = 32.0;
+/// itself — `--app-bar-h` in `src/appmode.css`.
+pub const APP_CHROME_HEIGHT: f64 = if cfg!(windows) { 40.0 } else { 32.0 };
 
 /// Menu ids (also in `shortcuts::ACTIONS`).
 pub const MENU_INSTALL: &str = "install-app";

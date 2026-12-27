@@ -108,6 +108,12 @@ pub struct Settings {
     pub block_popups: bool,
     /// Developer: enable the Web Inspector (⌥⌘I, right-click ▸ Inspect Element).
     pub devtools: bool,
+    /// Windows: the developer tools are below the page, not beside it; how
+    /// wide they are there and how high (0 = as Foxlite sees fit). Kept by
+    /// `win/tools.rs`, not by the settings page.
+    pub tools_below: bool,
+    pub tools_width: f64,
+    pub tools_height: f64,
     /// Developer: custom User-Agent string ("" = Safari's, `user_agent.rs`).
     pub user_agent: String,
     /// Appearance: opaque window instead of the frosted-glass vibrancy (less
@@ -216,6 +222,9 @@ impl Default for Settings {
             update_blocklists: true,
             block_popups: true,
             devtools: true,
+            tools_below: false,
+            tools_width: 0.0,
+            tools_height: 0.0,
             user_agent: String::new(),
             reduce_transparency: false,
             graphics_acceleration: true,

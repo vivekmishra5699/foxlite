@@ -669,6 +669,7 @@ fn starting(v: &Rc<View>, args: &ICoreWebView2NavigationStartingEventArgs) {
             crate::dbg_log!("refused {url} in {}: {nav:?}", v.label);
             return cancel();
         }
+        super::native::own_page_comes(v);
     }
     if own.is_none() && scheme_is(&url, "http") {
         let source = {
@@ -897,6 +898,11 @@ fn came(v: &Rc<View>, id: u64, error: bool) {
         };
         s.progress = 0.5;
     }
+    let own = {
+        let s = v.nav.0.borrow();
+        s.own.is_some() || url_util::is_internal(&s.page)
+    };
+    super::handover::came(v, own);
     super::find::moved(v);
     tell_page(v, false);
     tell(v);

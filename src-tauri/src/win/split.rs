@@ -13,18 +13,17 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::corners::{self, RADIUS, RING_LINE};
 use super::pane::{self, Pane};
 use super::{scale_of, top_window, Kind, View};
 use crate::layout::Rect;
 use crate::native_split::{Hooks, Style};
+use crate::panes::RING_OUT;
 
 /// As on a Mac (logical pixels).
-const RING_LINE: f64 = 1.5;
 const GRIP_W: f64 = 2.0;
 const GRIP_H: f64 = 28.0;
 const GRIP_H_HOT: f64 = 44.0;
-/// The page cards' corners, a little larger.
-const RING_RADIUS: f64 = 9.0;
 
 struct Pieces {
     divider: Option<Pane>,
@@ -65,6 +64,7 @@ pub fn set_style(style: Style) {
             }
         }
     });
+    corners::repaint();
 }
 
 /// Tabs say when a click (or Tab) brings the keyboard to them.
@@ -85,19 +85,14 @@ pub(super) fn attach(v: &Rc<View>) {
     };
 }
 
+/// …and the developer tools of tab `label` have it.
+pub(super) fn focused(label: &str) {
+    call(|h| (h.focused)(label));
+}
+
 /// Foxlite quits.
 pub(super) fn leave() {
     drop(WINDOWS.with(|w| std::mem::take(&mut *w.borrow_mut())));
-}
-
-fn pixels(r: Rect, scale: f64) -> RECT {
-    let px = |v: f64| (v * scale).round() as i32;
-    RECT {
-        left: px(r.x),
-        top: px(r.y),
-        right: px(r.right()),
-        bottom: px(r.bottom()),
-    }
 }
 
 /// After a layout pass (the state is locked: nothing here may ask for it).
@@ -128,10 +123,26 @@ pub fn sync(chrome: &Webview, win: &str, divider: Option<Rect>, ring: Option<Rec
     // Above the pages, but below the chrome when that floats over them.
     let chrome_at = v.container();
     if let Some(p) = &mine.divider {
-        place(p, divider.map(|r| pixels(r, scale)), same, chrome_at);
+        place(
+            p,
+            divider.map(|r| corners::pixels(r, scale)),
+            same,
+            chrome_at,
+        );
     }
     if let Some(p) = &mine.ring {
-        let at = ring.map(|r| pixels(r, scale));
+        // (Around the page as it is in whole pixels.)
+        let at = ring.map(|r| {
+            let (x, y) = (r.x + RING_OUT, r.y + RING_OUT);
+            let page = Rect::new(x, y, r.w - 2.0 * RING_OUT, r.h - 2.0 * RING_OUT);
+            let (p, out) = (corners::pixels(page, scale), corners::ring_out(scale));
+            RECT {
+                left: p.left - out,
+                top: p.top - out,
+                right: p.right + out,
+                bottom: p.bottom + out,
+            }
+        });
         if let (Some(r), false) = (at, same) {
             p.shape(outline(r.right - r.left, r.bottom - r.top, scale));
         }
@@ -145,8 +156,7 @@ fn place(p: &Pane, at: Option<RECT>, same: bool, chrome: HWND) {
         None => p.hide(),
         Some(at) => {
             // At the bottom of the pile the chrome would hide them.
-            let floats = unsafe { GetWindow(chrome, GW_HWNDPREV) }.is_err();
-            p.show(at, floats.then_some(chrome));
+            p.show(at, pane::floats(chrome).then_some(chrome));
             if !same {
                 p.redraw();
             }
@@ -154,10 +164,10 @@ fn place(p: &Pane, at: Option<RECT>, same: bool, chrome: HWND) {
     }
 }
 
-/// Only the line of the ring is there.
+/// Only the line of the ring is there. (Its bends are `corners`'.)
 fn outline(w: i32, h: i32, scale: f64) -> HRGN {
     let line = (RING_LINE * scale).round().max(1.0) as i32;
-    let r = (RING_RADIUS * scale).round() as i32;
+    let r = (RADIUS * scale).round() as i32 + corners::ring_out(scale);
     unsafe {
         let all = CreateRoundRectRgn(0, 0, w + 1, h + 1, 2 * r, 2 * r);
         let inner = (r - line).max(0);
@@ -188,7 +198,7 @@ fn new_divider(parent: HWND, win: &str) -> Option<Pane> {
         "Split view divider",
         WINDOW_EX_STYLE(0),
         move |hwnd, message, _, lparam| match message {
-            WM_PAINT => pane::paint(hwnd, draw_divider),
+            WM_PAINT => pane::paint(hwnd, |dc, r| draw_grip(dc, r, HOT.with(Cell::get))),
             WM_SETCURSOR => unsafe {
                 SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
                 Some(LRESULT(1))
@@ -259,15 +269,16 @@ fn hot(hwnd: HWND, on: bool) {
     }
 }
 
-fn draw_divider(dc: HDC, r: RECT) {
+/// A gap that can be dragged, upright or lying. `on`: the pointer has it.
+pub(super) fn draw_grip(dc: HDC, r: RECT, on: bool) {
     let dark = style().dark;
     let frame = crate::tabs::frame_color(dark);
     let back = pane::rgb(frame.0, frame.1, frame.2);
     pane::fill(dc, r, back);
     // (Logical pixels: `GAP` is the divider's width.)
-    let scale = f64::from(r.right) / crate::layout::GAP;
-    let on = HOT.with(Cell::get);
-    let (gw, gh) = (
+    let lying = r.right > r.bottom;
+    let scale = f64::from(r.right.min(r.bottom)) / crate::layout::GAP;
+    let (thick, long) = (
         (GRIP_W * scale).round().max(2.0) as i32,
         ((if on { GRIP_H_HOT } else { GRIP_H }) * scale) as i32,
     );
@@ -277,6 +288,7 @@ fn draw_divider(dc: HDC, r: RECT) {
     } else {
         pane::mix(back, look.text, 0.28)
     };
+    let (gw, gh) = if lying { (long, thick) } else { (thick, long) };
     let left = (r.right - gw) / 2;
     let top = (r.bottom - gh) / 2;
     pane::fill(

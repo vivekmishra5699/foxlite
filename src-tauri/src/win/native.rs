@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::{AppHandle, Webview};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -13,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    adblock, closing, dialogs, downloads, find as finding, keys, nav, of, view, with, Wide,
+    adblock, closing, dialogs, downloads, find as finding, keys, nav, of, view, with, View, Wide,
 };
 use crate::blocklist::RuleSet;
 use crate::native::{
@@ -272,11 +273,10 @@ pub fn bring_to_front(webview: &Webview) {
     });
 }
 
-pub fn set_traffic_lights(_window: &tauri::Window, _visible: bool) {}
-
-#[allow(dead_code)]
-pub fn traffic_lights_visible(_window: &tauri::Window) -> bool {
-    true
+/// The window's own buttons (`frame`).
+#[cfg(debug_assertions)]
+pub fn traffic_lights_visible(window: &tauri::Window) -> bool {
+    window.hwnd().is_ok_and(super::frame::buttons_shown)
 }
 
 pub fn install_key_monitor(handler: KeyHandler) {
@@ -295,22 +295,39 @@ pub fn key_capture_active() -> bool {
     keys::capturing()
 }
 
-// ---- developer tools: a window of their own ---------------------------------------
+// ---- developer tools (`tools` has them; these are about a Mac's) --------------------
 
 pub fn install_inspector_dock(_webview: &Webview) {}
 pub fn inspector_dock_follow(_webview: &Webview) {}
 pub fn inspector_dock_reparent(_webview: &Webview) {}
 pub fn inspector_dock_set_hidden(_webview: &Webview, _hidden: bool) {}
 
-/// Not for Foxlite's own pages, unless this is a development build.
+/// Developers may inspect Foxlite's own pages in debug builds. (A self-test
+/// switches that off to see what a release does.)
+pub static INSPECT_OURS: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
+
+/// Not for Foxlite's own pages.
 pub fn allow_inspector(webview: &Webview, on: bool) {
     let ours = crate::own_pages::shown(webview.label()).is_some();
-    let on = on && (!ours || cfg!(debug_assertions));
-    with(webview, move |v| {
-        if let Ok(s) = unsafe { v.core.Settings() } {
-            let _ = unsafe { s.SetAreDevToolsEnabled(on) };
-        }
-    });
+    let on = on && (!ours || INSPECT_OURS.load(Ordering::Relaxed));
+    with(webview, move |v| set_inspectable(v, on));
+}
+
+/// One of Foxlite's own pages is about to load in `v`: tools that are open on
+/// the page before must not get to see it.
+pub(super) fn own_page_comes(v: &View) {
+    if !INSPECT_OURS.load(Ordering::Relaxed) {
+        set_inspectable(v, false);
+    }
+}
+
+fn set_inspectable(v: &View, on: bool) {
+    if let Ok(s) = unsafe { v.core.Settings() } {
+        let _ = unsafe { s.SetAreDevToolsEnabled(on) };
+    }
+    if !on {
+        super::tools::forbid(v);
+    }
 }
 
 pub fn can_inspect(webview: &Webview) -> bool {
@@ -570,23 +587,6 @@ mod testing {
     pub fn context_menu_titles(_w: &Webview) -> Vec<String> {
         super::super::menus::titles()
     }
-
-    #[derive(Debug, Clone, Default)]
-    pub struct DockReport {
-        pub page: [f64; 4],
-        pub container: Option<[f64; 4]>,
-        pub container_hidden: bool,
-        pub inspector: Option<[f64; 4]>,
-        pub window_h: f64,
-    }
-
-    pub fn inspector_dock_report(_webview: &Webview) -> DockReport {
-        DockReport::default()
-    }
-
-    pub fn inspector_attach(_webview: &Webview) {}
-
-    pub fn inspector_frontend_eval(_webview: &Webview, _js: &'static str) {}
 
     pub fn safe_browsing_warning_shown(_webview: &Webview) -> bool {
         false

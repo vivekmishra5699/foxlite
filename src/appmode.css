@@ -19,6 +19,12 @@
 body.app-mode {
   --app-bar-h: var(--tabbar-h);
 }
+/* On Windows a little more: 40 = 6 + 28 + 6. */
+body.os-windows.app-mode {
+  --app-bar-h: 40px;
+  /* (The page below reaches the window's edges: Windows' own corners.) */
+  --radius-win: 0px;
+}
 
 /* Browser-only parts of the chrome. */
 body.app-mode #tabbar,
@@ -41,9 +47,10 @@ body.app-mode #toolbar {
   height: var(--app-bar-h);
   padding: var(--space-05) var(--space-2) var(--space-05) var(--traffic-inset, 78px);
 }
-/* Windows/Linux draw a native title bar above us: no traffic-light inset. */
+/* Windows: no traffic lights, but the window's buttons at the other end. */
 body.app-mode:not(.os-macos) #toolbar {
   padding-left: var(--space-2);
+  padding-right: calc(var(--window-buttons) + var(--space-1));
 }
 body.app-mode #toolbar button.icon {
   width: var(--h-md);
@@ -120,6 +127,6 @@ body.app-mode #toolbar button.icon {
 
 /* The toast sits inside the bar (the chrome is only as tall as the bar). */
 body.app-mode #toast {
-  top: var(--space-05);
+  top: calc((var(--app-bar-h) - var(--h-md)) / 2);
   height: var(--h-md);
 }

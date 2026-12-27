@@ -15,10 +15,10 @@
 
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, LogicalSize, Manager};
+use tauri::{AppHandle, Manager};
 
 use super::{check, chrome_probe, fw, Step};
-use crate::layout::{self, Layout, Rect};
+use crate::layout::{self, Layout, Prefs, Rect};
 use crate::{commands, menu, native, state, store, tabs};
 
 const WIN: &str = state::MAIN_WINDOW;
@@ -71,13 +71,14 @@ fn check_frames(app: &AppHandle, what: &str) -> Option<layout::Geometry> {
         page.is_some_and(|p| near(p, g.page)),
         format!("{page:?} want {:?}", g.page),
     );
+    #[cfg(windows)]
+    check_edges(app, what, &g);
     let window = app.get_window(WIN);
-    // (Windows' own title bar has the buttons.)
-    if let Some(window) = window.filter(|_| cfg!(target_os = "macos")) {
+    if let Some(window) = window {
         let lights = native::traffic_lights_visible(&window);
         check(
             &format!(
-                "{what}: traffic lights {}",
+                "{what}: the window's own buttons {}",
                 if g.lights { "shown" } else { "hidden" }
             ),
             lights == g.lights,
@@ -85,6 +86,43 @@ fn check_frames(app: &AppHandle, what: &str) -> Option<layout::Geometry> {
         );
     }
     Some(g)
+}
+
+/// To the pixel: the gap is the same on every side of the page that has one,
+/// each of its corners is round, and the window's buttons are in its corner.
+#[cfg(windows)]
+fn check_edges(app: &AppHandle, what: &str, g: &layout::Geometry) {
+    use crate::win::{corners, frame};
+    let Some(window) = app.get_window(WIN) else {
+        return;
+    };
+    let (Ok(scale), Ok(size), Ok(hwnd)) =
+        (window.scale_factor(), window.inner_size(), window.hwnd())
+    else {
+        return;
+    };
+    let (w, h) = (size.width as i32, size.height as i32);
+    let page = corners::pixels(g.page, scale);
+    let gap = (layout::GAP * scale).round() as i32;
+    let sides = [w - page.right, h - page.bottom];
+    check(
+        &format!("{what}: the same gap at the page's edges"),
+        sides == [gap; 2] && (page.left == gap || g.page.x > 40.0),
+        format!("left {}, right and bottom {sides:?}, want {gap}", page.left),
+    );
+    check(
+        &format!("{what}: the page's corners are round"),
+        corners::shown(WIN) == 4,
+        format!("{} of 4", corners::shown(WIN)),
+    );
+    if g.title_row > 0.0 {
+        let at = frame::buttons_at(hwnd);
+        check(
+            &format!("{what}: minimise, maximise and close in the corner"),
+            at.is_some_and(|b| b.right == w && b.top == 0),
+            format!("{at:?} in a window {w} wide"),
+        );
+    }
 }
 
 /// Run JS in the chrome and check its (JSON) answer.
@@ -156,7 +194,7 @@ fn layout_now(app: &AppHandle) -> layout::Prefs {
 
 fn set_size(app: &AppHandle, w: f64, h: f64) {
     if let Some(window) = app.get_window(WIN) {
-        let _ = window.set_size(LogicalSize::new(w, h));
+        crate::layout::set_inner_size(&window, w, h);
     }
 }
 
@@ -265,15 +303,21 @@ pub const STEPS: &[Step] = &[
         run: |app| {
             let h = fw(app).chrome_height;
             check(
-                "compact: one 32px row (+ the bookmarks bar)",
-                (h - 32.0).abs() < 1.0 || (h - 62.0).abs() < 1.0,
+                "compact: one row (+ the bookmarks bar)",
+                [false, true].iter().any(|bar| {
+                    let p = Prefs {
+                        layout: Layout::Compact,
+                        ..Default::default()
+                    };
+                    (h - layout::initial_strip_height(p, *bar)).abs() < 1.0
+                }),
                 h,
             );
             check_frames(app, "compact");
             probe(
                 app,
                 "compact: tabs, address and buttons share one row",
-                "(() => { const t = document.getElementById('tabbar').getBoundingClientRect(), a = document.getElementById('address-box').getBoundingClientRect(), b = document.getElementById('back').getBoundingClientRect(); return document.body.classList.contains('compact') && Math.abs((t.top + t.bottom) / 2 - (a.top + a.bottom) / 2) < 2 && Math.abs((b.top + b.bottom) / 2 - 16) < 2 })()",
+                "(() => { const t = document.getElementById('tabbar').getBoundingClientRect(), a = document.getElementById('address-box').getBoundingClientRect(), b = document.getElementById('back').getBoundingClientRect(); return document.body.classList.contains('compact') && Math.abs((t.top + t.bottom) / 2 - (a.top + a.bottom) / 2) < 2 && Math.abs((b.top + b.bottom) / 2 - (t.top + t.bottom) / 2) < 2 })()",
                 |v| *v == true,
             );
             commands::set_layout(app.clone(), "sidebar".into());
@@ -287,7 +331,7 @@ pub const STEPS: &[Step] = &[
                 check(
                     "sidebar: a 256px column, the page right of it",
                     g.chrome.w == layout::SIDEBAR_WIDTH
-                        && g.page.x == layout::SIDEBAR_WIDTH + layout::GAP,
+                        && g.page.x == layout::SIDEBAR_WIDTH + layout::BESIDE_SIDEBAR,
                     format!("{g:?}"),
                 );
             }
@@ -307,7 +351,8 @@ pub const STEPS: &[Step] = &[
             if let Some(g) = check_frames(app, "rail") {
                 check(
                     "rail: 52px of icons, lights hidden",
-                    g.chrome.w == layout::RAIL_WIDTH && !g.lights,
+                    // (Windows' buttons aren't in its way.)
+                    g.chrome.w == layout::RAIL_WIDTH && g.lights == cfg!(windows),
                     format!("{g:?}"),
                 );
             }
@@ -338,7 +383,7 @@ pub const STEPS: &[Step] = &[
                     "rail revealed: the sidebar floats over the page, which stays put",
                     g.chrome.w == layout::SIDEBAR_WIDTH + layout::FLOAT_MARGIN
                         && g.raised
-                        && g.page.x == layout::RAIL_WIDTH + layout::GAP,
+                        && g.page.x == layout::RAIL_WIDTH + layout::BESIDE_SIDEBAR,
                     format!("{g:?}"),
                 );
             }
@@ -599,8 +644,8 @@ pub const STEPS: &[Step] = &[
             check_frames(app, "full screen");
             probe(
                 app,
-                "full screen: no room kept for the traffic lights",
-                "document.body.classList.contains('fullscreen') && parseFloat(getComputedStyle(document.getElementById('bars')).paddingLeft) < 20",
+                "full screen: no room kept for the window's own buttons",
+                "document.body.classList.contains('fullscreen') && ['paddingLeft', 'paddingRight'].every((side) => parseFloat(getComputedStyle(document.getElementById('bars'))[side]) < 20)",
                 |v| *v == true,
             );
             if let Some(window) = app.get_window(WIN) {
