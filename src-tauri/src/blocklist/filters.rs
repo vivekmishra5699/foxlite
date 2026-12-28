@@ -190,7 +190,11 @@ impl Converter {
     pub fn finish(mut self, generated: &str, sources: Vec<Source>) -> Result<Converted, String> {
         // Without the lists that know YouTube: our own few filters for it.
         if self.text[0][1].is_empty() {
-            self.text[0][1].push_str(OWN);
+            // (By line: git may have given the file Windows' line ends.)
+            for line in OWN.lines() {
+                self.text[0][1].push_str(line);
+                self.text[0][1].push('\n');
+            }
         }
         let mut meta = Meta {
             generated: generated.into(),
