@@ -234,8 +234,21 @@ pub fn made_up(url: &str) -> bool {
         || is_internal(url))
 }
 
-/// `url` as it is shown and kept: without the login that may be in it
-/// (`https://name:password@site/`).
+/// `url` as it is shown and kept: without a login ([`without_login`]), and
+/// without the words a link wants the page scrolled to (`#:~:text=some%20words`,
+/// a text fragment) — those are no part of where the page is.
+pub fn plain(url: &str) -> Cow<'_, str> {
+    let url = without_login(url);
+    let Some(at) = url.find(":~:") else {
+        return url;
+    };
+    match url.find('#') {
+        Some(hash) if hash < at => Cow::Owned(url[..at].trim_end_matches('#').to_string()),
+        _ => url,
+    }
+}
+
+/// `url` without the login that may be in it (`https://name:password@site/`).
 pub fn without_login(url: &str) -> Cow<'_, str> {
     if !url.contains('@') {
         return Cow::Borrowed(url);
@@ -299,7 +312,7 @@ pub fn popup_title(url: &str, title: &str) -> String {
     let who = whose(url);
     match crate::http_auth::tame(title) {
         t if t.is_empty() => who,
-        t => format!("{who} — {t}"),
+        t => format!("{who} · {t}"),
     }
 }
 
@@ -567,6 +580,28 @@ mod tests {
     }
 
     #[test]
+    fn words_to_scroll_to_are_no_part_of_an_address() {
+        for (url, kept) in [
+            (
+                "https://a.example/x#:~:text=some%20words",
+                "https://a.example/x",
+            ),
+            (
+                "https://a.example/x#part:~:text=words",
+                "https://a.example/x#part",
+            ),
+            ("https://me:pw@a.example/#:~:text=a,b", "https://a.example/"),
+            (
+                "https://a.example/x?q=:~:text",
+                "https://a.example/x?q=:~:text",
+            ),
+            ("https://a.example/x#part", "https://a.example/x#part"),
+        ] {
+            assert_eq!(plain(url), kept);
+        }
+    }
+
+    #[test]
     fn a_login_in_an_address_is_left_out() {
         let w = |u: &str| without_login(u).into_owned();
         assert_eq!(
@@ -636,18 +671,18 @@ mod tests {
         let t = popup_title;
         assert_eq!(
             t("https://accounts.google.com/o/oauth2?x", "Sign in"),
-            "accounts.google.com — Sign in"
+            "accounts.google.com · Sign in"
         );
         assert_eq!(t("https://a.example/", " "), "a.example");
-        assert_eq!(t("http://a.example/", "Bank"), "http://a.example — Bank");
+        assert_eq!(t("http://a.example/", "Bank"), "http://a.example · Bank");
         assert_eq!(t("https://a.example:8443/", ""), "a.example:8443");
         // Nothing there yet, or written into it by the page that opened it.
-        assert_eq!(t("", "google.com"), "about:blank — google.com");
-        assert_eq!(t("about:blank", "Google"), "about:blank — Google");
-        assert_eq!(t("data:text/html,x", "Google"), "data: — Google");
+        assert_eq!(t("", "google.com"), "about:blank · google.com");
+        assert_eq!(t("about:blank", "Google"), "about:blank · Google");
+        assert_eq!(t("data:text/html,x", "Google"), "data: · Google");
         assert_eq!(
             t("blob:https://evil.example/1", "Bank"),
-            "evil.example — Bank"
+            "evil.example · Bank"
         );
         assert_eq!(t("https://google.com@evil.example/", ""), "evil.example");
         // A long name keeps the end that counts.
@@ -663,7 +698,7 @@ mod tests {
         assert!(t("https://аpple.com/", "").starts_with("xn--"));
         assert_eq!(
             t("https://a.example/", "x\u{202e}y\nz"),
-            "a.example — x y z"
+            "a.example · x y z"
         );
     }
 }

@@ -87,6 +87,9 @@
 body.opaque {
   --float-bg: var(--frame);
 }
+body.os-windows {
+  --float-bg: var(--glass);
+}
 /* Windows (see above). */
 body.os-windows {
   --tab-h: var(--h-lg);
@@ -952,7 +955,7 @@ body.private #address-box:not(:focus-within) {
   max-height: 420px;
   padding: var(--space-15);
   border-radius: var(--radius-lg);
-  background: var(--bg-elev);
+  background: var(--panel);
   color: var(--text);
   box-shadow: var(--shadow);
   user-select: none;
@@ -1075,6 +1078,167 @@ body.vertical #dl-panel {
   color: var(--text-dim);
 }
 
+/* ---- The ☰ panel (Windows, app_menu.js). The row in use has the focus,
+   from the pointer or the keyboard: one is lit at a time. ---- */
+#app-menu {
+  position: fixed;
+  z-index: 17;
+  display: none;
+  width: 320px;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  outline: none;
+  user-select: none;
+  transform-origin: top right;
+}
+body.vertical #app-menu {
+  transform-origin: top left;
+}
+#app-menu.show {
+  display: block;
+  animation: fx-pop var(--dur-slow) var(--ease-spring);
+}
+.am-page {
+  max-height: var(--room, 80vh);
+  padding: var(--space-15);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+  overscroll-behavior: contain;
+}
+.am-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 34px;
+  padding: 0 var(--space-3) 0 var(--space-25);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-base);
+  text-align: left;
+  cursor: default;
+  outline: none;
+}
+.am-row:focus,
+.am-zoom button:focus {
+  background: var(--row-sel);
+}
+.am-row:focus-visible,
+.am-zoom button:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--focus);
+}
+.am-row:disabled {
+  color: var(--text-dim);
+  opacity: 0.6;
+}
+.am-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  color: var(--icon);
+}
+.am-mark .icon,
+.am-mark img {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+}
+.am-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.am-keys {
+  flex: none;
+  font-size: var(--text-sm);
+  color: var(--text-dim);
+}
+.am-more {
+  flex: none;
+  display: grid;
+  margin-right: -2px;
+  color: var(--text-dim);
+}
+.am-more .icon {
+  width: 14px;
+  height: 14px;
+}
+.am-line {
+  height: 1px;
+  margin: var(--space-15) var(--space-25);
+  background: var(--border);
+}
+.am-head {
+  margin-top: var(--space-15);
+  padding: var(--space-25) var(--space-25) var(--space-15);
+  border-top: 1px solid var(--border);
+  font-size: var(--text-sm);
+  color: var(--text-dim);
+}
+/* A submenu's name, which leads back. */
+.am-back {
+  min-height: 36px;
+  margin-bottom: var(--space-1);
+  font-weight: var(--weight-strong);
+}
+.am-update {
+  color: var(--accent);
+  font-weight: var(--weight-medium);
+}
+.am-update .am-mark {
+  color: inherit;
+}
+.am-zoom {
+  gap: var(--space-05);
+  padding-right: var(--space-05);
+}
+.am-zoom .am-text {
+  margin-left: var(--space-25);
+}
+.am-zoom button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: var(--h-md);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--icon);
+  font: inherit;
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+  outline: none;
+}
+.am-zoom button .icon {
+  width: 16px;
+  height: 16px;
+}
+.am-zoom button[data-id="zoom-reset"] {
+  width: 48px;
+  color: var(--text);
+}
+/* (Apart from the zoom: it is another thing.) */
+.am-zoom button[data-id="fullscreen"] {
+  margin-left: var(--space-2);
+}
+#menu[aria-expanded="true"] {
+  background: var(--ctl-hover);
+}
+
 /* ---- Bookmarks bar: capsule items, glass on hover ---- */
 #bookmarks {
   display: none;
@@ -1116,11 +1280,6 @@ body.show-bookmarks #bookmarks {
   text-overflow: ellipsis;
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
-}
-.bm-empty {
-  padding: 0 var(--space-25);
-  color: var(--text-dim);
-  font-size: var(--text-sm);
 }
 
 /* ---- Find bar ---- */
@@ -1200,7 +1359,7 @@ body.show-find #find-box {
   height: var(--h-lg);
   padding: 0 var(--space-1) 0 var(--space-3);
   border-radius: var(--radius-ctl);
-  background: var(--bg-elev);
+  background: var(--panel);
   color: var(--text);
   font-size: var(--text-md);
   font-weight: var(--weight-medium);
@@ -1517,9 +1676,6 @@ body.vertical .bm span:last-child {
   font-size: var(--text-md);
   font-weight: var(--weight-regular);
 }
-body.vertical .bm-empty {
-  display: none;
-}
 body.vertical #toast {
   top: auto;
   bottom: var(--space-25);
@@ -1833,7 +1989,7 @@ body.collapsed.shown #chrome {
   max-width: calc(100vw - 40px);
   padding: var(--space-2);
   border-radius: var(--radius-xl);
-  background: var(--bg-elev);
+  background: var(--panel);
   box-shadow: var(--shadow);
 }
 #switcher.show .sw-panel {

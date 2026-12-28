@@ -65,13 +65,13 @@
         <button id="zoom-pill" title="Reset zoom (⌘0)"></button>
         <div id="progress"></div>
       </div>
-      <span id="private-badge" title="Private tab — nothing here is saved to history, and its cookies are erased when you close it"><i data-icon="venetian-mask" data-filled></i>Private</span>
+      <span id="private-badge" title="Private tab. Nothing here is saved to history, and its cookies are erased when you close it"><i data-icon="venetian-mask" data-filled></i>Private</span>
       <!-- The window's profile, once there is more than one (profile_badge.js). -->
       <button id="profile-badge" hidden><i class="profile-dot"></i><span></span></button>
       <button id="star" class="icon" title="Bookmark this page (⌘D)" aria-label="Bookmark this page"></button>
       <!-- Downloads: shown once there are any; ring = progress. -->
       <button id="dl" class="icon" title="Downloads" aria-label="Downloads"></button>
-      <button id="menu" class="icon" title="Menu" aria-label="Menu"><i data-icon="menu"></i></button>
+      <button id="menu" class="icon" title="Menu" aria-label="Menu" aria-haspopup="menu"><i data-icon="menu"></i></button>
     </div>
     </div>
     <!-- Bookmarks bar (shown per settings). -->
@@ -107,6 +107,8 @@
       </div>
       <div id="dl-list"></div>
     </div>
+    <!-- The ☰ menu on Windows (app_menu.js; a Mac pops a native one). -->
+    <div id="app-menu" role="menu" aria-label="Menu" tabindex="-1"></div>
     <!-- Transient notice (downloads). -->
     <div id="toast" role="status"></div>
     <!-- ⌃⇥ tab switcher: cards of the most recently used tabs, over the page. -->

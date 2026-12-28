@@ -27,7 +27,7 @@ export function createProfileBadge({ onClick, fit }) {
       if (p) {
         badge.dataset.g = p.color;
         label.textContent = p.name;
-        badge.title = `This window's profile: ${p.name} — logins and history are separate per profile`;
+        badge.title = `This window's profile: ${p.name}. Logins and history are separate per profile`;
         badge.setAttribute("aria-label", `Profile: ${p.name}`);
       }
       fit();

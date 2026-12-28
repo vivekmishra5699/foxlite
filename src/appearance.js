@@ -3,16 +3,44 @@
 // user's accent colour. Centralised so "system" theme, palettes and a custom
 // accent behave identically everywhere.
 
-/// Colour themes defined in theme.css (`data-palette`), in display order.
+import { invoke, listen } from "./ipc.js";
+import { WINDOWS } from "./platform.js";
+
+/// Colour themes defined in theme.css (`data-palette`), in display order. The
+/// first is what Foxlite comes with.
 export const PALETTES = [
+  { id: "ink", name: "Ink" },
   { id: "foxlite", name: "Foxlite" },
-  { id: "graphite", name: "Graphite" },
-  { id: "ocean", name: "Ocean" },
-  { id: "forest", name: "Forest" },
-  { id: "rose", name: "Rosé" },
-  { id: "lavender", name: "Lavender" },
-  { id: "sand", name: "Sand" },
+  { id: "midnight", name: "Midnight" },
+  { id: "aurora", name: "Aurora" },
+  { id: "dusk", name: "Dusk" },
 ];
+
+/// …and those people make themselves (Windows, where the window is painted in
+/// them): theme_editor.js changes one, custom_theme.rs says how it looks.
+export const ownId = (theme) => `own-${theme.id}`;
+export function ownThemes(settings) {
+  return WINDOWS ? (settings.own_themes || []).map((theme) => ({ id: ownId(theme), name: theme.name, theme })) : [];
+}
+
+/// Their styles stand beside those of theme.css.
+const made = new Map();
+let sheet = null;
+function dressOwn(themes) {
+  for (const theme of themes) made.set(ownId(theme), theme.css);
+  if (!made.size) return;
+  if (!sheet) {
+    sheet = new CSSStyleSheet();
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  }
+  const rules = [...made].map(([id, css]) => {
+    const me = `[data-palette="${id}"]`;
+    return `${me}{${css.dark}}[data-theme="light"]${me},[data-theme="light"] ${me}{${css.light}}`;
+  });
+  sheet.replaceSync(rules.join(""));
+}
+// Somebody is at one: the whole window follows, before anything is saved.
+if (WINDOWS) listen("theme-tried", ({ payload }) => dressOwn([payload]));
 
 export function resolveTheme(theme) {
   if (theme === "system") {
@@ -45,14 +73,17 @@ function labelOn(hex) {
 }
 
 // Apply theme, palette + accent from a settings-like object ({ theme, palette,
-// accent }). An empty accent means "the colour theme's own accent" (which has
+// accent, own_themes }). An empty accent means "the colour theme's own accent" (which has
 // a light and a dark variant); any other value overrides it. The soft / hover
 // accent variants derive from `--accent` in theme.css via color-mix, so
 // overriding `--accent` here recolours the entire UI.
-export function applyAppearance({ theme, palette, accent } = {}) {
+export function applyAppearance({ theme, palette, accent, own_themes } = {}) {
   const root = document.documentElement;
+  worn = { theme, palette, accent, own_themes };
+  const own = ownThemes(worn);
+  dressOwn(own.map((o) => o.theme));
   root.dataset.theme = resolveTheme(theme);
-  root.dataset.palette = PALETTES.some((p) => p.id === palette) ? palette : "foxlite";
+  root.dataset.palette = [...PALETTES, ...own].some((p) => p.id === palette) ? palette : PALETTES[0].id;
   if (accent) {
     root.style.setProperty("--accent", accent);
     root.style.setProperty("--accent-text", labelOn(accent));
@@ -61,3 +92,20 @@ export function applyAppearance({ theme, palette, accent } = {}) {
     root.style.removeProperty("--accent-text");
   }
 }
+
+// The OS flipped light / dark while the theme setting is "system".
+let worn = null;
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+  if (worn?.theme === "system") applyAppearance(worn);
+});
+
+/// For a page without settings of its own to show: it looks as the settings
+/// say, also after they change in another tab or window.
+export function followAppearance() {
+  const dress = () => invoke("get_settings").then(applyAppearance);
+  listen("settings-changed", dress);
+  return dress();
+}
+
+// (theme.css: the window is painted there, and pages let it through.)
+if (WINDOWS) document.documentElement.dataset.os = "windows";

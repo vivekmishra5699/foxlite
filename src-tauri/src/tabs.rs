@@ -277,7 +277,7 @@ pub fn focused_chrome_label(app: &AppHandle) -> String {
 // ---- tab records ------------------------------------------------------------
 
 fn new_tab_record(default_zoom: f64, id: usize, url: String, page: String, incognito: bool) -> Tab {
-    let shown = url_util::without_login(&url).into_owned();
+    let shown = url_util::plain(&url).into_owned();
     Tab {
         id,
         first_load: (shown != url).then_some(url),
@@ -550,7 +550,7 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         .on_new_window(move |url, features| {
             // The pop-up blocker (on a Mac WebKit's own, before this).
             #[cfg(windows)]
-            if crate::win::links::unasked(&label_for(id)) {
+            if crate::win::links::unwanted(&label_for(id), url.as_str()) {
                 return NewWindowResponse::Deny;
             }
             // An agent tab's page opening a window or tab: another tab of
@@ -623,7 +623,13 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         // whatever window its tab is in — never another one's logins.)
         builder = builder.data_store_identifier(store);
     }
-    if transparent {
+    if cfg!(windows) {
+        // The window's glass is seen through a page of Foxlite's own, and
+        // until its first page is there through any (`win::handover`).
+        if !agent_tab {
+            builder = builder.transparent(true);
+        }
+    } else if transparent {
         // Frosted internal page: same translucent under-page tint as the chrome
         // so exposed areas never flash black — or the solid frame colour when
         // transparency is reduced.
@@ -632,9 +638,6 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         } else {
             builder.transparent(true).background_color(FRAME_TINT)
         };
-    } else if cfg!(windows) && !agent_tab {
-        // Until its first page is there (`win::handover`).
-        builder = builder.background_color(frame_color(dark));
     }
     if !user_agent.is_empty() {
         builder = builder.user_agent(&user_agent);
@@ -648,7 +651,7 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         if in_front {
             emit_now(app);
         }
-        tauri::LogicalPosition::new(-size.width - 100.0, pos.y)
+        layout::aside(pos, size)
     };
     #[cfg(not(windows))]
     let made_at = pos;
@@ -697,7 +700,11 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
             crate::win::handover::made(&view, own);
             if let (Some(true), Ok(hwnd)) = (shown, window.hwnd()) {
                 crate::win::handover::begin(hwnd, std::slice::from_ref(&label));
-                layout::put(&view, pos, size);
+                if layout::waits_aside(&view, pos, size) {
+                    layout::note_created(app, &label, made_at, size);
+                } else {
+                    layout::put(&view, pos, size);
+                }
             }
         }
         // Loads, as WebView2 tells of them: before the first one starts.
@@ -1333,7 +1340,7 @@ fn apply_url(app: &AppHandle, id: usize, url: &str, came: bool) -> bool {
             .tab_mut(id)
             .is_some_and(|tab| show_made_up(tab, url));
     }
-    let url = &*url_util::without_login(url);
+    let url = &*url_util::plain(url);
     let internal = url_util::is_internal(url);
     // The site's zoom for a normal tab and for a private one (which may
     // have its own, kept in memory — `sites::zoom_for`).
@@ -1502,6 +1509,7 @@ fn on_nav_state(app: &AppHandle, id: usize, nav: NavState) {
     }
     if let Some(before) = nav.page_before.filter(|p| !p.is_empty()) {
         crate::reader::moved(app, id, &before, &nav.page);
+        crate::pages_read::moved(app, id, &before, &nav.page);
     }
     if changed {
         emit_current(app);
@@ -1624,6 +1632,7 @@ fn on_page_loaded(app: &AppHandle, id: usize, finished: bool, url: String) {
     }
     if finished && !failed {
         crate::reader::check(app, id);
+        crate::pages_read::check(app, id);
     }
     if let Some(label) = fetch_favicon {
         if let Some(view) = app.get_webview(&label) {
@@ -2454,23 +2463,28 @@ pub fn discard_idle(app: &AppHandle) {
     if threshold_min == 0 {
         return;
     }
-    #[cfg(windows)]
-    let threshold_min = crate::win::memory::sleep_after(threshold_min);
-    let threshold = Duration::from_secs(threshold_min * 60);
     let now = Instant::now();
     let ids: Vec<usize> = {
         let state = state::lock(app);
-        state
+        let mut behind: Vec<(Instant, &Tab)> = state
             .all_tabs()
             .filter(|t| !state.is_shown(t.id) && may_sleep(t) && !t.audible)
-            .filter(|t| {
-                t.last_active
-                    .is_some_and(|la| now.duration_since(la) >= threshold)
+            .filter_map(|t| Some((t.last_active?, t)))
+            .collect();
+        behind.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
+        behind
+            .into_iter()
+            .enumerate()
+            .filter(|(_newer, (last, t))| {
+                #[cfg(windows)]
+                let threshold_min = crate::win::memory::sleep_after(threshold_min, *_newer);
+                let threshold = Duration::from_secs(threshold_min * 60);
+                // An agent tab sleeps like any other — idle since the agent
+                // last used it, and never while a call is working in it.
+                now.duration_since(*last) >= threshold
+                    && (t.agent.is_none() || crate::agent::idle_for(t.id, threshold))
             })
-            // An agent tab sleeps like any other — idle since the agent last
-            // used it, and never while a call is working in it.
-            .filter(|t| t.agent.is_none() || crate::agent::idle_for(t.id, threshold))
-            .map(|t| t.id)
+            .map(|(_, (_, t))| t.id)
             .collect()
     };
     discard_tabs(app, &ids);

@@ -37,6 +37,9 @@ html {
 [data-theme="light"] .sidebar {
   background: rgba(255, 255, 255, 0.28);
 }
+[data-os="windows"] .sidebar {
+  background: none;
+}
 .brand {
   display: flex;
   align-items: center;
@@ -402,51 +405,21 @@ a.button.to-pane {
   display: inline-flex;
 }
 
-/* Segmented control (theme): a capsule track, the chosen item a lifted
-   capsule inside it (32 = 2 + 28 + 2, concentric). */
-.seg {
-  display: inline-flex;
-  gap: var(--space-05);
-  padding: var(--space-05);
-  border: 0;
-  border-radius: var(--radius-pill);
-  background: var(--field);
-  box-shadow: inset 0 0 0 0.5px var(--border-strong);
-}
-.seg button {
-  height: var(--h-md);
-  padding: 0 var(--space-4);
-  border: none;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  box-shadow: none;
-  color: var(--text-dim);
-}
-.seg button:hover {
-  background: var(--field-hover);
-  color: var(--text);
-}
-.seg button:active {
-  transform: none;
-}
-.seg button.active {
-  background: var(--ctl-strong);
-  color: var(--text);
-  box-shadow: var(--lift);
-}
-[data-theme="light"] .seg button.active {
-  background: #fff;
-}
-
 /* Colour themes: a grid of live previews. Each preview carries
    data-palette, so theme.css paints it with that palette (in the current
    light / dark mode) without touching the page. The preview is a tiny
    Foxlite: a tab strip of capsules over a floating page. */
 .palettes {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: var(--space-3);
   padding: var(--space-1) 0 var(--space-1);
+}
+/* The theme of one's own: its editor, under the cards. */
+.pal-make {
+  margin-top: var(--space-2);
+  padding: var(--space-5) var(--space-1) 0;
+  border-top: 1px solid var(--border);
 }
 .pal {
   display: flex;
@@ -484,14 +457,24 @@ a.button.to-pane {
   position: relative;
   display: flex;
   flex-direction: column;
-  height: 58px;
-  padding: var(--space-15);
-  gap: 5px;
+  height: 72px;
+  padding: var(--space-2);
+  gap: 6px;
   border-radius: 12px;
   background: var(--bg);
   box-shadow: inset 0 0 0 0.5px var(--border-strong), 0 0 0 2px var(--sel, transparent);
   overflow: hidden;
   transition: box-shadow var(--dur-fast) var(--ease-out), transform var(--dur) var(--ease-spring);
+}
+/* Windows: the window's glass, as sheet.rs paints it. */
+[data-os="windows"] .pal-prev {
+  background: var(--glass);
+}
+[data-os="windows"] .pal-page {
+  background: rgba(255, 255, 255, 0.09);
+}
+[data-os="windows"][data-theme="light"] .pal-page {
+  background: rgba(255, 255, 255, 0.72);
 }
 .pal:hover .pal-prev {
   transform: translateY(-1px);
@@ -530,6 +513,27 @@ a.button.to-pane {
   padding: 5px 6px;
   border-radius: 6px;
   background: var(--bg-elev);
+}
+.pal-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The place of the next one. */
+.pal-new .pal-prev {
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  box-shadow: none;
+  border: 1.5px dashed var(--border-strong);
+}
+.pal-new:hover .pal-prev {
+  box-shadow: none;
+  background: var(--bg-hover);
+}
+.pal-new svg.icon {
+  width: 18px;
+  height: 18px;
 }
 .pal-line {
   height: 4px;
@@ -1115,7 +1119,7 @@ button.mini {
     max-width: calc(100% - 2 * var(--space-4));
     padding: var(--space-15);
     border-radius: var(--radius-lg);
-    background: var(--bg-elev);
+    background: var(--panel);
     box-shadow: var(--shadow);
   }
   .nav.open {
@@ -1140,7 +1144,7 @@ button.mini {
     justify-self: start;
   }
   .palettes {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 

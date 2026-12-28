@@ -2,7 +2,9 @@
 // page. Attaches to a text input and shows a dropdown of
 //   - the most recent pages when the box is focused with nothing typed, and
 //   - matching bookmarks + history (past searches shown as searches) while
-//     typing, with a "Search for / Go to <typed text>" row first;
+//     typing, with a "Search for / Go to <typed text>" row first, and
+//   - below those, pages that were read and say what is typed, wherever in
+//     their text (`search_pages`);
 // plus the inline host completion ("git" → "github.com" with the rest
 // selected). ↑/↓ move the highlight (filling the box Chrome-style), ↵ opens
 // the highlighted row (or the typed text), Esc closes, click picks.
@@ -61,6 +63,12 @@ function mark(el, text, words) {
   }
   el.replaceChildren(...parts, text.slice(done));
 }
+
+/// Pages that say it: how many are shown, from how many letters on, and how
+/// many of the other rows leave room for them.
+const SAID = 2;
+const SAID_FROM = 4;
+const WITH_SAID = 6;
 
 let panels = 0;
 
@@ -266,6 +274,16 @@ export function attachSuggest(
         group.append(" · ", dot, name);
         sub.append(group);
       }
+    } else if (row.kind === "said") {
+      el.classList.add("sg-said");
+      if (row.favicon) paintFavicon(glyph, row.favicon);
+      else glyph.innerHTML = icon("globe");
+      title.textContent = row.title || hostOf(row.url);
+      for (const { text, hit } of row.snippet) {
+        const part = hit ? document.createElement("b") : document.createTextNode("");
+        part.textContent = text;
+        subText.append(part);
+      }
     } else {
       if (row.favicon) paintFavicon(glyph, row.favicon);
       else glyph.innerHTML = icon(row.kind === "bookmark" ? "star" : "globe");
@@ -293,7 +311,15 @@ export function attachSuggest(
         : rows.length === 1 ? "1 open tab" : `${rows.length} open tabs`;
       kids.push(head);
     }
-    rows.forEach((r, i) => kids.push(rowEl(r, i)));
+    rows.forEach((r, i) => {
+      if (r.kind === "said" && rows[i - 1]?.kind !== "said") {
+        const head = document.createElement("div");
+        head.className = "sg-head";
+        head.textContent = "In pages you've read";
+        kids.push(head);
+      }
+      kids.push(rowEl(r, i));
+    });
     panel.replaceChildren(...kids);
     panel.classList.toggle("found", !!typed.trim());
     if (!open) {
@@ -378,7 +404,23 @@ export function attachSuggest(
     }
     sel = now ? 0 : -1;
     render();
+    if (now.length >= SAID_FROM && !bang && !looksLikeUrl(now)) lookupSaid(now, my);
   }, 50);
+
+  /// Pages that say it: they take a moment longer, and come below what is
+  /// there already.
+  const lookupSaid = debounce(async (text, my) => {
+    const found = my === seq && (await invoke("search_pages", { query: text, offset: 0, limit: SAID }).catch(() => null));
+    if (!found || my !== seq || !open || tabSearch) return;
+    const there = new Set(rows.map((r) => r.url));
+    const said = found.hits
+      .filter((h) => !there.has(h.url))
+      .map((h) => ({ ...h, kind: "said", favicon: found.favicons[hostOf(h.url).split(":")[0]] }));
+    // (Not under the pointer or the arrow keys: those are at a row by now.)
+    if (!said.length || sel > 0) return;
+    rows = [...rows.slice(0, WITH_SAID), ...said];
+    render();
+  }, 120);
 
   function query(text) {
     typed = text;
@@ -417,7 +459,7 @@ export function attachSuggest(
       return;
     }
     // The typed row opens whatever the box holds (incl. an inline completion).
-    const text = row.kind === "typed" ? input.value : rowText(row);
+    const text = row.kind === "typed" ? input.value : row.open || rowText(row);
     const typedText = row.kind === "typed" && isTyped();
     hide();
     keyed = null;

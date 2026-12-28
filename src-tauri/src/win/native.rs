@@ -426,6 +426,11 @@ pub fn engine_processes() -> Vec<i32> {
     ENGINE.with(|e| e.borrow().keys().copied().collect())
 }
 
+/// …each with the tabs that have a frame in it.
+pub fn engine() -> Vec<(i32, Vec<String>)> {
+    ENGINE.with(|e| e.borrow().iter().map(|(p, t)| (*p, t.clone())).collect())
+}
+
 /// Those with a frame of `label`'s page (another site's has its own).
 pub fn frame_processes(label: &str) -> Vec<i32> {
     ENGINE.with(|e| {

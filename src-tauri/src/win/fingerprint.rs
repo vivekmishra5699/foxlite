@@ -2,20 +2,16 @@
 //! script of ours in every page (`fingerprint.js`), with a secret of its own
 //! for every tab.
 //!
-//! It is handed over in two ways. WebView2's own reaches every frame, those of
-//! other sites too, but not the page that a new tab is loading already; the
-//! DevTools protocol's reaches that one. Where both do, the second one to run
-//! sees the first and leaves it at that.
+//! It is handed over in both ways there are (`page_scripts.rs`). Where both
+//! reach a page, the second one to run sees the first and leaves it at that.
 //!
 //! Neither reaches workers: what a page's background scripts see is the real
 //! thing.
 
 use std::cell::RefCell;
 
-use serde_json::json;
-use webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler;
-
-use super::{cdp, later, view, View, Wide};
+use super::page_scripts::{self, Way};
+use super::View;
 
 #[derive(Default)]
 pub struct Protection(RefCell<State>);
@@ -29,12 +25,6 @@ struct State {
 }
 
 const WAYS: [Way; 2] = [Way::DevTools, Way::WebView];
-
-#[derive(Clone, Copy, PartialEq)]
-enum Way {
-    DevTools,
-    WebView,
-}
 
 #[derive(Default)]
 enum Script {
@@ -68,53 +58,19 @@ fn settle(v: &View, way: Way) {
         }
     };
     match script {
-        Script::There(id) => take_away(v, way, &id),
-        _ => add(v, way, &source),
+        Script::There(id) => page_scripts::take_away(v, way, &id),
+        _ => page_scripts::add(v, way, &source, move |v, id| added(v, way, id)),
     }
 }
 
 /// The engine has the script, under this name, or won't have it.
-fn added(label: &str, way: Way, id: Option<String>) {
-    let (Some(v), Some(id)) = (view(label), id) else {
-        crate::dbg_log!("{label}: no fingerprinting protection");
+fn added(v: &View, way: Way, id: Option<String>) {
+    let Some(id) = id else {
+        crate::dbg_log!("{}: no fingerprinting protection", v.label);
         return;
     };
     v.protection.0.borrow_mut().ways[way as usize] = Script::There(id);
-    settle(&v, way);
-}
-
-fn add(v: &View, way: Way, source: &str) {
-    let label = v.label.clone();
-    if way == Way::DevTools {
-        return cdp::call(
-            v,
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": source }),
-            move |r| {
-                let id = r.and_then(|r| Some(r["identifier"].as_str()?.to_string()));
-                later(move || added(&label, way, id));
-            },
-        );
-    }
-    let source = Wide::new(source);
-    let done =
-        AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |r, id| {
-            later(move || added(&label, way, r.is_ok().then_some(id)));
-            Ok(())
-        }));
-    let _ = unsafe {
-        v.core
-            .AddScriptToExecuteOnDocumentCreated(source.p(), &done)
-    };
-}
-
-fn take_away(v: &View, way: Way, id: &str) {
-    if way == Way::DevTools {
-        let method = "Page.removeScriptToEvaluateOnNewDocument";
-        return cdp::tell(v, method, json!({ "identifier": id }));
-    }
-    let id = Wide::new(id);
-    let _ = unsafe { v.core.RemoveScriptToExecuteOnDocumentCreated(id.p()) };
+    settle(v, way);
 }
 
 fn source() -> String {

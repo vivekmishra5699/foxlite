@@ -2,8 +2,8 @@
    and the bundled internal pages). Two attributes on <html> pick the look
    (appearance.js sets both):
      data-theme   = "dark" | "light"     (the Theme setting, "system" resolved)
-     data-palette = "foxlite" | "graphite" | "ocean" | "forest" | "rose" |
-                    "lavender" | "sand"  (Settings ▸ Appearance ▸ Colour theme)
+     data-palette = "ink" | "foxlite" | "midnight" | …  (Settings ▸
+                    Appearance ▸ Colour theme; the list is in appearance.js)
 
    Design language — "quiet glass" (after the current Apple-platform look):
    - Shapes: capsules for anything you press or type into on its own (tabs,
@@ -184,148 +184,149 @@
 }
 
 /* ======================================================================
-   Palettes — seed colours per colour theme, dark first then light.
+   Palettes: seed colours per colour theme, dark first then light.
    Selectors also match any element carrying data-palette (the preview
    cards in Settings), so a card renders its own palette in place.
-   Checked: text ≥ 13:1 and secondary text ≥ 4.5:1 on every surface, label
-   on accent ≥ 5:1, accent ≥ 4.4:1 on the page (focus rings, links). In
-   dark mode the accent is a light tone with dark labels; in light mode a
-   deep tone with white labels.
+
+   Each is a pair of hues that belong together. On Windows the window is a
+   pane of glass in them (win/sheet.rs paints it, with the same numbers; a
+   test there compares the two and checks the contrast):
+     --g-base   what the glass is where no light reaches it
+     --g-left   the light that falls in at the top left
+     --g-right  …and from the right
+   --p-bg, --p-elev and --p-sink are surfaces for a window that isn't
+   painted (macOS).
+   Checked: text at least 7:1 and secondary text 4.5:1 on every surface,
+   label on accent 5:1, accent 4:1 (focus rings, links). In dark mode the
+   accent is a light tone with dark labels; in light mode a deep tone with
+   white labels.
    ====================================================================== */
 :root,
+[data-palette="ink"] {
+  --p-bg: #000000;
+  --p-elev: #151518;
+  --p-sink: #000000;
+  --p-text: #f0f0f0;
+  --p-dim: #b9b9b9;
+  --p-accent: #70adfb;
+  --p-accent-text: #05162c;
+  --g-base: #000000;
+  --g-left: #191a1d;
+  --g-right: #111215;
+}
 [data-palette="foxlite"] {
   --p-bg: #151418;
-  --p-elev: #222127;
-  --p-sink: #0d0c10;
-  --p-text: #f1eff6;
-  --p-dim: #a7a2b4;
-  --p-accent: #f28c45;
-  --p-accent-text: #1e1007;
+  --p-elev: #25232a;
+  --p-sink: #0c0a0e;
+  --p-text: #f0eff3;
+  --p-dim: #bab8bf;
+  --p-accent: #fa934e;
+  --p-accent-text: #270e01;
+  --g-base: #0f0d12;
+  --g-left: #532f1b;
+  --g-right: #262e3d;
 }
-[data-palette="graphite"] {
-  --p-bg: #141416;
-  --p-elev: #222225;
-  --p-sink: #0c0c0d;
-  --p-text: #efeff1;
-  --p-dim: #a3a3aa;
-  --p-accent: #5a9bff;
-  --p-accent-text: #06142b;
+[data-palette="midnight"] {
+  --p-bg: #101520;
+  --p-elev: #1d2435;
+  --p-sink: #080b14;
+  --p-text: #eef0f6;
+  --p-dim: #b2b9ca;
+  --p-accent: #72afff;
+  --p-accent-text: #05162c;
+  --g-base: #090e1a;
+  --g-left: #213767;
+  --g-right: #00324c;
 }
-[data-palette="ocean"] {
-  --p-bg: #11171f;
-  --p-elev: #1d2632;
-  --p-sink: #0a0f15;
-  --p-text: #e8eef5;
-  --p-dim: #98a6b8;
-  --p-accent: #5bb6e8;
-  --p-accent-text: #04192a;
+[data-palette="aurora"] {
+  --p-bg: #0c161c;
+  --p-elev: #17272f;
+  --p-sink: #050c11;
+  --p-text: #ebf1f4;
+  --p-dim: #adbcc3;
+  --p-accent: #51e1b3;
+  --p-accent-text: #001c12;
+  --g-base: #051015;
+  --g-left: #004434;
+  --g-right: #2e2552;
 }
-[data-palette="forest"] {
-  --p-bg: #111713;
-  --p-elev: #1d2620;
-  --p-sink: #0a0f0c;
-  --p-text: #e7efe9;
-  --p-dim: #97ac9d;
-  --p-accent: #5cc98d;
-  --p-accent-text: #05200f;
-}
-[data-palette="rose"] {
-  --p-bg: #181215;
-  --p-elev: #271e23;
-  --p-sink: #100b0e;
-  --p-text: #f4eaef;
-  --p-dim: #b39da9;
-  --p-accent: #f27aa0;
-  --p-accent-text: #2a0714;
-}
-[data-palette="lavender"] {
-  --p-bg: #141219;
-  --p-elev: #231f2c;
-  --p-sink: #0d0b12;
-  --p-text: #efebf8;
-  --p-dim: #a69ebb;
-  --p-accent: #ab8ff7;
-  --p-accent-text: #170b33;
-}
-[data-palette="sand"] {
-  --p-bg: #171512;
-  --p-elev: #26231d;
-  --p-sink: #0f0e0b;
-  --p-text: #f1ece2;
-  --p-dim: #aca394;
-  --p-accent: #4fc2b1;
-  --p-accent-text: #04201c;
+[data-palette="dusk"] {
+  --p-bg: #17121d;
+  --p-elev: #282032;
+  --p-sink: #0d0912;
+  --p-text: #f1eff5;
+  --p-dim: #bdb5c7;
+  --p-accent: #fe9e80;
+  --p-accent-text: #280c05;
+  --g-base: #110b17;
+  --g-left: #5e2422;
+  --g-right: #322353;
 }
 
 [data-theme="light"],
+[data-theme="light"] [data-palette="ink"] {
+  --p-bg: #ffffff;
+  --p-elev: #ffffff;
+  --p-sink: #ececef;
+  --p-text: #1e1e1e;
+  --p-dim: #575757;
+  --p-accent: #1364ce;
+  --p-accent-text: #ffffff;
+  --g-base: #ffffff;
+  --g-left: #eff0f2;
+  --g-right: #f4f5f6;
+}
+[data-theme="light"][data-palette="foxlite"],
 [data-theme="light"] [data-palette="foxlite"] {
-  --p-bg: #efeef3;
+  --p-bg: #eeedf2;
   --p-elev: #ffffff;
-  --p-sink: #e3e1e9;
-  --p-text: #1b1921;
-  --p-dim: #625e6c;
-  --p-accent: #b5520f;
+  --p-sink: #e0dee5;
+  --p-text: #1f1d22;
+  --p-dim: #57555c;
+  --p-accent: #9f440b;
   --p-accent-text: #ffffff;
+  --g-base: #f1f0f4;
+  --g-left: #f3d2c3;
+  --g-right: #d9e0ec;
 }
-[data-theme="light"][data-palette="graphite"],
-[data-theme="light"] [data-palette="graphite"] {
-  --p-bg: #eeeef0;
+[data-theme="light"][data-palette="midnight"],
+[data-theme="light"] [data-palette="midnight"] {
+  --p-bg: #e8eefb;
   --p-elev: #ffffff;
-  --p-sink: #e1e1e5;
-  --p-text: #1b1b1e;
-  --p-dim: #616167;
-  --p-accent: #0a63e0;
+  --p-sink: #d8e0f2;
+  --p-text: #191e2b;
+  --p-dim: #4f5669;
+  --p-accent: #1b56ca;
   --p-accent-text: #ffffff;
+  --g-base: #edf1fb;
+  --g-left: #c8dbfe;
+  --g-right: #c8e4f8;
 }
-[data-theme="light"][data-palette="ocean"],
-[data-theme="light"] [data-palette="ocean"] {
-  --p-bg: #e6edf5;
+[data-theme="light"][data-palette="aurora"],
+[data-theme="light"] [data-palette="aurora"] {
+  --p-bg: #e5f0f6;
   --p-elev: #ffffff;
-  --p-sink: #d6e0ec;
-  --p-text: #16202b;
-  --p-dim: #536173;
-  --p-accent: #1b6898;
+  --p-sink: #d3e2eb;
+  --p-text: #142026;
+  --p-dim: #495962;
+  --p-accent: #006b55;
   --p-accent-text: #ffffff;
+  --g-base: #eaf2f7;
+  --g-left: #bae6d5;
+  --g-right: #dfdbfc;
 }
-[data-theme="light"][data-palette="forest"],
-[data-theme="light"] [data-palette="forest"] {
-  --p-bg: #e6efe8;
+[data-theme="light"][data-palette="dusk"],
+[data-theme="light"] [data-palette="dusk"] {
+  --p-bg: #f0ebf8;
   --p-elev: #ffffff;
-  --p-sink: #d6e3da;
-  --p-text: #16211a;
-  --p-dim: #536558;
-  --p-accent: #1c7444;
+  --p-sink: #e3dcee;
+  --p-text: #211b28;
+  --p-dim: #5b5265;
+  --p-accent: #af371f;
   --p-accent-text: #ffffff;
-}
-[data-theme="light"][data-palette="rose"],
-[data-theme="light"] [data-palette="rose"] {
-  --p-bg: #f5e9ee;
-  --p-elev: #ffffff;
-  --p-sink: #eadbe1;
-  --p-text: #2a1b22;
-  --p-dim: #735d68;
-  --p-accent: #b3305c;
-  --p-accent-text: #ffffff;
-}
-[data-theme="light"][data-palette="lavender"],
-[data-theme="light"] [data-palette="lavender"] {
-  --p-bg: #ece8f7;
-  --p-elev: #ffffff;
-  --p-sink: #ddd6f0;
-  --p-text: #1f1b2b;
-  --p-dim: #625b77;
-  --p-accent: #6643cf;
-  --p-accent-text: #ffffff;
-}
-[data-theme="light"][data-palette="sand"],
-[data-theme="light"] [data-palette="sand"] {
-  --p-bg: #f1ebdf;
-  --p-elev: #fffdf8;
-  --p-sink: #e5ddcd;
-  --p-text: #25211a;
-  --p-dim: #686152;
-  --p-accent: #157367;
-  --p-accent-text: #ffffff;
+  --g-base: #f3eff9;
+  --g-left: #ffccc7;
+  --g-right: #e1dafd;
 }
 
 /* ======================================================================
@@ -343,9 +344,39 @@
   --chrome-veil: color-mix(in srgb, var(--p-sink) 28%, transparent);
   --page-veil: color-mix(in srgb, var(--p-bg) 62%, transparent);
   --card-frost: color-mix(in srgb, var(--p-text) 5%, transparent);
+  --card-rim: inset 0 0 0 0.5px var(--border-strong);
+  /* The window as Windows has it (win/sheet.rs), for what lies over a page
+     and can't let the window through (the sidebar that slides out), and for
+     small pictures of it (Settings). Three soft lights on the base. */
+  --glass: radial-gradient(
+      100% 100% at 6% -5%,
+      var(--g-left),
+      color-mix(in srgb, var(--g-left) 78%, transparent) 25%,
+      color-mix(in srgb, var(--g-left) 37%, transparent) 50%,
+      color-mix(in srgb, var(--g-left) 10%, transparent) 75%,
+      transparent
+    ),
+    radial-gradient(
+      92% 88% at 100% -3%,
+      var(--g-right),
+      color-mix(in srgb, var(--g-right) 78%, transparent) 25%,
+      color-mix(in srgb, var(--g-right) 37%, transparent) 50%,
+      color-mix(in srgb, var(--g-right) 10%, transparent) 75%,
+      transparent
+    ),
+    radial-gradient(
+      100% 60% at 82% 105%,
+      color-mix(in srgb, var(--g-right) 55%, transparent),
+      color-mix(in srgb, var(--g-right) 20%, transparent) 50%,
+      transparent
+    ),
+    var(--g-base);
+  /* An own page's background where it has to cover what scrolls under it. */
+  --page-solid: var(--p-bg);
 
   --bg: var(--p-bg);
-  --bg-elev: var(--p-elev); /* menus, dropdown, panels, switcher */
+  --bg-elev: var(--p-elev);
+  --panel: var(--bg-elev); /* menus, dropdown, panels, toasts, switcher */
   --bg-sink: var(--p-sink);
   --surface: var(--p-elev);
   --bg-hover: color-mix(in srgb, var(--p-text) 7%, transparent);
@@ -457,6 +488,44 @@
   --shadow-pop: 0 0 0 0.5px rgba(30, 25, 50, 0.12), 0 1px 3px rgba(30, 25, 50, 0.14);
   --shadow-sm: 0 1px 2px rgba(30, 25, 50, 0.1), 0 0 0 0.5px rgba(30, 25, 50, 0.06);
   color-scheme: light;
+}
+
+/* Windows: the window itself is painted, in the colours of the theme
+   (win/sheet.rs), and is seen under the tabs, around the page and through
+   Foxlite's own pages. So those paint no background; cards are a little more
+   light on the same glass. What floats over a page can't let the window
+   through: it is a piece of the same glass, held closer to the light. */
+:root[data-os="windows"] {
+  background: transparent;
+  --chrome-veil: transparent;
+  --page-veil: transparent;
+  --page-solid: color-mix(in srgb, var(--g-left) 40%, var(--g-base));
+  --bg-elev: color-mix(in srgb, color-mix(in srgb, var(--g-left) 60%, var(--g-base)), #fff 5%);
+  --panel: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--g-left), #fff 4%),
+    color-mix(in srgb, color-mix(in srgb, var(--g-right) 60%, var(--g-base)), #fff 3%)
+  );
+  --card-frost: linear-gradient(rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.034));
+  --card-rim: inset 0 0 0 0.5px rgba(255, 255, 255, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.14), 0 16px 28px -12px rgba(0, 0, 0, 0.62),
+    0 2px 8px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.13);
+  --shadow-pop: 0 0 0 0.5px rgba(255, 255, 255, 0.14), 0 1px 3px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+:root[data-os="windows"][data-theme="light"] {
+  --page-solid: color-mix(in srgb, var(--g-left) 40%, var(--g-base));
+  --bg-elev: color-mix(in srgb, var(--g-base) 30%, #fff);
+  --panel: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--g-left) 26%, #fff),
+    color-mix(in srgb, var(--g-right) 20%, #fff)
+  );
+  --card-frost: rgba(255, 255, 255, 0.58);
+  --card-rim: inset 0 0 0 0.5px rgba(30, 25, 50, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow: 0 0 0 0.5px rgba(30, 25, 50, 0.12), 0 16px 28px -12px rgba(30, 25, 50, 0.26),
+    0 2px 8px rgba(30, 25, 50, 0.08), inset 0 1px 0 #fff;
+  --shadow-pop: 0 0 0 0.5px rgba(30, 25, 50, 0.13), 0 1px 3px rgba(30, 25, 50, 0.14), inset 0 1px 0 #fff;
 }
 
 /* ======================================================================

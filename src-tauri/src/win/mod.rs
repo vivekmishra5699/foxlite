@@ -24,6 +24,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging as wm;
 
 use crate::profiles::StoreId;
 
@@ -38,6 +39,7 @@ pub mod command;
 pub mod corners;
 pub mod dialogs;
 pub mod downloads;
+mod engine;
 mod find;
 mod fingerprint;
 pub mod frame;
@@ -51,12 +53,13 @@ pub mod incoming;
 pub mod keys;
 pub mod links;
 mod local_network;
-mod matcher;
 pub mod memory;
 pub mod menus;
 pub mod native;
 pub mod nav;
+mod own_look;
 pub mod page;
+mod page_scripts;
 mod pane;
 pub mod panel;
 pub mod permissions;
@@ -65,6 +68,7 @@ pub mod privacy;
 pub mod processes;
 mod requests;
 pub mod secrets;
+pub mod sheet;
 pub mod split;
 pub mod sqlite;
 pub mod system;
@@ -94,6 +98,7 @@ pub struct View {
     pub store: Option<StoreId>,
     pub nav: nav::Nav,
     pub blocker: adblock::Attached,
+    pub scripts: page_scripts::Planted,
     pub world: world::World,
     pub find: find::Find,
     pub closing: closing::Closing,
@@ -154,6 +159,10 @@ thread_local! {
 type Job = Box<dyn FnOnce() + Send>;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
+static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+/// Tells a Foxlite that the one before it had to start over.
+const STARTED_OVER: &str = "FOXLITE_STARTED_OVER";
+static OVER: OnceLock<bool> = OnceLock::new();
 static MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
 static POST: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
 
@@ -161,6 +170,10 @@ static POST: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
 pub fn init(app: &AppHandle) {
     let _ = MAIN_THREAD.set(std::thread::current().id());
     let _ = APP.set(app.clone());
+    let _ = STARTED.set(std::time::Instant::now());
+    // (Not for the programs this one starts.)
+    let _ = OVER.set(std::env::var_os(STARTED_OVER).is_some());
+    std::env::remove_var(STARTED_OVER);
     keys::watch_queue();
     let (tx, rx) = mpsc::channel::<Job>();
     let _ = POST.set(Mutex::new(tx));
@@ -182,6 +195,7 @@ pub fn init(app: &AppHandle) {
 /// what Windows and WebView2 gave it. What is left for the end of the
 /// process goes when the threads' own storage is half gone already.
 pub fn leave() {
+    adblock::leave();
     downloads::leave();
     permissions::leave();
     http_auth::leave();
@@ -199,6 +213,17 @@ pub fn leave() {
 
 pub fn app() -> Option<&'static AppHandle> {
     APP.get()
+}
+
+/// How long Foxlite has been running.
+pub fn up_for() -> Duration {
+    STARTED.get().map_or(Duration::ZERO, |s| s.elapsed())
+}
+
+/// Is this the Foxlite that took over from one whose engine had stopped
+/// (`nav::start_over`)?
+pub fn started_over() -> bool {
+    OVER.get().is_some_and(|o| *o)
 }
 
 pub fn is_main() -> bool {
@@ -322,6 +347,7 @@ pub fn of(webview: &Webview) -> Option<Rc<View>> {
         store,
         nav: Default::default(),
         blocker: Default::default(),
+        scripts: Default::default(),
         world: Default::default(),
         find: Default::default(),
         closing: Default::default(),
@@ -358,6 +384,7 @@ fn parts(webview: &Webview) -> Option<(ICoreWebView2Controller, ICoreWebView2Env
 /// that load was asked for a moment ago, and its events come from the loop.
 fn attach(view: &Rc<View>) {
     keys::attach(view);
+    nav::watch_processes(view);
     if view.kind == Kind::Chrome {
         see_through(view.container());
         return;
@@ -380,11 +407,19 @@ fn attach(view: &Rc<View>) {
 /// windows draw below it: the page's round corners, a split's ring. (It is
 /// about painting only: the mouse goes where it went.)
 fn see_through(chrome: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    unsafe {
-        let ex = GetWindowLongPtrW(chrome, GWL_EXSTYLE) | WS_EX_TRANSPARENT.0 as isize;
-        SetWindowLongPtrW(chrome, GWL_EXSTYLE, ex);
-    }
+    use wm::{GWL_EXSTYLE, WS_EX_TRANSPARENT};
+    let ex = window_long(chrome, GWL_EXSTYLE) | WS_EX_TRANSPARENT.0 as isize;
+    set_window_long(chrome, GWL_EXSTYLE, ex);
+}
+
+/// What Windows keeps with a window: a style, or something of our own. (On
+/// 32-bit Windows these calls take another type.)
+pub fn window_long(hwnd: HWND, what: wm::WINDOW_LONG_PTR_INDEX) -> isize {
+    unsafe { wm::GetWindowLongPtrW(hwnd, what) as _ }
+}
+
+pub fn set_window_long(hwnd: HWND, what: wm::WINDOW_LONG_PTR_INDEX, to: isize) {
+    unsafe { wm::SetWindowLongPtrW(hwnd, what, to as _) };
 }
 
 /// The web view is gone.
@@ -486,12 +521,16 @@ fn store_of(env: &ICoreWebView2Environment) -> Option<StoreId> {
 /// No cookies for the frames and pictures of other sites, as WebKit has it:
 /// the switch is named after Chromium's own test of a web without them.
 ///
+/// No rubber band where a page ends: what shows beyond it is white, however
+/// dark the page is.
+///
 /// For less memory, tabs of the same site share a process (different sites
 /// never do, and neither do profiles, private tabs and agents' tabs). V8's
 /// own switches for it (`--memory-saver-mode`, `--optimize-for-size`) aren't
 /// here: they save next to nothing, and scripts get 10 to 20% slower.
 const BROWSER_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,msEdgeEnableNurturingFramework \
+    "--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,msEdgeEnableNurturingFramework,\
+     ElasticOverscroll \
      --test-third-party-cookie-phaseout \
      --disable-background-networking --no-first-run \
      --process-per-site";

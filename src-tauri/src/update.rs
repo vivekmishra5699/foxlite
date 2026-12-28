@@ -224,10 +224,12 @@ fn pick_dmg(assets: &[GhAsset]) -> Option<String> {
 }
 
 /// The installer for this PC: this architecture's, then (Windows on Arm runs
-/// it too) the 64-bit Intel one.
+/// it too) the 64-bit Intel one. (A 32-bit Windows runs only its own.)
 fn pick_setup(assets: &[GhAsset]) -> Option<String> {
     let names: &[&str] = if cfg!(target_arch = "aarch64") {
         &["arm64", "aarch64", "x64"]
+    } else if cfg!(target_arch = "x86") {
+        &["x86-"]
     } else {
         &["x64", "x86_64"]
     };
@@ -535,6 +537,7 @@ mod tests {
          {"name":"Foxlite_0.10.0_universal.dmg","browser_download_url":"https://github.com/o/r/releases/download/v0.10.0/Foxlite_0.10.0_universal.dmg"},
          {"name":"Foxlite_0.10.0_x64-setup.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.10.0/Foxlite_0.10.0_x64-setup.exe"},
          {"name":"Foxlite_0.10.0_arm64-setup.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.10.0/Foxlite_0.10.0_arm64-setup.exe"},
+         {"name":"Foxlite_0.10.0_x86-setup.exe","browser_download_url":"https://github.com/o/r/releases/download/v0.10.0/Foxlite_0.10.0_x86-setup.exe"},
          {"name":"Foxlite.app.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/v0.10.0/Foxlite.app.tar.gz"}]},
       {"tag_name":"v0.9.1","html_url":"https://github.com/o/r/releases/tag/v0.9.1","draft":false,"prerelease":false,"assets":[]},
       {"tag_name":"nightly","html_url":"https://github.com/o/r/releases/tag/nightly","draft":false,"prerelease":false,"assets":[]}
@@ -557,10 +560,11 @@ mod tests {
         // flag, the -rc tag and the non-version tag are ignored.
         assert_eq!(r.version, "0.10.0");
         assert_eq!(r.page, "https://github.com/o/r/releases/tag/v0.10.0");
-        let file = match (cfg!(windows), cfg!(target_arch = "aarch64")) {
-            (false, _) => "Foxlite_0.10.0_universal.dmg",
-            (true, false) => "Foxlite_0.10.0_x64-setup.exe",
-            (true, true) => "Foxlite_0.10.0_arm64-setup.exe",
+        let file = match std::env::consts::ARCH {
+            _ if !cfg!(windows) => "Foxlite_0.10.0_universal.dmg",
+            "aarch64" => "Foxlite_0.10.0_arm64-setup.exe",
+            "x86" => "Foxlite_0.10.0_x86-setup.exe",
+            _ => "Foxlite_0.10.0_x64-setup.exe",
         };
         assert_eq!(
             r.dmg,
@@ -589,6 +593,7 @@ mod tests {
         let evil = r#"[{"tag_name":"v5.0.0","html_url":"https://evil.example/","assets":[
           {"name":"Foxlite_universal.dmg","browser_download_url":"https://evil.example/x.dmg"},
           {"name":"Foxlite_x64-setup.exe","browser_download_url":"https://evil.example/x.exe"},
+          {"name":"Foxlite_x86-setup.exe","browser_download_url":"https://evil.example/y.exe"},
           {"name":"Foxlite_arm64-setup.exe","browser_download_url":"https://evil.example/a.exe"}]}]"#;
         let r = newest_release(evil.as_bytes(), &github).unwrap().unwrap();
         assert_eq!(r.page, releases_page());

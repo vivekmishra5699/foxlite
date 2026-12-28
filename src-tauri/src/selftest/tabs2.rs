@@ -11,7 +11,7 @@
 //! (joined chip, group chip, folded tabs); groups — new tab from a grouped
 //! opener joins it, collapsing around the active tab, the session, moving a
 //! group to a new window, reopening a closed tab into its group. On Windows
-//! also: less memory for tabs nobody sees.
+//! also: less memory for tabs nobody sees, and tabs that stand still.
 //!
 //! Things a scripted run can't do: real mouse drags on the divider (the
 //! divider's own mouse handlers are AppKit; `native_split::simulate` calls
@@ -462,17 +462,37 @@ pub const STEPS: &[Step] = &[
         run: |app| memory::minimise(app, true),
     },
     Step {
-        at_ms: 36000,
+        at_ms: 37500,
         name: "check what nobody sees makes do with less memory",
         run: memory::check_spared,
     },
     Step {
-        at_ms: 37500,
+        at_ms: 39000,
         name: "check it has its memory back",
         run: memory::check_restored,
     },
     Step {
-        at_ms: 38000,
+        at_ms: 39500,
+        name: "have the tab behind another stand still",
+        run: memory::stand_still,
+    },
+    Step {
+        at_ms: 44500,
+        name: "check it does, and look at it again",
+        run: memory::check_still,
+    },
+    Step {
+        at_ms: 46000,
+        name: "check it is as it was; then the other one",
+        run: memory::check_awake,
+    },
+    Step {
+        at_ms: 48000,
+        name: "close one that stands still",
+        run: memory::close_still,
+    },
+    Step {
+        at_ms: 50000,
         name: "quit",
         run: |app| {
             crate::dbg_log!("TABS2 SELFTEST FINISHED");
@@ -516,6 +536,18 @@ mod memory {
             found == Some([Some(true), Some(false), Some(true)]),
             format!("{found:?}"),
         );
+        // (Every page here has long settled.)
+        let handed = crate::win::memory::HANDED_OVER.with(|h| h.borrow().clone());
+        let tabs = crate::win::native::engine();
+        let of = |page: bool| {
+            let its = tabs.iter().filter(|(_, t)| t.is_empty() != page);
+            its.map(|(pid, _)| *pid).any(|pid| handed.contains(&pid))
+        };
+        check(
+            "what the pages and the browser needed only to load went back to Windows",
+            of(true) && of(false) && handed.contains(&crate::win::system::own_pid()),
+            format!("{handed:?}"),
+        );
         minimise(app, false);
         if let Some([_, front, behind]) = three(app) {
             set_ids(vec![front, behind]);
@@ -534,6 +566,69 @@ mod memory {
             format!("{found:?}"),
         );
     }
+
+    /// The other window's two tabs show the same site: `ids()` has the one
+    /// behind first, then the one in front.
+    fn eval(app: &AppHandle, id: usize, js: &str, f: impl Fn(String) + Send + 'static) {
+        if let Some(v) = app.get_webview(&state::label_for(id)) {
+            let _ = v.eval_with_callback(js, f);
+        }
+    }
+
+    pub fn stand_still(app: &AppHandle) {
+        // The longest time between two of its timer's calls.
+        const WATCH: &str = "window.gap=0;window.last=Date.now();setInterval(()=>{\
+             const t=Date.now();gap=Math.max(gap,t-last);last=t},100);1";
+        for id in ids() {
+            eval(app, id, WATCH, |_| ());
+        }
+        crate::win::memory::still_those_idle_for(app, std::time::Duration::ZERO);
+    }
+
+    pub fn check_still(app: &AppHandle) {
+        let [behind, front] = ids()[..] else { return };
+        let still = [behind, front].map(|id| crate::win::memory::is_still(&state::label_for(id)));
+        check(
+            "only the tab behind another stands still",
+            still == [true, false],
+            format!("{still:?}"),
+        );
+        eval(app, front, "gap", |gap| {
+            let ran = gap.parse::<u32>().is_ok_and(|g| g < 1500);
+            check("the one of the same site in front goes on", ran, &gap);
+        });
+        tabs::select_tab(app, behind);
+    }
+
+    pub fn check_awake(app: &AppHandle) {
+        let [behind, front] = ids()[..] else { return };
+        let still = crate::win::memory::is_still(&state::label_for(behind));
+        eval(app, behind, "gap", move |gap| {
+            let stood = gap.parse::<u32>().is_ok_and(|g| g > 3000);
+            check(
+                "it had stood still, and goes on as it was",
+                stood && !still,
+                &gap,
+            );
+        });
+        tabs::select_tab(app, front);
+        crate::win::memory::still_those_idle_for(app, std::time::Duration::ZERO);
+    }
+
+    pub fn close_still(app: &AppHandle) {
+        let [behind, _] = ids()[..] else { return };
+        let label = state::label_for(behind);
+        let still = crate::win::memory::is_still(&label);
+        tabs::close_tab(app, behind);
+        let h = app.clone();
+        crate::win::after(std::time::Duration::from_millis(1200), move || {
+            check(
+                "a tab that stands still closes",
+                still && h.get_webview(&label).is_none(),
+                still,
+            );
+        });
+    }
 }
 
 #[cfg(not(windows))]
@@ -543,4 +638,8 @@ mod memory {
     pub fn minimise(_: &AppHandle, _: bool) {}
     pub fn check_spared(_: &AppHandle) {}
     pub fn check_restored(_: &AppHandle) {}
+    pub fn stand_still(_: &AppHandle) {}
+    pub fn check_still(_: &AppHandle) {}
+    pub fn check_awake(_: &AppHandle) {}
+    pub fn close_still(_: &AppHandle) {}
 }

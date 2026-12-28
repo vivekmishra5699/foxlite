@@ -11,6 +11,7 @@ Blocks ads and trackers, goes easy on memory, and stays out of your way.
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
 [**Download**](https://github.com/vivekmishra5699/foxlite/releases/latest) ·
+[What's new](#whats-new) ·
 [Install](#install) ·
 [Memory use](#memory-use) ·
 [Foxlite on Windows](docs/windows.md) ·
@@ -20,7 +21,7 @@ Blocks ads and trackers, goes easy on memory, and stays out of your way.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/home-dark.webp">
-  <img src="docs/images/home-light.webp" width="900" alt="A Foxlite window: tabs with a group named Kyoto trip, the address bar, and the new tab page with a clock, a search box and tiles for favourite sites">
+  <img src="docs/images/home-light.webp" width="900" alt="A Foxlite window on Windows, in the Ink theme: tabs with a group named Kyoto trip in the top row, the address bar, bookmarks, and the new tab page with a clock, a search box and favourite sites">
 </picture>
 
 </div>
@@ -38,17 +39,28 @@ profiles and the interface, written in Rust and plain JavaScript with
 
 ## What you get
 
+**Find anything you've read.** You remember what a page said, but not where it was?
+Type a few of its words in the address bar. Foxlite looks through the text of the pages
+you have read, shows you the sentence and opens the page right there. The text stays on
+your computer, and private tabs and pages with a password field are left out.
+
 **Tabs your way.** Tab groups, pinned tabs, split view and several windows. Put
 the tabs on top, in one compact row or in a sidebar, or hide everything with
 Zen. Ctrl+Tab switches between your most recent tabs.
 
 **Quiet pages.** Ads, trackers, cookie banners, malware and phishing sites are
-blocked by about 200,000 built-in rules, which update themselves. If a site
-breaks, turn blocking off for that site alone.
+blocked by about 200,000 built-in rules, which update themselves. On Windows there
+are 340,000, and they stop the ads in YouTube's videos too:
+[superadblocktest.com](https://superadblocktest.com/) gave it 92% on 28 December
+2026. If a site breaks, turn blocking off for that site alone.
+
+**A look of your own.** On Windows, the window is tinted glass in one of five
+themes, dark or light. Or make your own: pick the colours, their angle and how strong
+the glass is, give it a name, and keep up to 24 of them.
 
 **Low memory use.** Tabs you haven't used for 30 minutes go to sleep, and wake up
-where you left them. On Windows, tabs you can't see give memory back after a few
-seconds: [the numbers](#memory-use).
+where you left them. On Windows, Foxlite also hands back what a page needed only to
+load: with a new tab open and nothing to do, it needs 7 to 33 MB: [the numbers](#memory-use).
 
 **Passwords.** Foxlite saves your logins, fills the one you pick and suggests
 strong ones. They are encrypted with a key that only your account on this computer
@@ -75,13 +87,13 @@ The details are in [the full feature list](docs/features.md).
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/sidebar-dark.webp">
-        <img src="docs/images/sidebar-light.webp" alt="Foxlite with its tabs in a sidebar: two pinned tabs, a tab group, a sleeping tab, and an article beside them">
+        <img src="docs/images/sidebar-light.webp" alt="Foxlite with its tabs in a sidebar: two pinned tabs, a tab group, sleeping tabs and bookmarks, and an article beside them">
       </picture>
     </td>
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/address-dark.webp">
-        <img src="docs/images/address-light.webp" alt="Typing in the address bar: a web search, an open tab to switch to, a bookmark, pages from history and an earlier search">
+        <img src="docs/images/address-light.webp" alt="Typing in the address bar: a web search, two open tabs to switch to, a bookmark, pages from history and an earlier search">
       </picture>
     </td>
   </tr>
@@ -91,34 +103,58 @@ The details are in [the full feature list](docs/features.md).
   </tr>
 </table>
 
+## What's new
+
+In December 2026, in the Windows version unless it says otherwise:
+
+- **More is blocked.** Foxlite now runs [Brave's blocking engine](https://github.com/brave/adblock-rust)
+  with 340,000 rules, and takes the ads out of YouTube's videos.
+- **Search in what you've read**, on a Mac too: a few words of a page are enough to find
+  it again from the address bar.
+- **A new home page**, on a Mac too, with your favourite sites, what you had open and a
+  **Customise** panel for what it shows.
+- **Glass in your own colours.** Five themes, of which Ink is the one you start with, and
+  a maker for your own, which you can name and keep.
+- **Tabs in the window's top row**, round corners, even gaps, and a **☰** panel with
+  everything in it. Developer tools open beside the page.
+- **Less memory.** Tabs you don't look at pause, and pages hand back what they needed only
+  to load.
+- **It picks itself up.** When a page, Foxlite's own bar or the whole engine crashes,
+  Foxlite brings it back, with your tabs.
+- **No white bar** any more when you scroll past the top of a page.
+
 ## Memory use
 
 RAM in use on Windows 11, with the same pages open in each browser:
 
-| | New tab | 1 site | 5 sites | 10 sites |
+| | New tab | 1 site | 1 site, while you scroll | 5 sites |
 | --- | ---: | ---: | ---: | ---: |
-| **Foxlite** | **172 MB** | **210 MB** | **468 MB** | **1,104 MB** |
-| Foxlite, graphics acceleration off | 107 MB | 158 MB | 350 MB | 904 MB |
-| Brave 1.101 | 178 MB | 239 MB | 613 MB | 1,429 MB |
-| Chrome 158 | 202 MB | 232 MB | 768 MB | 1,783 MB |
-| Edge 159 | 416 MB | 442 MB | 775 MB | 1,794 MB |
+| **Foxlite** | **12 MB** | **14 MB** | **201 MB** | **217 MB** |
+| Foxlite, graphics acceleration off | 9 MB | 11 MB | 76 MB | 235 MB |
+| Brave 1.101 | 206 MB | 250 MB | 245 MB | 632 MB |
+| Chrome 158 | 235 MB | 241 MB | 256 MB | 650 MB |
+| Edge 159 | 507 MB | 369 MB | 461 MB | 794 MB |
 
 Each number is the median of three runs with a fresh profile, for all of a
 browser's processes together (the private working set, which is what Task Manager
-shows). The pages are real ones, from Wikipedia to YouTube and CNN, in the same
-order and in windows of the same size. Two things to know when you compare:
+shows), 20 seconds or more after the last page was opened. Three things to know
+when you compare:
 
+- Foxlite hands memory back to Windows once a page has loaded and whenever you pause.
+  As soon as you use the page, it takes what it needs again: that is the third column.
+  Even at rest its number moves: a new tab was anywhere from 7 to 33 MB.
+- A heavy page is heavy everywhere. A YouTube video needs 120 to 250 MB in Foxlite
+  while it plays, and needed 610 to 740 MB before it handed memory back.
 - Brave and Foxlite block ads; Chrome and Edge ran as they come, and Edge's new
   tab page shows news.
-- Part of Foxlite's saving is RAM that Windows takes back from tabs you can't see,
-  and loads again when you open them. Counted with that part, Foxlite needs the
-  least, too, but by less.
 
-Your numbers will differ with your sites, screen and graphics card. [Memory on
-Windows](docs/windows.md#memory) says how this was measured and what Foxlite does.
+Counted with the memory that Windows keeps elsewhere for a browser, the difference
+is smaller. [Memory on Windows](docs/windows.md#memory) has those numbers, how this
+was measured, and what Foxlite does.
 
-Turning off **Settings ▸ Performance ▸ Graphics acceleration** saves the most, but
-scrolling and video then use more of the processor. It is on unless you change it.
+Turning off **Settings ▸ Performance ▸ Graphics acceleration** keeps Foxlite under
+100 MB on an ordinary page even while you scroll. Video then takes about four times as
+much of the processor, so it is on unless you change it.
 
 There are no such numbers for the Mac yet.
 
@@ -144,10 +180,18 @@ fingerprinting protection need 14.
 
 You need Windows 11, or Windows 10 version 1809 or later.
 
-1. Download `Foxlite_<version>_windows_x64.zip` from the
+1. Download the file for your PC from the
    [latest release](https://github.com/vivekmishra5699/foxlite/releases/latest).
    (If that release has no Windows file yet, you can
    [build it yourself](docs/windows.md#build-it).)
+
+   | Your PC | The file |
+   | --- | --- |
+   | Windows 11 or 10 with an Intel or AMD processor: nearly every PC | `Foxlite_<version>_windows_x64.zip` |
+   | Windows 11 or 10 with an ARM processor, such as a Snapdragon | `Foxlite_<version>_windows_arm64.zip` |
+   | Windows 10, 32-bit: some old PCs | `Foxlite_<version>_windows_x86.zip` |
+
+   **Settings ▸ System ▸ About ▸ System type** in Windows says which one you have.
 2. Open the zip and run the installer in it. It installs for your account only and
    doesn't ask for an administrator.
 3. It isn't signed yet, so Windows may say "Windows protected your PC". Choose
@@ -166,7 +210,8 @@ Foxlite has no account, no telemetry and no server of its own. Your history,
 bookmarks and passwords stay on your computer. Besides the pages you open, it makes
 two kinds of requests by itself:
 
-- **Blocking lists:** every three days, straight from the people who publish them.
+- **Blocking lists:** every three days (every day on Windows), straight from the people
+  who publish them.
 - **Update check:** once a day, it asks GitHub for the latest release. It never
   installs anything by itself.
 

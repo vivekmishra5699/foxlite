@@ -959,7 +959,7 @@ fn describe(exe: &str, sig: &Signature) -> (String, String) {
         None => (
             clean(&file_name(exe), 60),
             format!(
-                "Not signed by a known developer — the program at this path:\n{}",
+                "Not signed by a known developer. The program is at this path:\n{}",
                 clean(exe, 300)
             ),
         ),
@@ -1017,13 +1017,13 @@ pub fn identify(token: &AuditToken, own: &Path) -> Result<Identity, String> {
                 title: "Allow a background process to control Foxlite?".into(),
                 detail: if cfg!(windows) {
                     format!(
-                        "{path} was started by Windows, or by a program that has ended — \
+                        "{path} was started by Windows, or by a program that has ended. \
                          Foxlite can't tell what asked for it."
                     )
                 } else {
                     format!(
                         "{path} was started by macOS (launchd), not by a program you are \
-                         using — Foxlite can't tell what asked for it."
+                         using. Foxlite can't tell what asked for it."
                     )
                 },
                 path: peer.clone(),
@@ -1094,7 +1094,7 @@ pub fn identify(token: &AuditToken, own: &Path) -> Result<Identity, String> {
             name,
             title,
             detail: format!(
-                "The request comes from {what} ({}), a shell, interpreter or launcher{} — \
+                "The request comes from {what} ({}), a shell, interpreter or launcher{}. \
                  Foxlite can't tell which program asked, so it can only be allowed until Foxlite quits.",
                 super::policy::display_text(&direct, 300),
                 match &up {

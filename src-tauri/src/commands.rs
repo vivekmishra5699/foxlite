@@ -421,6 +421,41 @@ pub fn show_menu(
     tabs::show_menu(&app, right, y, &overflow);
 }
 
+/// ☰ on Windows: its rows, for the panel the chrome draws, and how high the
+/// window is (the chrome only knows its own height).
+#[cfg(windows)]
+#[tauri::command]
+pub fn menu_rows(
+    app: AppHandle,
+    webview: tauri::Webview,
+    overflow: Vec<crate::toolbar::Overflow>,
+) -> Result<(Vec<crate::menu::Row>, f64), String> {
+    crate::windows::focus_from(&app, &webview);
+    let overflow = crate::toolbar::overflow_items(overflow);
+    let rows = crate::menu::rows(&app, &overflow).map_err(|e| e.to_string())?;
+    let window = webview.window();
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let height = window
+        .inner_size()
+        .map_or(600.0, |s| f64::from(s.height) / scale);
+    Ok((rows, height))
+}
+
+/// A row of that panel was picked.
+#[cfg(windows)]
+#[tauri::command]
+pub fn run_menu_row(app: AppHandle, webview: tauri::Webview, id: String) {
+    crate::windows::focus_from(&app, &webview);
+    crate::menu::handle(&app, &id);
+}
+
+/// What is in a bookmark folder (0: the bar), for a page of that panel.
+#[cfg(windows)]
+#[tauri::command]
+pub fn bookmarks_in(app: AppHandle, folder: u64) -> Vec<crate::bookmarks::Node> {
+    crate::bookmarks::listed(&store::lock(&app), folder)
+}
+
 /// Reveal a downloaded file in the OS file manager.
 #[tauri::command]
 pub fn reveal_path(path: String) {
@@ -626,6 +661,7 @@ const BACKEND_OWNED_SETTINGS: &[&str] = &[
     // "Always Allow" answers are given in Foxlite's own prompt only.
     "agents_trusted",
     "home_hidden",
+    "own_themes",
     "tools_below",
     "tools_width",
     "tools_height",
@@ -706,6 +742,8 @@ pub fn set_settings(
         )
     };
     store::touch(&app, Dirty::Settings);
+    #[cfg(windows)]
+    crate::win::frame::dress(&app);
     #[cfg(windows)]
     {
         let theme = store::lock(&app).settings.theme.clone();
@@ -1027,8 +1065,18 @@ pub fn delete_history_entry(app: AppHandle, webview: tauri::Webview, url: String
     let Some(profile) = profiles::profile_of(&app, &webview) else {
         return;
     };
-    if store::lock(&app).remove_visit(profile, &url, ts) {
+    let key = crate::pages_read::key_of(&url);
+    let (removed, last) = {
+        let mut s = store::lock(&app);
+        let removed = s.remove_visit(profile, &url, ts);
+        (removed, removed && !s.has_visit(profile, key))
+    };
+    if removed {
         store::touch(&app, Dirty::History);
+    }
+    // (While there is another visit, what the page said stays findable.)
+    if last {
+        crate::pages_read::forget_page(&app, profile, &url);
     }
 }
 
@@ -1055,6 +1103,7 @@ pub fn clear_range(app: &AppHandle, profile: u64, range: &str) -> usize {
         _ => 0,
     };
     let n = store::lock(app).clear_history_since(profile, since);
+    crate::pages_read::forget_since(app, profile, since);
     store::touch(app, Dirty::History);
     store::touch(app, Dirty::Session); // the last one
     state::lock(app).forget_closed(profile); // (whatever the range, too)

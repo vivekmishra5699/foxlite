@@ -23,12 +23,12 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{
     GetCurrentThread, OpenProcess, SetThreadPriority, PROCESS_QUERY_LIMITED_INFORMATION,
-    THREAD_MODE_BACKGROUND_BEGIN,
+    PROCESS_SET_QUOTA, THREAD_MODE_BACKGROUND_BEGIN,
 };
 
 use super::{flag, native, value, view, Wide};
@@ -245,6 +245,18 @@ pub fn own_pid() -> i32 {
 
 /// What a process has to itself in memory, as Task Manager counts it.
 pub fn phys_footprint(pid: i32) -> Option<u64> {
+    counters(pid).map(|m| match m.PrivateWorkingSetSize {
+        0 => m.PrivateUsage as u64,
+        n => n as u64,
+    })
+}
+
+/// …and with what Windows has moved out of the RAM.
+pub fn committed(pid: i32) -> Option<u64> {
+    counters(pid).map(|m| m.PrivateUsage as u64)
+}
+
+fn counters(pid: i32) -> Option<PROCESS_MEMORY_COUNTERS_EX2> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
         let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
@@ -256,11 +268,43 @@ pub fn phys_footprint(pid: i32) -> Option<u64> {
         );
         let _ = CloseHandle(process);
         r.ok()?;
-        Some(match m.PrivateWorkingSetSize {
-            0 => m.PrivateUsage as u64,
-            n => n as u64,
-        })
+        Some(m)
     }
+}
+
+/// All that `pid` has in the RAM goes back to Windows, which returns each page
+/// of it when it is used.
+pub fn empty_working_set(pid: i32) {
+    unsafe {
+        let how = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA;
+        if let Ok(process) = OpenProcess(how, false, pid as u32) {
+            let _ = EmptyWorkingSet(process);
+            let _ = CloseHandle(process);
+        }
+    }
+}
+
+/// How long ago someone last used the keyboard or the mouse, in any program.
+pub fn since_input() -> Duration {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetLastInputInfo(&mut last) }.as_bool() {
+        return Duration::MAX;
+    }
+    let ago = unsafe { GetTickCount() }.wrapping_sub(last.dwTime);
+    Duration::from_millis(ago.into())
+}
+
+/// Is the window in front one of Foxlite's?
+pub fn in_front() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
 }
 
 thread_local! {

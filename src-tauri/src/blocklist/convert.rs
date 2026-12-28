@@ -305,6 +305,7 @@ impl Converter {
                     block: blocks,
                     hide: hidden,
                     rules: rules.len(),
+                    ..Default::default()
                 },
             );
             let after = if takes_exceptions(i) {
@@ -1171,13 +1172,14 @@ mod tests {
     /// script's cache.
     fn convert_dir(dir: &Path) -> Converted {
         let mut c = Converter::new();
-        for list in LISTS {
+        let lists = || LISTS.iter().filter(|l| !l.extra);
+        for list in lists() {
             let path = dir.join(list.slug() + ".txt");
             let file = File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let file = io::BufReader::new(file);
             c.add(list.category, list.hosts, file).unwrap();
         }
-        let sources = LISTS.iter().map(|l| l.source()).collect();
+        let sources = lists().map(|l| l.source()).collect();
         c.finish("2026-08-20", sources).unwrap()
     }
 
@@ -1218,7 +1220,7 @@ mod tests {
     /// Made-up lists with a line for every branch of the converter, against
     /// what the build script makes of them. After changing either, in
     /// `src-tauri/tests/blocklist`:
-    /// `node ../../../tools/blocklist/build.mjs --offline --cache . --out expected.jsonl`
+    /// `node ../../../tools/blocklist/build.mjs --offline --cache . --out expected.jsonl --windows expected-windows.jsonl`
     #[test]
     fn converts_like_the_build_script() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/blocklist");
@@ -1236,7 +1238,10 @@ mod tests {
         let dir = std::env::var("FOXLITE_LISTS").unwrap_or("../tools/blocklist/cache".into());
         let mut expected = String::new();
         io::Read::read_to_string(
-            &mut brotli::Decompressor::new(super::super::RULES_BR, 64 * 1024),
+            &mut brotli::Decompressor::new(
+                &include_bytes!("../../blocklist/rules.jsonl.br")[..],
+                64 * 1024,
+            ),
             &mut expected,
         )
         .unwrap();

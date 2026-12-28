@@ -64,7 +64,7 @@ export function initLayoutSettings({ get, save }) {
         b.setAttribute("aria-checked", String(id === cur));
         b.title = desc;
         b.innerHTML =
-          `<span class="lay-prev lay-${id}" data-palette="${s.palette || "foxlite"}">${drawing(id)}` +
+          `<span class="lay-prev lay-${id}" data-palette="${s.palette || "ink"}">${drawing(id)}` +
           `<span class="pal-check">${icon("check")}</span></span><span class="pal-name"></span>`;
         b.querySelector(".pal-name").textContent = name;
         b.addEventListener("click", () => pickLayout(id));
@@ -153,7 +153,7 @@ export function initLayoutSettings({ get, save }) {
     if (picked >= l.length) picked = l.length - 1;
     const menu = document.createElement("div");
     menu.className = "tb-item tb-fixed";
-    menu.title = "The menu — always last";
+    menu.title = "The menu is always last";
     menu.innerHTML = `<span class="tb-btn">${icon("menu")}</span>`;
     $("tb-preview").replaceChildren(...l.map(itemEl), menu);
     // Selection tools.

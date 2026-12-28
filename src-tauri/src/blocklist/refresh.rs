@@ -1,4 +1,4 @@
-//! Keeping the blocklists fresh between builds: every few days (and on
+//! Keeping the blocklists fresh between builds: every few days, on Windows every day (and on
 //! "Update now" in Settings) the lists are downloaded straight from their
 //! publishers, converted (`convert.rs`), compiled by WebKit and swapped in.
 //!
@@ -34,15 +34,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use super::convert::Converter;
+#[cfg(not(windows))]
+use super::convert::{Converted, Converter};
 use super::fetch::{self, Reply, Validators};
+#[cfg(windows)]
+use super::filters::{Converted, Converter};
 use super::{Meta, Origin, RuleSet, Source, CATEGORIES};
 use crate::{native, store, tabs, update};
 
 const HOUR: u64 = 60 * 60;
 const DAY: u64 = 24 * HOUR;
-/// Refresh this often.
-const EVERY: u64 = 3 * DAY;
+/// Refresh this often. (On Windows there are lists that follow what YouTube
+/// and others change from one day to the next.)
+const EVERY: u64 = if cfg!(windows) { DAY } else { 3 * DAY };
 /// Wait this long after a failure (twice as long after each further one, up
 /// to two days).
 const RETRY: u64 = 6 * HOUR;
@@ -62,13 +66,20 @@ pub struct List {
     pub(super) hosts: bool,
     /// Anything smaller is not the list (they are at least 3 times this).
     min_bytes: u64,
+    /// No part of a build (Windows), for it comes under the GPL; a refresh
+    /// that can't get it goes on without it. The filters among these are
+    /// uBlock Origin's own, and only they may use the strongest scripts
+    /// (`page::TRUSTED`). The hosts are for what pages ask of other sites:
+    /// nobody is kept from opening one (`Converter::add_names`).
+    pub(super) extra: bool,
 }
 
 /// The same lists, in the same order, as `SOURCES` in
 /// `tools/blocklist/build.mjs` — but for "URLhaus malware hosts": since
 /// October 2026 abuse.ch wants a personal key for that file. Most of its few
-/// hundred hosts are in the malware-filter list, made from the same data.
-pub const LISTS: [List; 7] = [
+/// hundred hosts are in the malware-filter list, made from the same data —
+/// and, on Windows, uBlock Origin's own.
+pub const LISTS: &[List] = &[
     List {
         category: super::CATEGORY_ADS,
         name: "EasyList",
@@ -77,6 +88,7 @@ pub const LISTS: [List; 7] = [
         license: "CC BY-SA 3.0 / GPLv3",
         hosts: false,
         min_bytes: 500_000,
+        extra: false,
     },
     List {
         category: super::CATEGORY_PRIVACY,
@@ -86,6 +98,7 @@ pub const LISTS: [List; 7] = [
         license: "CC BY-SA 3.0 / GPLv3",
         hosts: false,
         min_bytes: 400_000,
+        extra: false,
     },
     List {
         category: super::CATEGORY_PRIVACY,
@@ -95,6 +108,7 @@ pub const LISTS: [List; 7] = [
         license: "McRae General Public License",
         hosts: false,
         min_bytes: 20_000,
+        extra: false,
     },
     List {
         category: super::CATEGORY_PRIVACY,
@@ -104,6 +118,7 @@ pub const LISTS: [List; 7] = [
         license: "MIT",
         hosts: false,
         min_bytes: 4_000,
+        extra: false,
     },
     List {
         category: super::CATEGORY_SECURITY,
@@ -113,6 +128,7 @@ pub const LISTS: [List; 7] = [
         license: "CC0",
         hosts: true,
         min_bytes: 100_000,
+        extra: false,
     },
     List {
         category: super::CATEGORY_SECURITY,
@@ -122,6 +138,7 @@ pub const LISTS: [List; 7] = [
         license: "CC0",
         hosts: true,
         min_bytes: 200_000,
+        extra: false,
     },
     List {
         category: super::CATEGORY_ANNOYANCES,
@@ -131,8 +148,76 @@ pub const LISTS: [List; 7] = [
         license: "CC BY-SA 3.0 / GPLv3",
         hosts: false,
         min_bytes: 200_000,
+        extra: false,
+    },
+    #[cfg(windows)]
+    ublock(
+        super::CATEGORY_ADS,
+        "uBlock filters",
+        "https://ublockorigin.github.io/uAssets/filters/filters.min.txt",
+        600_000,
+    ),
+    #[cfg(windows)]
+    ublock(
+        super::CATEGORY_ADS,
+        "uBlock filters – Quick fixes",
+        "https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt",
+        8_000,
+    ),
+    #[cfg(windows)]
+    ublock(
+        super::CATEGORY_ADS,
+        "uBlock filters – Unbreak",
+        "https://ublockorigin.github.io/uAssets/filters/unbreak.min.txt",
+        50_000,
+    ),
+    #[cfg(windows)]
+    ublock(
+        super::CATEGORY_PRIVACY,
+        "uBlock filters – Privacy",
+        "https://ublockorigin.github.io/uAssets/filters/privacy.min.txt",
+        40_000,
+    ),
+    #[cfg(windows)]
+    ublock(
+        super::CATEGORY_SECURITY,
+        "uBlock filters – Badware risks",
+        "https://ublockorigin.github.io/uAssets/filters/badware.min.txt",
+        40_000,
+    ),
+    // The hosts that apps and devices report to, which the lists for web
+    // pages know little of. (The "light" one is made not to break anything.)
+    #[cfg(windows)]
+    List {
+        category: super::CATEGORY_PRIVACY,
+        name: "HaGeZi's Light list",
+        url: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/light-onlydomains.txt",
+        home: "https://github.com/hagezi/dns-blocklists",
+        license: "GPLv3",
+        hosts: true,
+        min_bytes: 600_000,
+        extra: true,
     },
 ];
+
+#[cfg(windows)]
+const fn ublock(
+    category: &'static str,
+    name: &'static str,
+    url: &'static str,
+    min_bytes: u64,
+) -> List {
+    List {
+        category,
+        name,
+        url,
+        home: "https://github.com/uBlockOrigin/uAssets",
+        license: "GPLv3",
+        hosts: false,
+        min_bytes,
+        extra: true,
+    }
+}
 
 impl List {
     /// File name of its copy ("Peter_Lowe_s_list"), as the build script's
@@ -176,6 +261,8 @@ pub struct State {
     error: String,
     /// What the last successful one had to do without ("" = nothing).
     note: String,
+    /// How many lists there were then: a new version may have more.
+    lists: usize,
     /// The last good copy of each list, by `List::slug`.
     copies: BTreeMap<String, Saved>,
     in_use: InUse,
@@ -199,6 +286,7 @@ struct InUse {
     categories: Vec<String>,
 }
 
+#[cfg(not(windows))]
 impl InUse {
     /// (Another process wrote this down: take nothing but our own names.)
     fn valid(&self) -> bool {
@@ -256,7 +344,11 @@ fn folder(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn rules_file(dir: &Path) -> PathBuf {
-    dir.join("rules.jsonl.br")
+    dir.join(if cfg!(windows) {
+        "filters.jsonl.br"
+    } else {
+        "rules.jsonl.br"
+    })
 }
 
 fn new_rules_file(dir: &Path) -> PathBuf {
@@ -283,7 +375,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Drop whatever a refresh didn't finish.
 fn clean_up(dir: &Path) {
     let _ = fs::remove_file(new_rules_file(dir));
-    for list in &LISTS {
+    for list in LISTS {
         let _ = fs::remove_file(new_copy_file(dir, list));
     }
 }
@@ -371,12 +463,22 @@ pub fn startup_set(app: &AppHandle) -> RuleSet {
     let Some(dir) = folder(app) else {
         return RuleSet::embedded();
     };
-    if crate::webapp::active() {
+    // (There are no compiled lists to borrow on Windows: a web app reads the
+    // browser's file.)
+    let web_app = crate::webapp::active();
+    #[cfg(not(windows))]
+    if web_app {
         return browsers_set(&read_state(&dir));
     }
-    *lock(&STATE) = Some(read_state(&dir));
     let path = rules_file(&dir);
-    match usable_rules(&path, super::meta(), &date_of(now_secs())) {
+    let meta = usable_rules(&path, super::meta(), &date_of(now_secs()));
+    if !web_app {
+        let state = read_state(&dir);
+        #[cfg(windows)]
+        let state = with_the_build_alone(&dir, state, meta.is_none());
+        *lock(&STATE) = Some(state);
+    }
+    match meta {
         Some(meta) => {
             let set = stored_set(path, &meta);
             *lock(&CURRENT) = Some(meta);
@@ -386,8 +488,23 @@ pub fn startup_set(app: &AppHandle) -> RuleSet {
     }
 }
 
+/// On Windows a build's own lists (`alone`) are not enough: the others are to
+/// be had at once, however long ago the last refresh was. So is one that this
+/// version is the first to have.
+#[cfg(windows)]
+fn with_the_build_alone(dir: &Path, mut state: State, alone: bool) -> State {
+    // (What there was before `filters.rs`.)
+    let _ = fs::remove_file(dir.join("rules.jsonl.br"));
+    let new = state.lists != LISTS.len();
+    if (alone || new) && state.tried_at <= state.checked_at {
+        (state.checked_at, state.tried_at) = (0, 0);
+    }
+    state
+}
+
 /// An installed web app borrows whatever lists the browser runs on now —
 /// its own build may be older or newer than the browser's refresh.
+#[cfg(not(windows))]
 fn browsers_set(browser: &State) -> RuleSet {
     let mut embedded = RuleSet::embedded();
     let current = &browser.in_use;
@@ -420,6 +537,14 @@ pub fn installed(app: &AppHandle, set: &RuleSet) {
         });
     }
     emit_status(app);
+    // The first lists beyond the build's: not only at the next tick.
+    #[cfg(windows)]
+    if state().checked_at == 0 {
+        let app = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("foxlite-blocklists".into())
+            .spawn(move || tick(&app));
+    }
 }
 
 /// `native`: only the small fallback list is attached. Whatever was wrong
@@ -435,6 +560,10 @@ pub fn fell_back(app: &AppHandle) {
 /// `native`: this set can't be used — its file is damaged, or WebKit won't
 /// have it. Don't try it again at every launch.
 pub fn unusable(set: &RuleSet) {
+    // (The browser's file is not a web app's to delete.)
+    if crate::webapp::active() {
+        return;
+    }
     if let Origin::File(path) = &set.origin {
         crate::dbg_log!("blocklist: dropping {}", path.display());
         let _ = fs::remove_file(path);
@@ -524,6 +653,8 @@ enum Pick {
     Current,
     /// The copy we have, for want of anything better.
     Old,
+    /// None: it's one to do without.
+    Missing,
 }
 
 /// The outcome of `prepare`.
@@ -577,11 +708,14 @@ fn prepare(
             Ok(pick) => pick,
             Err(e) => {
                 crate::dbg_log!("blocklist: {}: {e}", list.name);
-                if copy.is_none() {
+                if copy.is_none() && !list.extra {
                     return Err(format!("{}: {e}", list.name));
                 }
                 troubles.push(format!("{}: {e}", list.name));
-                Pick::Old
+                match copy {
+                    Some(_) => Pick::Old,
+                    None => Pick::Missing,
+                }
             }
         });
     }
@@ -623,28 +757,37 @@ fn prepare(
 }
 
 /// Convert the picked lists.
-fn convert(
-    dir: &Path,
-    lists: &[List],
-    picks: &[Pick],
-    today: &str,
-) -> Result<super::convert::Converted, String> {
+fn convert(dir: &Path, lists: &[List], picks: &[Pick], today: &str) -> Result<Converted, String> {
     let mut converter = Converter::new();
+    let mut sources = Vec::with_capacity(lists.len());
     for (list, pick) in lists.iter().zip(picks) {
         let path = match pick {
             Pick::New(_) => new_copy_file(dir, list),
             Pick::Current | Pick::Old => copy_file(dir, list),
+            Pick::Missing => continue,
         };
         fs::File::open(path)
-            .and_then(|f| converter.add(list.category, list.hosts, BufReader::new(f)))
+            .and_then(|f| read_into(&mut converter, list, BufReader::new(f)))
             .map_err(|e| format!("{}: {e}", list.name))?;
+        sources.push(list.source());
     }
-    converter.finish(today, lists.iter().map(List::source).collect())
+    converter.finish(today, sources)
+}
+
+fn read_into(to: &mut Converter, list: &List, text: impl BufRead) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if list.extra {
+        return match list.hosts {
+            true => to.add_names(list.category, text),
+            false => to.add_trusted(list.category, text),
+        };
+    }
+    to.add(list.category, list.hosts, text)
 }
 
 /// Write the compressed rules file and read it back once: from here on it
 /// is only trusted, not looked at.
-fn write_rules(path: &Path, rules: &super::convert::Converted) -> std::io::Result<()> {
+fn write_rules(path: &Path, rules: &Converted) -> std::io::Result<()> {
     // Quality 4 of 11: ~2.5 MB instead of 1.7, but in a fraction of a second,
     // and with a small window in 4 MB of memory instead of 30.
     let file = fs::File::create(path)?;
@@ -685,10 +828,11 @@ fn commit(
                     copy.date = date_of(now);
                 }
             }
-            Pick::Old => {}
+            Pick::Old | Pick::Missing => {}
         }
     }
     state.checked_at = now;
+    state.lists = lists.len();
     state.tried_at = state.tried_at.min(now);
     state.failures = 0;
     state.error.clear();
@@ -714,7 +858,12 @@ pub fn tick(app: &AppHandle) {
         // With all blocking off there is nothing to keep fresh.
         s.update_blocklists && (s.block_ads || s.block_malware || s.block_annoyances)
     };
-    let shipped = secs_of(&super::meta().generated).unwrap_or(0);
+    // (On Windows the build is without some that matter.)
+    let shipped = if cfg!(windows) {
+        0
+    } else {
+        secs_of(&super::meta().generated).unwrap_or(0)
+    };
     if due(auto, &state(), shipped, now_secs()) && update::may_ask(app) {
         start(app);
     }
@@ -764,7 +913,7 @@ fn refresh(app: &AppHandle, dir: &Path) -> Result<(), String> {
     let mut get = |list: &List, have: Option<&Validators>, to: &Path| {
         fetch::get(list.url, have, to, MAX_LIST)
     };
-    let done = prepare(dir, &LISTS, &before.copies, super::meta(), &today, &mut get)?;
+    let done = prepare(dir, LISTS, &before.copies, super::meta(), &today, &mut get)?;
     let set = done
         .meta
         .as_ref()
@@ -777,7 +926,7 @@ fn refresh(app: &AppHandle, dir: &Path) -> Result<(), String> {
         })?;
     }
     let mut written = Ok(());
-    update_state(dir, |s| written = commit(dir, &LISTS, &done, now_secs(), s));
+    update_state(dir, |s| written = commit(dir, LISTS, &done, now_secs(), s));
     written.map_err(|e| format!("can't write to disk: {e}"))?;
     if let Some(set) = set {
         swap(app, set)?;
@@ -937,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn every_three_days_and_sooner_after_a_failure() {
+    fn now_and_then_and_sooner_after_a_failure() {
         let now = now();
         let state = |checked_at, tried_at, failures| State {
             checked_at,
@@ -948,7 +1097,10 @@ mod tests {
         let old = now - 100 * DAY;
         assert!(due(true, &state(0, 0, 0), old, now), "an old build's lists");
         assert!(!due(false, &state(0, 0, 0), old, now), "turned off");
-        assert!(!due(true, &state(0, 0, 0), now - DAY, now), "a new build's");
+        assert!(
+            !due(true, &state(0, 0, 0), now - EVERY / 2, now),
+            "a new build's"
+        );
         assert!(!due(true, &state(0, 0, 0), now + DAY, now + HOUR));
         let checked = |ago| state(now - ago, now - ago - 30, 0);
         assert!(!due(true, &checked(EVERY - 1), old, now));
@@ -965,7 +1117,8 @@ mod tests {
 
     #[test]
     fn same_lists_as_the_build_script() {
-        let ours: Vec<Source> = LISTS.iter().map(List::source).collect();
+        let base = LISTS.iter().filter(|l| !l.extra);
+        let ours: Vec<Source> = base.map(List::source).collect();
         assert_eq!(ours, super::super::meta().sources);
         assert!(LISTS.iter().all(|l| l.url.starts_with("https://")));
         assert_eq!(LISTS[2].slug(), "Peter_Lowe_s_list");
@@ -1021,8 +1174,13 @@ mod tests {
             license: "",
             hosts,
             min_bytes: 20,
+            extra: false,
         }
     }
+    #[cfg(not(windows))]
+    const CHUNKS: &[&str] = &["ads", "privacy", "security", "annoyances"];
+    #[cfg(windows)]
+    const CHUNKS: &[&str] = &["ads", "security", "annoyances"];
     const TEST_LISTS: [List; 5] = [
         test_list("ads", "Ads", false),
         test_list("privacy", "Privacy", false),
@@ -1156,8 +1314,8 @@ mod tests {
         let path = rules_file(&s.dir);
         assert_eq!(usable_rules(&path, &s.embedded, TODAY), Some(meta.clone()));
         let set = stored_set(path, &meta);
-        assert_eq!(set.chunks().len(), 4);
-        assert_eq!(set.categories, ["ads", "privacy", "security", "annoyances"]);
+        assert_eq!(set.chunks().len(), CHUNKS.len());
+        assert_eq!(set.categories, CHUNKS);
         assert!(set.otherwise.is_some());
 
         // Nothing newer: nothing to do.
@@ -1195,6 +1353,76 @@ mod tests {
         let again = again.unwrap().meta.unwrap();
         assert_eq!(again.content, done.meta.unwrap().content);
         assert_ne!(again.content, meta.content);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn some_lists_can_be_done_without() {
+        let mut s = Setup::new("refresh-without");
+        let lists = [
+            test_list("ads", "Ads", false),
+            List {
+                extra: true,
+                ..test_list("ads", "Fixes", false)
+            },
+            test_list("privacy", "Privacy", false),
+            test_list("security", "Hosts A", true),
+            test_list("security", "Hosts B", true),
+            test_list("annoyances", "Banners", false),
+        ];
+        let refresh = |s: &Setup, there: bool| {
+            let mut fetch = |list: &List, _: Option<&Validators>, to: &Path| {
+                if list.extra && !there {
+                    return Err("offline".to_string());
+                }
+                fs::write(to, body(list, "v1", 10)).unwrap();
+                Ok(Reply::List(valid("v1")))
+            };
+            let (copies, build) = (&s.state.copies, &s.embedded);
+            prepare(&s.dir, &lists, copies, build, TODAY, &mut fetch).unwrap()
+        };
+        let done = refresh(&s, false);
+        assert_eq!(
+            (&done.picks[1], &*done.note),
+            (&Pick::Missing, "Fixes: offline")
+        );
+        let meta = done.meta.as_ref().unwrap();
+        assert_eq!((meta.rules, meta.sources.len()), (50, 5));
+        commit(&s.dir, &lists, &done, now(), &mut s.state).unwrap();
+        assert_eq!(s.state.copies.len(), 5);
+        // Our own filters stand in for them, and go when they come.
+        assert!(s.rules().unwrap().contains("ytInitialPlayerResponse"));
+        let done = refresh(&s, true);
+        assert_eq!(done.meta.as_ref().unwrap().rules, 60);
+        commit(&s.dir, &lists, &done, now(), &mut s.state).unwrap();
+        let rules = s.rules().unwrap();
+        assert!(rules.contains("fixes9v1") && !rules.contains("ytInitialPlayerResponse"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_build_alone_is_refreshed_at_once() {
+        let dir = std::env::temp_dir().join(format!("foxlite-alone-{}", std::process::id()));
+        let state = |checked_at, tried_at| State {
+            checked_at,
+            tried_at,
+            lists: LISTS.len(),
+            ..Default::default()
+        };
+        let now = now();
+        let checked = state(now - HOUR, now - HOUR - 30);
+        let is_due = |s: &State| due(true, s, 0, now);
+        assert!(!is_due(&with_the_build_alone(&dir, checked.clone(), false)));
+        assert!(is_due(&with_the_build_alone(&dir, checked.clone(), true)));
+        // An update that brings another list.
+        let fewer = State {
+            lists: LISTS.len() - 1,
+            ..checked
+        };
+        assert!(is_due(&with_the_build_alone(&dir, fewer, false)));
+        // (But not again and again.)
+        let failed = state(0, now - HOUR);
+        assert!(!is_due(&with_the_build_alone(&dir, failed, true)));
     }
 
     #[test]
@@ -1288,7 +1516,7 @@ mod tests {
         let meta = done.meta.unwrap();
         let whole = fs::read(&path).unwrap();
         let set = stored_set(path.clone(), &meta);
-        assert_eq!(set.chunks().len(), 4);
+        assert_eq!(set.chunks().len(), CHUNKS.len());
         for keep in [0, 1, 40, whole.len() / 2, whole.len() * 9 / 10] {
             fs::write(&path, &whole[..keep]).unwrap();
             assert!(set.chunks().is_empty(), "{keep} of {} bytes", whole.len());
@@ -1307,6 +1535,7 @@ mod tests {
         assert!(usable_rules(&path, &Meta::default(), TODAY).is_none());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn web_apps_look_for_the_browsers_lists() {
         let embedded = RuleSet::embedded();
@@ -1382,7 +1611,7 @@ mod tests {
             let embedded = super::super::meta();
             let done = prepare(
                 &dir,
-                &LISTS,
+                LISTS,
                 &state.copies,
                 embedded,
                 &date_of(now),
@@ -1401,7 +1630,7 @@ mod tests {
                     meta.chunks.len()
                 );
             }
-            commit(&dir, &LISTS, &done, now, &mut state).unwrap();
+            commit(&dir, LISTS, &done, now, &mut state).unwrap();
         }
         let path = rules_file(&dir);
         let meta = usable_rules(&path, super::super::meta(), &date_of(now_secs())).unwrap();

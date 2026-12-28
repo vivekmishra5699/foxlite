@@ -31,6 +31,9 @@ base64 = "0.22" # decode uploaded wallpapers (already in Tauri's dependency tree
 # Decompress the embedded EasyList/EasyPrivacy rule set (already in Tauri's
 # dependency tree via tauri-utils' asset compression).
 brotli = { version = "8", default-features = false, features = ["std"] }
+# Finding words in the pages that were read (`pages_read/`; already in
+# Tauri's dependency tree).
+memchr = "2"
 # Version comparison for the update check (already in Tauri's dependency tree
 # via tauri-utils).
 semver = "1"
@@ -67,6 +70,11 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
 # calls the shell needs (`src/win/`). Same versions as Tauri / wry use.
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38"
+# The block lists at work (`src/win/engine.rs`): Brave's engine. (WebKit has
+# one of its own, so a Mac needs none.)
+adblock = { version = "0.14", default-features = false, features = [
+  "css-validation", "embedded-domain-resolver", "full-regex-handling",
+] }
 windows-core = "0.61"
 windows-numerics = "0.2"
 windows-future = "0.2"
@@ -88,6 +96,12 @@ windows = { version = "0.61", features = [
   "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+# The block lists' engine, also in a debug build: without it every launch
+# would wait seconds for the lists.
+[profile.dev.package]
+adblock = { opt-level = 3 }
+brotli-decompressor = { opt-level = 3 }
 
 [profile.release]
 opt-level = "s"

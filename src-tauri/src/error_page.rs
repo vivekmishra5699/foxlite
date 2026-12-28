@@ -193,7 +193,8 @@ pub fn html(problem: Problem, url: &str) -> String {
     let whose = format!("<b>{}</b>", crate::https_first::escape(&whose(url)));
     let text = text.replace("{}", &whose);
     let code = match problem {
-        Problem::Other(code) => format!("<small>Error {code}</small>"),
+        // (-1: nobody knows.)
+        Problem::Other(code) if code != -1 => format!("<small>Error {code}</small>"),
         _ => String::new(),
     };
     // (A moment later: the network says it is there before names resolve.)

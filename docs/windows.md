@@ -2,14 +2,16 @@
 
 Foxlite is made for Windows 10 (version 1809 or later) and Windows 11, on PCs
 with an Intel, AMD or ARM processor. It is tested on Windows 11, with Intel and
-ARM processors, and on Windows 10 22H2. It uses Microsoft Edge WebView2, the
+ARM processors, and on Windows 10 22H2. The 32-bit version is tested on a 64-bit
+Windows 11, not yet on a 32-bit Windows 10. It uses Microsoft Edge WebView2, the
 engine that Windows keeps up to date, in the way the Mac version uses WebKit.
 
 ## Install
 
 1. Run `Foxlite_<version>_x64-setup.exe`, or `…_arm64-setup.exe` on a PC with an
-   ARM processor (Settings ▸ System ▸ About ▸ System type says which you have). It
-   installs for your account only, so it doesn't ask for an administrator.
+   ARM processor, or `…_x86-setup.exe` on a 32-bit Windows 10 (Settings ▸ System ▸
+   About ▸ System type says which you have). It installs for your account only, so it
+   doesn't ask for an administrator.
 2. The installer isn't signed yet, so Windows may say "Windows protected your
    PC". Choose **More info**, then **Run anyway**. Only do this with a file from
    someone you trust.
@@ -28,7 +30,8 @@ asks whether to delete your data, too.
 | On a Mac | On Windows |
 | --- | --- |
 | Traffic lights at the start of the tab row | Minimise, maximise and close at its end |
-| Menu bar | Everything is in **☰** |
+| Menu bar | Everything is in **☰** (F10 or Alt+F), a panel that arrow keys and the first letters of a row work in |
+| Glass that shows what is behind the window | Painted glass in the colours of the theme, and themes you make yourself ([more](#the-glass)) |
 | ⌘ shortcuts | Ctrl shortcuts; the list is in **Settings ▸ Keyboard shortcuts** |
 | Touch ID or the Mac's password | Windows Hello, or your Windows password |
 | Password key in the Keychain | Password key that only your Windows account can read (DPAPI) |
@@ -43,6 +46,31 @@ asks whether to delete your data, too.
 
 When SmartScreen holds back a downloaded program because few people have it,
 Foxlite asks whether to keep or delete it.
+
+## The glass
+
+Foxlite's window is a pane of frosted glass in the colours of the theme: light falls
+through it from two sides, a fine grain lies over it, and tabs, menus and Foxlite's own
+pages are made of the same. **Settings ▸ Appearance ▸ Colour theme** has five, each for
+dark and light: Ink, which Foxlite comes with, Foxlite, Midnight, Aurora and Dusk.
+
+**New theme** makes one of your own, there or under **Customise** on the home page:
+
+- Give it any name, and keep as many as 24 of them.
+- Choose its two lights, the background and the accent, and turn the dial to where the
+  light comes from. **Strength**, **Spread** and **Frost** say how much colour there is,
+  how far it reaches and how grainy the glass is. The window follows while you do.
+- **Surprise me** puts together colours that go with each other.
+- It is saved as you go. A click on its card wears it again, and lets you change,
+  rename or delete it.
+
+Whatever colours you choose, text stays readable: Foxlite makes them lighter or darker
+until it is, for dark and light separately.
+
+The glass is painted, and what is behind the window doesn't show through. So it looks
+the same over everything and on Windows 10, moving the window costs nothing, and the
+graphics chip has no work with it. In a contrast theme of Windows' the window is plain,
+in that theme's colour.
 
 ## Developer tools
 
@@ -59,6 +87,19 @@ of the page; the same keys close them.
   shortcuts are still the browser's. All others are the tools' own: Ctrl+F searches
   in them, Ctrl+L clears their console.
 
+## If something crashes
+
+A browser runs in many processes, and Foxlite notices when one of them is gone:
+
+- **A page** loads again. One that crashes twice within a minute gets a page that says
+  so, with a button to try again.
+- **Foxlite's own bar** comes back within a second or two, and the pages stay as they are.
+- **The graphics process** is started again by the engine. The pages stay.
+- **The whole engine** (WebView2) takes everything with it. Foxlite then closes and opens
+  again by itself, with the tabs it had, whatever **On startup** says in Settings. If the
+  engine stops again within a minute, Foxlite says what to do about it instead of
+  starting over and over.
+
 ## What isn't there yet
 
 Notifications from sites. The Mac version doesn't have them either.
@@ -72,59 +113,91 @@ forms.
 Most of a browser's memory belongs to its pages. What Foxlite does about it on
 Windows:
 
+- **What a page needed only to load goes back.** A page takes far more memory to load
+  than to be there, and Chromium keeps all of it while the PC has plenty. Eight seconds
+  after a page has loaded, as soon as you pause, Foxlite has its scripts' garbage
+  collected and hands back to Windows what is left unused, once for each page. What is
+  needed again returns at the first touch. A YouTube page went from 420 to about 300 MB
+  by the first step alone, and scrolling right afterwards was as smooth as before (no
+  frame took longer than 33 ms). The PC gets most of it: when Foxlite gave up 404 MB,
+  Windows had 311 MB more free; the rest it keeps compressed.
+- **When you pause** for half a minute or more, to read or to work in another program, all
+  of Foxlite hands back what it doesn't use. Once in each pause.
 - **Tabs you can't see** give memory back after 8 seconds, and so does everything
   in a minimised window. Foxlite asks WebView2 for that (`MemoryUsageTargetLevel`).
   The page goes on running. A tab that plays sound, or that an agent works in, is
   left alone.
-- **Idle tabs go to sleep** after 30 minutes, or after 5 while more than 85% of
-  the PC's memory is in use. **Settings ▸ Performance** has other times.
+- **Tabs you haven't looked at for 5 minutes stand still.** Their scripts and timers
+  stop, so they can't fill the memory again that they gave back. They go on where they
+  were as soon as you look, without loading. Some tabs keep running: pinned ones, one that
+  plays sound, is in a call or saves a file, and one that you gave a file to in the last
+  hour or typed something in that you haven't sent. So **pin a tab** that should go on
+  in the back, a chat for example. With five sites open, this alone took Foxlite from 516
+  to 321 MB of RAM a minute later (median of four rounds, side by side). What is committed
+  stays the same.
+- **Idle tabs go to sleep** after 30 minutes. If more than six tabs are behind the
+  front one, those you used least recently go after 10, and all of them after 5 while
+  more than 85% of the PC's memory is in use. **Settings ▸ Performance** has other
+  times. With "Never", tabs don't stand still either.
 - **Tabs of the same site share a process.** If one of them crashes, the others of
   that site reload, too. Different sites, profiles, private tabs and agents' tabs
   never share one.
-- **The 200,000 blocking rules** are kept in a compact form. Foxlite's own process
-  needs 16 to 18 MB of RAM with them; it used to need 37.
+- **Blocked frames cost nothing.** An ad in a frame of its own would get a process
+  of its own, even with nothing in it. Foxlite leaves the frame blank inside the page
+  instead. On five sites with many ads that was 8 page processes in place of 14, 65 MB
+  less RAM and 110 MB less committed memory (medians of four rounds).
+- **The 340,000 blocking rules** are kept in a compact form. Foxlite's own process
+  needed 16 to 18 MB of RAM with the first 200,000, where it used to need 37. The
+  100,000 of them that are nothing but the name of a host take less than 1 MB more:
+  only a number made from each name is kept.
 - **Graphics acceleration** can be turned off in **Settings ▸ Performance**. The
-  processor then puts pages together. That saves 50 to 200 MB, and scrolling took
-  about 40% more processor time in a test. 3D stays with the graphics card.
+  processor then puts pages together. That saves about 100 MB while you use a page.
+  Scrolling took about 40% more processor time in a test, and a playing video four times
+  as much. 3D stays with the graphics card.
 
 ### The numbers
 
 RAM in use (private working set, as in Task Manager):
 
-| | New tab | 1 site | 5 sites | 10 sites |
+| | New tab | 1 site | 1 site, while you scroll | 5 sites |
 | --- | ---: | ---: | ---: | ---: |
-| **Foxlite** | **172 MB** | **210 MB** | **468 MB** | **1,104 MB** |
-| Foxlite, graphics acceleration off | 107 MB | 158 MB | 350 MB | 904 MB |
-| Brave 1.101 | 178 MB | 239 MB | 613 MB | 1,429 MB |
-| Chrome 158 | 202 MB | 232 MB | 768 MB | 1,783 MB |
-| Edge 159 | 416 MB | 442 MB | 775 MB | 1,794 MB |
-| Foxlite before this work | 198 MB | 253 MB | 654 MB | 1,575 MB |
+| **Foxlite** | **12 MB** | **14 MB** | **201 MB** | **217 MB** |
+| Foxlite, graphics acceleration off | 9 MB | 11 MB | 76 MB | 235 MB |
+| Brave 1.101 | 206 MB | 250 MB | 245 MB | 632 MB |
+| Chrome 158 | 235 MB | 241 MB | 256 MB | 650 MB |
+| Edge 159 | 507 MB | 369 MB | 461 MB | 794 MB |
 
 Committed memory (also counts what Windows has moved out of RAM):
 
-| | New tab | 1 site | 5 sites | 10 sites |
+| | New tab | 1 site | 1 site, while you scroll | 5 sites |
 | --- | ---: | ---: | ---: | ---: |
-| **Foxlite** | **233 MB** | **295 MB** | **767 MB** | **1,673 MB** |
-| Foxlite, graphics acceleration off | 166 MB | 242 MB | 633 MB | 1,530 MB |
-| Brave 1.101 | 394 MB | 437 MB | 900 MB | 2,238 MB |
-| Chrome 158 | 349 MB | 376 MB | 1,157 MB | 2,595 MB |
-| Edge 159 | 507 MB | 549 MB | 939 MB | 2,120 MB |
-| Foxlite before this work | 269 MB | 332 MB | 798 MB | 1,835 MB |
+| **Foxlite** | **210 MB** | **306 MB** | **405 MB** | **769 MB** |
+| Foxlite, graphics acceleration off | 160 MB | 242 MB | 247 MB | 632 MB |
+| Brave 1.101 | 322 MB | 380 MB | 474 MB | 985 MB |
+| Chrome 158 | 438 MB | 384 MB | 403 MB | 867 MB |
+| Edge 159 | 629 MB | 465 MB | 556 MB | 936 MB |
 
-"Before this work" is version 0.2.0 as it was on 26 December 2026. The RAM of
-tabs you can't see falls much more than what is committed for them: a good part of
-the saving is memory that Windows can give to other programs until the tab needs it
-again.
+So the RAM falls much more than what is committed: most of the saving is memory that
+Windows can give to other programs until the page needs it again. That is worth
+something, but it isn't the same as not needing it, which is why both tables are here.
 
-How they were measured, on 26 and 27 December 2026: Windows 11 Pro, 32 GB of RAM, Intel
-Iris Xe graphics, WebView2 159.0.4402.78, Brave 1.101.68, Chrome 158.0.8127.110 and
-Edge 159.0.4402.78. Each run started from a fresh profile, in a window of 630 × 860
-pixels, and opened these pages, each in a tab: Wikipedia, GitHub, BBC News, MDN,
-The Guardian, YouTube, Stack Overflow, Amazon, CNN and IMDb. The memory of all
-processes was added up on the new tab page, and 14 seconds or more after the first,
-the fifth and the tenth page was opened. The tables show the median of three runs.
-With ten sites, single runs were up to 16% away from it, because news sites show
-other videos and ads each time.
+How they were measured, on 28 December 2026: Windows 11 Pro, 32 GB of RAM, Intel Iris Xe
+graphics, WebView2 and Edge 159.0.4402.78, Brave 1.101.68 and Chrome 158.0.8127.110. The
+four browsers ran side by side, each from a fresh profile, for three rounds; the tables
+show the medians. They opened a new tab, then Wikipedia (which was then scrolled without a
+pause), then GitHub, BBC News, MDN and The Guardian. The memory of all processes was added
+up more than 20 seconds after the last page was opened. The line with graphics
+acceleration off comes from a round of its own, with three Foxlites with it and three
+without. Foxlite was a debug build, which needs about the same memory as the one you
+install. At rest its RAM moves by some megabytes from one moment to the next: in three
+later rounds a new tab had 7 to 19 MB after 25 seconds and 26 to 33 MB after 50, with 195
+to 210 MB committed.
+
+A page that plays needs more: one YouTube video took 124 MB right after memory was handed
+back and 251 MB a quarter of a minute later, against 611 to 710 MB without that.
+
+The first clicks after a rest are as quick as without it: opening the menu took 4 to 13 ms
+(10 to 17 without), Settings 229 to 280 ms (225 to 249).
 
 Pages are as fast as before, as far as this PC can tell: Speedometer 3.1 averaged
 17.7 before and 17.5 after, in three runs each that took turns. Single runs went from
@@ -176,6 +249,9 @@ npm run tauri -- build --target aarch64-pc-windows-msvc
 # in src-tauri\target\aarch64-pc-windows-msvc\release\bundle\nsis\
 ```
 
+For a 32-bit Windows 10 the target is `i686-pc-windows-msvc`. What the usual build tools
+bring is enough, and the result runs on a 64-bit Windows, too.
+
 `src-tauri/tauri.windows.conf.json` holds what the installer needs on top of
 `tauri.conf.json`. `src-tauri/windows/installer.nsh` registers Foxlite as a
 browser, with the same keys as `register` in `src-tauri/src/win/incoming.rs`:
@@ -197,7 +273,7 @@ Foxlite's files. On Windows `FOXLITE_DATA_DIR` names it, in place of `HOME` and
 $env:FOXLITE_DATA_DIR = "$env:TEMP\fx"
 $env:FOXLITE_SELFTEST = "basics"   # or 1, ui, daily, tabs2, profiles, layouts,
                                    # system, coldlink, frame, privacy,
-                                   # webapp, agent, motion, devtools
+                                   # webapp, agent, motion, devtools, reading
 src-tauri\target\debug\foxlite.exe
 ```
 
@@ -222,14 +298,16 @@ shared. The main files:
 | `mod.rs` | The registry of web views, and work that has to wait for the main thread |
 | `nav.rs` | Loads: progress, the address, errors, Foxlite's own pages |
 | `cdp.rs`, `world.rs`, `*.js` | Foxlite's scripts in pages, in an isolated world |
-| `adblock.rs`, `matcher.rs` | Blocking, from the same rules as on the Mac |
-| `memory.rs` | Less memory for tabs nobody sees |
+| `engine.rs`, `adblock.rs` | Blocking, with Brave's engine ([`adblock`](https://github.com/brave/adblock-rust)) and the same lists as on the Mac |
+| `page_scripts.rs`, `procedures.js` | The scripts a filter has for a site, in the page before its own; filters that look at the page's text |
+| `memory.rs` | Less memory: for pages that have loaded, tabs nobody sees, and all of Foxlite in the back |
 | `requests.rs`, `privacy.rs` | What pages may ask for, HTTPS-first, cookies |
 | `downloads.rs`, `closing.rs` | Downloads, and closing a tab that has one |
 | `panel.rs`, `pane.rs`, `split.rs`, `full_screen.rs` | Views Foxlite draws itself |
 | `frame.rs`, `corners.rs` | The window without a title bar, its round corners and the pages' |
+| `sheet.rs`, `own_look.rs` | The painted glass; the theme in pages Foxlite writes itself, such as an error |
 | `tools.rs`, `tool_keys.rs` | The developer tools beside the page, and the browser's shortcuts while you type in them |
-| `handover.rs` | A new page takes the place of the last one without a flash |
+| `handover.rs` | A page takes the place of the last one without a flash, also where that one is see-through |
 | `keys.rs`, `menus.rs`, `dialogs.rs` | Shortcuts, menus and questions |
 | `secrets.rs` | The password key and the check that it is you |
 | `http_auth.rs`, `certificate.rs` | Sites that ask for a name and password over HTTP; a site's certificate |

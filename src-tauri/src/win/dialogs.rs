@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use zeroize::Zeroizing;
 
-use super::{in_background, Wide};
+use super::{in_background, set_window_long, window_long, Wide};
 use crate::passwords::vault::Secret;
 
 /// A yes-or-no question.
@@ -427,7 +427,7 @@ struct Fields {
 unsafe extern "system" fn on_edit(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     match msg {
         WM_INITDIALOG => {
-            SetWindowLongPtrW(hwnd, WINDOW_LONG_PTR_INDEX(DWLP_USER as i32), lparam.0);
+            set_window_long(hwnd, WINDOW_LONG_PTR_INDEX(DWLP_USER as i32), lparam.0);
             let f = &*(lparam.0 as *const Fields);
             let _ = SetDlgItemTextW(hwnd, NAME, f.title.p());
             let _ = SetDlgItemTextW(hwnd, ADDRESS, f.url.p());
@@ -436,8 +436,7 @@ unsafe extern "system" fn on_edit(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_COMMAND => {
             let id = (wparam.0 & 0xffff) as i32;
             if id == IDOK.0 {
-                let f =
-                    GetWindowLongPtrW(hwnd, WINDOW_LONG_PTR_INDEX(DWLP_USER as i32)) as *mut Fields;
+                let f = window_long(hwnd, WINDOW_LONG_PTR_INDEX(DWLP_USER as i32)) as *mut Fields;
                 let read = |id| {
                     let mut buf = vec![0u16; 8192];
                     let n = GetDlgItemTextW(hwnd, id, &mut buf) as usize;
@@ -610,9 +609,9 @@ unsafe extern "system" fn on_sign_in(
 ) -> isize {
     let slot = WINDOW_LONG_PTR_INDEX(DWLP_USER as i32);
     if msg == WM_INITDIALOG {
-        SetWindowLongPtrW(hwnd, slot, lparam.0);
+        set_window_long(hwnd, slot, lparam.0);
     }
-    let Some(p) = (GetWindowLongPtrW(hwnd, slot) as *mut Prompt).as_mut() else {
+    let Some(p) = (window_long(hwnd, slot) as *mut Prompt).as_mut() else {
         return 0;
     };
     let field = |id| GetDlgItem(Some(hwnd), id).unwrap_or_default();
@@ -807,9 +806,9 @@ struct Named {
 unsafe extern "system" fn on_naming(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     let slot = WINDOW_LONG_PTR_INDEX(DWLP_USER as i32);
     if msg == WM_INITDIALOG {
-        SetWindowLongPtrW(hwnd, slot, lparam.0);
+        set_window_long(hwnd, slot, lparam.0);
     }
-    let Some(p) = (GetWindowLongPtrW(hwnd, slot) as *mut Named).as_mut() else {
+    let Some(p) = (window_long(hwnd, slot) as *mut Named).as_mut() else {
         return 0;
     };
     let field = |id| GetDlgItem(Some(hwnd), id).unwrap_or_default();

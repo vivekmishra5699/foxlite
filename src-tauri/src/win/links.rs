@@ -85,11 +85,15 @@ pub fn opened_by_owner() -> bool {
         .is_some_and(|(_, user, at)| user && at.elapsed() < Duration::from_secs(3))
 }
 
-/// Is it one that `label` may not have: nobody clicked for it?
-pub fn unasked(label: &str) -> bool {
+/// Is it (at `url`) one that `label` may not have: nobody clicked for it, or
+/// it is an ad's (those wait for a click on anything)?
+pub fn unwanted(label: &str, url: &str) -> bool {
+    let Some(v) = view(label) else {
+        return false;
+    };
     let last = ASKED.with(|a| a.borrow().clone());
     let by_itself = last.is_some_and(|(l, user, _)| l == label && !user);
-    by_itself && view(label).is_some_and(|v| v.block_popups.get())
+    (by_itself && v.block_popups.get()) || super::adblock::refuses_window(&v, url)
 }
 
 /// A link was clicked with Ctrl or the middle button (`world.js`).

@@ -94,6 +94,11 @@ const SETS = {
       pencil: ["pencil-simple"],
       reader: ["article", "article-fill"],
       users: ["users", "users-fill"],
+      // The ☰ panel (app_menu.js).
+      layout: ["layout"],
+      wrench: ["wrench"],
+      maximize: ["corners-out"],
+      "log-out": ["sign-out"],
     },
   },
   solar: {
@@ -159,6 +164,10 @@ const SETS = {
       pencil: ["pen-2-linear"],
       reader: ["document-text-linear", "document-text-bold"],
       users: ["users-group-rounded-linear", "users-group-rounded-bold"],
+      layout: ["widget-5-linear"],
+      wrench: ["settings-minimalistic-linear"],
+      maximize: ["full-screen-linear"],
+      "log-out": ["logout-2-linear"],
     },
   },
   mingcute: {
@@ -224,6 +233,10 @@ const SETS = {
       pencil: ["edit-2-line"],
       reader: ["document-line", "document-fill"],
       users: ["group-line", "group-fill"],
+      layout: ["layout-line"],
+      wrench: ["tool-line"],
+      maximize: ["fullscreen-line"],
+      "log-out": ["exit-line"],
     },
   },
   lucide: {
@@ -237,7 +250,7 @@ const SETS = {
         "chevron-down", "search", "app-window", "link", "globe", "house", "settings", "history", "code", "folder",
         "folder-open", "file", "rotate-ccw", "list-x", "trash-2", "palette", "gauge", "shield",
         "sliders-horizontal", "keyboard", "monitor", "check", "languages", "printer",
-        "chevron-left", "chevron-right", "minus"].map((n) => [n, [n]])
+        "chevron-left", "chevron-right", "minus", "wrench", "maximize", "log-out"].map((n) => [n, [n]])
     ),
   },
 };
@@ -255,6 +268,7 @@ Object.assign(SETS.lucide.map, {
   pencil: ["pencil"],
   reader: ["book-open-text"],
   users: ["users"],
+  layout: ["panels-top-left"],
 });
 
 // Brand marks (Simple Icons). Key → slug; a key whose brand is not in Simple

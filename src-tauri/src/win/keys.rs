@@ -368,7 +368,6 @@ fn run(id: &'static str, repeated: bool) {
     later(move || {
         let Some(app) = super::app() else { return };
         match id {
-            "fullscreen" => full_screen(app),
             "go-home" => crate::tabs::go_home(app),
             _ => crate::menu::handle(app, id),
         }
@@ -376,7 +375,7 @@ fn run(id: &'static str, repeated: bool) {
 }
 
 /// F11: the window in front, with Foxlite's own bars.
-fn full_screen(app: &tauri::AppHandle) {
+pub fn full_screen(app: &tauri::AppHandle) {
     use tauri::Manager;
     if let Some(w) = app.get_window(&crate::tabs::focused_win(app)) {
         let on = w.is_fullscreen().unwrap_or(false);
@@ -397,6 +396,7 @@ fn extra(label: &str, key: u16, flags: usize, repeated: bool) -> bool {
         (VK_F3, 0) => "find-next",
         (VK_F3, SHIFT) => "find-previous",
         (VK_F6, 0) | (VK_D, ALT) => "focus-address",
+        (VK_F10, 0) | (VK_F, ALT) => "app-menu",
         (VK_F11, 0) => "fullscreen",
         (VK_F12, 0) => "devtools",
         (VK_F4, CTRL) => "close-tab",

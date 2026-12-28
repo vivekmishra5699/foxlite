@@ -739,7 +739,7 @@ pub fn interstitial_html(http: &str, reason: Reason, private: bool) -> String {
         "until you quit (private tabs ask again)"
     };
     format!(
-        r#"<!doctype html><html data-foxlite-interstitial="https"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{host} — not secure</title><style>
+        r#"<!doctype html><html data-foxlite-interstitial="https"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{host}: not secure</title><style>
 :root{{color-scheme:light dark;--bg:#efeef3;--card:#fff;--text:#1b1921;--dim:#625e6c;--accent:#b5520f;--on-accent:#fff;--danger:#c9352c;font:15px/1.55 -apple-system,BlinkMacSystemFont,sans-serif}}
 @media (prefers-color-scheme:dark){{:root{{--bg:#151418;--card:#222127;--text:#f1eff6;--dim:#a7a2b4;--accent:#f28c45;--on-accent:#1e1007;--danger:#ff8f86}}}}
 body{{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}}
@@ -757,7 +757,7 @@ small{{display:block;margin-top:20px;color:var(--dim);font-size:12.5px}}
 </style></head><body><main>
 <h1>{host} doesn't offer a secure connection</h1>
 <p>Foxlite tried this site over HTTPS first, but {why}.</p>
-<p>If you continue, the page and anything you type on it travel unencrypted — others on the network can read or change them.</p>
+<p>If you continue, the page and anything you type on it travel unencrypted: others on the network can read or change them.</p>
 <div class="row"><button id="back" onclick="history.back()">Go back</button><a id="continue" href="{url}">Continue to {host} (not secure)</a></div>
 <script>if(history.length<2)document.getElementById('back').hidden=true;
 (()=>{{const c=document.getElementById('continue');let t;const wait=()=>{{c.style.pointerEvents='none';clearTimeout(t);t=setTimeout(()=>c.style.pointerEvents='',700)}};wait();for(const e of ['mousedown','visibilitychange'])document.addEventListener(e,ev=>{{if(ev.target!==c)wait()}},true)}})()</script>

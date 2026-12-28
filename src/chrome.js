@@ -8,6 +8,7 @@
 // bookmarks bar is only rebuilt when the bookmark list actually differs — so
 // the frequent `state` / `chrome-data` events don't rebuild the DOM.
 
+import { createAppMenu } from "./app_menu.js";
 import { applyAppearance } from "./appearance.js";
 import { initAppMode } from "./appmode.js";
 import { icon, paintIcons } from "./icons.js";
@@ -29,6 +30,7 @@ const starEl = document.getElementById("star");
 const bookmarksEl = document.getElementById("bookmarks");
 const findInput = document.getElementById("find-input");
 const menuBtn = document.getElementById("menu");
+const menuPanel = document.getElementById("app-menu");
 const toastEl = document.getElementById("toast");
 const tabbar = document.getElementById("tabbar");
 const chromeEl = document.getElementById("chrome");
@@ -151,6 +153,17 @@ let menuOpen = 0; // native popup menus open right now (☰, tab, site…)
 let tabDragging = false;
 
 const toolbar = createToolbar({ run: runToolbarItem, tip: (t, a) => tip(t, a) });
+// ☰ on Windows; a Mac has its native menu.
+const appMenu = WINDOWS
+  ? createAppMenu({
+      panel: menuPanel,
+      button: menuBtn,
+      place: placeMenu,
+      keysOf: (id) => chromeData.keys?.[id],
+      zoomOf: () => activeTab()?.zoom || 1,
+      overflow: () => toolbar.overflow(),
+    })
+  : null;
 const profileBadge = createProfileBadge({
   onClick: (at) => popMenu("show_profiles_menu", at),
   fit: () => fitToolbar(),
@@ -164,6 +177,7 @@ const layouts = initLayouts({
     findVisible ||
     suggest.isOpen?.() ||
     dlOpen ||
+    appMenu?.isOpen() ||
     menuOpen > 0 ||
     switcherEl.classList.contains("show") ||
     tabDragging ||
@@ -620,7 +634,7 @@ function updateTabEl(rec, tab, active) {
   if (title.textContent !== label) title.textContent = label;
   const page = tab.url ? `${label}\n${tab.url.slice(0, 300)}` : label;
   const where = tab.discarded ? `${page}\nAsleep to save memory. Click to bring it back where you left it.` : page;
-  const tip = tab.agent ? `${tab.agent.name} (agent) — ${where}` : where;
+  const tip = tab.agent ? `${tab.agent.name} (agent), ${where}` : where;
   if (el.getAttribute("aria-label") !== label) el.setAttribute("aria-label", label);
   if (el.dataset.tip !== tip) {
     el.dataset.tip = tip;
@@ -663,7 +677,7 @@ function updateChipEl(rec, g, count) {
   if (!rec.editing && label.textContent !== g.name) label.textContent = g.name;
   if (countEl.textContent !== String(count)) countEl.textContent = String(count);
   const name = g.name || "Unnamed group";
-  const t = `${name} — ${count} tab${count === 1 ? "" : "s"} (click to ${g.collapsed ? "expand" : "collapse"})`;
+  const t = `${name}: ${count} tab${count === 1 ? "" : "s"} (click to ${g.collapsed ? "expand" : "collapse"})`;
   if (el.title !== t) el.title = t;
   el.setAttribute("aria-expanded", String(!g.collapsed));
   el.setAttribute("aria-label", name);
@@ -953,13 +967,13 @@ function renderSite(tab) {
   if (sec) addressBox.classList.add(sec);
   if (sec === "secure") {
     siteEl.innerHTML = ICONS.lock;
-    siteEl.title = "Connection is secure — site information";
+    siteEl.title = "Connection is secure. Site information";
   } else if (sec === "mixed") {
     siteEl.innerHTML = ICONS.info;
-    siteEl.title = "Parts of this page are not secure — site information";
+    siteEl.title = "Parts of this page are not secure. Site information";
   } else if (sec === "insecure") {
     siteEl.innerHTML = ICONS.unlock + "<span>Not Secure</span>";
-    siteEl.title = "Connection is not secure — site information";
+    siteEl.title = "Connection is not secure. Site information";
   } else {
     // Internal page / nothing loaded: a search glyph holds the slot (not a
     // button), so the text never jumps when a page loads.
@@ -1035,20 +1049,13 @@ function renderProgress(tab) {
 }
 
 // ---- bookmarks bar -----------------------------------------------------------
-let bookmarksSig = null; // (not drawn yet; "" is an empty bar)
+let bookmarksSig = null; // (not drawn yet)
 function renderBookmarks() {
   const list = chromeData.bar || [];
   // Rebuild only when the bar really changed (any settings change re-sends it).
   const sig = list.map((b) => `${b.kind}${b.id}${b.url}${b.title}${b.favicon}`).join("");
   if (sig === bookmarksSig) return;
   bookmarksSig = sig;
-  if (list.length === 0) {
-    const hint = document.createElement("span");
-    hint.className = "bm-empty";
-    hint.textContent = "Bookmarks you add will show up here.";
-    bookmarksEl.replaceChildren(hint);
-    return;
-  }
   bookmarksEl.replaceChildren(
     ...list.map((b) => {
       const el = document.createElement("div");
@@ -1092,9 +1099,10 @@ bookmarksEl.addEventListener("auxclick", (e) => {
 function applyChromeData() {
   if (chromeData.settings) {
     applyAppearance(chromeData.settings);
+    // (Nothing on it: no bar. `bookmarks::bar_shown` says the same.)
     document.body.classList.toggle(
       "show-bookmarks",
-      !!chromeData.settings.show_bookmarks_bar
+      !!chromeData.settings.show_bookmarks_bar && !!chromeData.bar?.length
     );
     // A web app's title bar ignores the layout and the toolbar list.
     if (!appMode) {
@@ -1109,7 +1117,7 @@ function applyChromeData() {
   reportChromeStyle();
   // A newer Foxlite release: a dot on ☰ (the menu offers it at the top).
   menuBtn.classList.toggle("has-update", !!chromeData.update);
-  menuBtn.title = chromeData.update ? `Menu — Foxlite ${chromeData.update} is available` : "Menu";
+  menuBtn.title = chromeData.update ? `Menu (Foxlite ${chromeData.update} is available)` : "Menu";
 }
 
 // ---- tooltips ------------------------------------------------------------------
@@ -1148,8 +1156,7 @@ function renderTips() {
 window
   .matchMedia("(prefers-color-scheme: dark)")
   .addEventListener("change", () => {
-    if (chromeData.settings?.theme === "system") applyAppearance(chromeData.settings);
-    reportChromeStyle();
+    reportChromeStyle(); // (appearance.js has put the new colours on)
   });
 
 // Native views paint with the chrome's colours: the split view's focus ring
@@ -1484,6 +1491,7 @@ async function init() {
       renderAddressAndStar();
       profileBadge.render(current.profile || null);
       toolbar.setState({ split: !!pairOf(activeTab()?.id) });
+      appMenu?.refresh();
       findFollowsPane(before);
       zenNavToast();
     }),
@@ -1521,6 +1529,7 @@ async function init() {
       else if (event.payload === "focus-address") focusAddress();
       else if (event.payload === "search-tabs") searchTabs();
       else if (event.payload === "downloads") toggleDownloads();
+      else if (event.payload === "app-menu") layouts.whenShown(() => toggleMenu({ keys: true }));
     }),
     listen("switcher", (event) => renderSwitcher(event.payload)),
     // "New Group…" / "Rename Group…": the chip's name field (it may come
@@ -1628,8 +1637,10 @@ reloadEl.addEventListener("click", () =>
 );
 starEl.addEventListener("click", () => invoke("bookmark_current"));
 
-// Hamburger menu: a native popup anchored under the button (no extra webview).
-menuBtn.addEventListener("click", () => {
+// Hamburger menu: a native popup anchored under the button (no extra webview),
+// on Windows a panel (app_menu.js).
+menuBtn.addEventListener("click", (e) => {
+  if (appMenu) return toggleMenu({ keys: !e.detail });
   const r = menuBtn.getBoundingClientRect();
   // Right-aligned under the button so it never spills past the window edge.
   // Toolbar buttons that didn't fit the row are offered at its top.
@@ -1709,7 +1720,10 @@ const suggest = attachSuggest(addressEl, {
   },
   onLayout: (rect) => {
     // One overlay for both: the dropdown takes it from the downloads panel.
-    if (rect) closeDownloads({ keepOverlay: true });
+    if (rect) {
+      appMenu?.hide();
+      closeDownloads({ keepOverlay: true });
+    }
     invoke(
       "set_chrome_overlay",
       rect
@@ -1736,6 +1750,7 @@ addressEl.addEventListener("focus", () => {
   // The dropdown is about to open in the overlay the panel holds (⌘L with
   // the downloads panel open): the panel goes first.
   closeDownloads();
+  appMenu?.hide();
   requestAnimationFrame(() => addressEl.select());
 });
 addressEl.addEventListener("blur", () => {
@@ -1798,12 +1813,13 @@ if (WINDOWS) {
 // Clicking a toolbar button or an empty bit of the strip makes the chrome
 // webview the key view, which used to leave the keyboard there — space no
 // longer scrolled the page, arrows did nothing. Hand it back to the page.
-// (Text fields keep it; the find bar's buttons keep it for the find field.)
+// (Text fields keep it; the find bar's buttons keep it for the find field,
+// and a panel that opens needs it: without it, it closes.)
 document.addEventListener(
   "click",
   (e) => {
     const t = e.target;
-    if (t instanceof HTMLInputElement || t.closest?.("#findbar, .suggest, #dl-panel, #dl, #alltabs")) return;
+    if (t instanceof HTMLInputElement || t.closest?.("#findbar, .suggest, #dl-panel, #dl, #alltabs, #app-menu") || (appMenu && t.closest?.("#menu"))) return;
     invoke("focus_page");
   },
   true
@@ -1914,7 +1930,7 @@ function renderDownloads(list) {
   const done = known.length === active.length && active.length
     ? `, ${Math.floor((100 * known.reduce((a, d) => a + d.received, 0)) / known.reduce((a, d) => a + d.total, 0))}%`
     : "";
-  dlBtn.title = active.length ? `Downloads — ${active.length} in progress${done}` : "Downloads";
+  dlBtn.title = active.length ? `Downloads: ${active.length} in progress${done}` : "Downloads";
   // Cancelled, failed or done (perhaps noticed in another window): a
   // "Downloading…" notice has nothing left to say.
   if (!active.length && toastEl.dataset.kind === "dl-started" && toastEl.classList.contains("show")) hideToast();
@@ -1994,19 +2010,47 @@ function downloadRow(d) {
   return { row, status, fill };
 }
 
-function placeDownloads() {
-  // Under its button — or under ☰ when the button isn't there (no downloads
-  // yet, or collapsed into the menu).
-  const b = (dlBtn.offsetParent ? dlBtn : menuBtn).getBoundingClientRect();
+/// Put `panel` under `button`: its right edge below the button's, or its left
+/// one where the chrome is a sidebar.
+function placeUnder(panel, button, width) {
+  const b = button.getBoundingClientRect();
   // Zen's chrome may still be sliding in (opened from the menu or by
   // shortcut): go by where the button will be, not where it is now.
   const c = chromeEl.getBoundingClientRect();
   const dx = chromeEl.offsetLeft - c.left;
   const dy = chromeEl.offsetTop - c.top;
   const vertical = document.body.classList.contains("vertical");
-  const left = vertical ? Math.max(8, b.left + dx) : Math.max(8, b.right + dx - 360);
-  dlPanel.style.left = `${left}px`;
-  dlPanel.style.top = `${b.bottom + dy + 6}px`;
+  const left = vertical ? Math.max(8, b.left + dx) : Math.max(8, b.right + dx - width);
+  panel.style.left = `${left}px`;
+  panel.style.top = `${b.bottom + dy + 6}px`;
+  return { right: left + width, top: b.bottom + dy + 6 };
+}
+
+/// The ☰ panel opens in a window `height` high (`null`: it has closed). The
+/// chrome lies over the whole page for as long: a click anywhere closes it.
+function placeMenu(height) {
+  if (height === null) {
+    invoke("set_chrome_overlay", { width: 0, height: 0 });
+    layouts.reconsider();
+    return;
+  }
+  const { top } = placeUnder(menuPanel, menuBtn, menuPanel.offsetWidth);
+  menuPanel.style.setProperty("--room", `${Math.max(160, height - top - 12)}px`);
+  invoke("set_chrome_overlay", { width: 10000, height: 10000 });
+}
+
+function toggleMenu(how) {
+  if (!appMenu.isOpen()) {
+    suggest.hide();
+    closeDownloads();
+  }
+  appMenu.toggle(how);
+}
+
+function placeDownloads() {
+  // Under its button — or under ☰ when the button isn't there (no downloads
+  // yet, or collapsed into the menu).
+  placeUnder(dlPanel, dlBtn.offsetParent ? dlBtn : menuBtn, 360);
   const r = dlPanel.getBoundingClientRect();
   invoke("set_chrome_overlay", {
     width: Math.ceil(r.right + 16),
@@ -2017,6 +2061,7 @@ function placeDownloads() {
 function openDownloads() {
   if (dlOpen) return;
   suggest.hide();
+  appMenu?.hide();
   dlOpen = true;
   renderDownloadList();
   dlPanel.classList.add("show");
@@ -2063,6 +2108,11 @@ document.addEventListener(
   "mousedown",
   (e) => {
     if (dlOpen && !e.target.closest?.("#dl-panel, #dl")) closeDownloads();
+    if (appMenu?.isOpen() && !e.target.closest?.("#app-menu, #menu")) {
+      appMenu.hide();
+      // (Over the page: it gets the keyboard back.)
+      if (!e.target.closest?.("#chrome")) invoke("focus_page");
+    }
   },
   true
 );
@@ -2072,8 +2122,15 @@ window.addEventListener("keydown", (e) => {
     invoke("focus_page");
   }
 });
-window.addEventListener("blur", closeDownloads);
-window.addEventListener("resize", () => dlOpen && placeDownloads());
+window.addEventListener("blur", () => {
+  closeDownloads();
+  appMenu?.hide();
+});
+window.addEventListener("resize", () => {
+  if (dlOpen) placeDownloads();
+  // (Its own room arriving, or the window's width changing.)
+  if (appMenu?.isOpen()) placeUnder(menuPanel, menuBtn, menuPanel.offsetWidth);
+});
 
 // The layout this window opens in (from the backend, ahead of chrome-data),
 // so the first height the chrome measures and reports is already the

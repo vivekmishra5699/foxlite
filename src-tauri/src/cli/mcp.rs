@@ -559,7 +559,7 @@ pub fn error_result(e: &WireError, nonce: &str) -> Value {
 pub fn main(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "foxlite mcp — Model Context Protocol server (stdio) for AI agents.\n\n\
+            "foxlite mcp: Model Context Protocol server (stdio) for AI agents.\n\n\
              Register it with your agent, e.g.\n  claude mcp add --scope user foxlite -- {exe} mcp\n  \
              codex mcp add foxlite -- {exe} mcp\n\n\
              Foxlite must have \"Allow agents and scripts to control Foxlite\" on (Settings ▸ Agents \

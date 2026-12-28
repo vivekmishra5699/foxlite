@@ -466,7 +466,7 @@ fn self_source() -> Result<Source, String> {
             "move Foxlite to the Applications folder, open it from there,"
         };
         format!(
-            "{why}. Apps made from it would break when it goes away — \
+            "{why}. Apps made from it would break when it goes away. \
              {first} and install the app again."
         )
     })?;

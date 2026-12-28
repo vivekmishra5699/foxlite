@@ -7,6 +7,8 @@
     <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="theme.css" />
     <link rel="stylesheet" href="pages.css" />
+    <link rel="stylesheet" href="controls.css" />
+    <link rel="stylesheet" href="theme_editor.css" />
     <link rel="stylesheet" href="settings.css" />
     <link rel="stylesheet" href="webapps.css" />
     <link rel="stylesheet" href="passwords.css" />
@@ -190,14 +192,15 @@
                   </div>
                 </div>
               </div>
-              <div class="row stack" data-keys="color palette tint graphite ocean forest rose lavender sand">
+              <div class="row stack" data-keys="color palette tint glass foxlite ink midnight aurora dusk custom own new make create save name angle gradient frost light">
                 <div>
                   <div class="label">Colour theme</div>
-                  <div class="desc">Tints the window, menus and pages.</div>
+                  <div class="desc">The whole window takes its colours: tabs, menus and Foxlite's own pages.</div>
                 </div>
                 <div class="palettes" id="palettes" role="radiogroup" aria-label="Colour theme"></div>
+                <div class="pal-make" id="palmake" hidden></div>
               </div>
-              <div class="row" data-keys="color highlight tint">
+              <div class="row" id="accentrow" data-keys="color highlight tint">
                 <div>
                   <div class="label">Accent colour</div>
                   <div class="desc">For buttons and highlights. The first follows the theme.</div>
@@ -223,7 +226,7 @@
                   </select>
                 </div>
               </div>
-              <div class="row" data-keys="opaque blur glass battery see-through">
+              <div class="row" data-only="mac" data-keys="opaque blur glass battery see-through">
                 <div>
                   <label class="label" for="reducetransparency">Reduce transparency</label>
                   <div class="desc" id="rtdesc">
@@ -236,10 +239,19 @@
               </div>
             </div>
           </div>
-          <div class="group">
+          <div class="group" id="home">
             <h3>Home page</h3>
             <div class="card">
               <!-- Read by newtab.js; `home_sites` is on unless switched off. -->
+              <div class="row" data-keys="time date hour new tab">
+                <div>
+                  <label class="label" for="homeclock">Show the time</label>
+                  <div class="desc">And the day, above the search box.</div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="homeclock" /><span class="slider"></span></label>
+                </div>
+              </div>
               <div class="row" data-keys="favorites top sites speed dial new tab most visited">
                 <div>
                   <label class="label" for="homesites">Show favourites and frequent sites</label>
@@ -249,10 +261,19 @@
                   <label class="switch"><input type="checkbox" role="switch" id="homesites" /><span class="slider"></span></label>
                 </div>
               </div>
-              <div class="row stack" data-keys="background picture image photo new tab">
+              <div class="row" data-keys="recent articles pages continue new tab">
                 <div>
-                  <div class="label">Home wallpaper</div>
-                  <div class="desc">Pick one, paste a picture's address, or upload your own.</div>
+                  <label class="label" for="homeread">Show what you read lately</label>
+                  <div class="desc">The last three pages you read and closed. Never in a private tab.</div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="homeread" /><span class="slider"></span></label>
+                </div>
+              </div>
+              <div class="row stack" data-keys="wallpaper picture image photo new tab glass">
+                <div>
+                  <div class="label">Background</div>
+                  <div class="desc" data-win="The window's own glass, a colour, or a picture of yours.">Pick one, paste a picture's address, or upload your own.</div>
                 </div>
                 <div>
                   <div class="wp-preview" id="wppreview"><span class="tag" id="wptag"></span></div>
@@ -323,7 +344,7 @@
                 <div>
                   <label class="label" for="bmbar">Show bookmarks bar</label>
                   <div class="desc">
-                    A row of your bookmarks under the toolbar
+                    A row of your bookmarks under the toolbar, once you have some
                     <span class="keep">(<kbd data-shortcut="toggle-bookmarks">⇧⌘B</kbd>).</span>
                   </div>
                 </div>
@@ -444,6 +465,44 @@
               </div>
             </div>
           </div>
+          <div class="group">
+            <h3>Pages you've read</h3>
+            <div class="card">
+              <div class="row" data-keys="find search history full text content remember recall said words">
+                <div>
+                  <label class="label" for="rememberpages">Find pages by what they said</label>
+                  <div class="desc">
+                    <span>
+                      Type a few words you remember, in the address bar or in History. The text
+                      stays on this <span data-win="PC">Mac</span>.
+                    </span>
+                    <details class="more">
+                      <summary>What is kept</summary>
+                      <p>
+                        The text of a page you had in front for five seconds, in a compressed
+                        file per profile: at most 48 MB, about 10,000 pages; then the oldest go.
+                        Nothing is sent anywhere. It is deleted together with your history.
+                      </p>
+                      <p>
+                        Never kept: private tabs, anything you type, pages that ask for a
+                        password or a card, mailboxes, messengers, banks and checkouts.
+                      </p>
+                    </details>
+                  </div>
+                </div>
+                <div class="ctl">
+                  <label class="switch"><input type="checkbox" role="switch" id="rememberpages" /><span class="slider"></span></label>
+                </div>
+              </div>
+              <div class="row" data-keys="delete erase remove clear text pages">
+                <div>
+                  <div class="label">Text kept in this profile</div>
+                  <div class="desc" id="pageskept">Counting…</div>
+                </div>
+                <div class="ctl"><button id="pagesforget" class="danger" disabled>Delete text…</button></div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- ================= Privacy &amp; security ================= -->
@@ -526,7 +585,7 @@
                     <details class="more">
                       <summary>More</summary>
                       <p>
-                        Every few days, from easylist.to, GitHub, GitLab and the like. It is an
+                        Regularly, from easylist.to, GitHub, GitLab and the like. It is an
                         ordinary download: nothing about you or your browsing is sent. Never
                         while only private tabs are open.
                       </p>
@@ -641,7 +700,7 @@
               <div class="row" data-keys="delete erase remove">
                 <div>
                   <div class="label">Clear browsing history</div>
-                  <div class="desc">Removes every page from your history. This can't be undone.</div>
+                  <div class="desc">Removes every page from your history, and what they said. This can't be undone.</div>
                 </div>
                 <div class="ctl"><button id="clearhist" class="danger">Clear history…</button></div>
               </div>
@@ -955,7 +1014,9 @@
                     <span>Frees the memory of unused tabs. They come back where you left them.</span>
                     <details class="more">
                       <summary>More</summary>
-                      <p>Pinned and private tabs stay awake. So does a tab in a call, with a download running, or with something typed that wasn't sent.</p>
+                      <p data-only="win" hidden>With more than six tabs behind the front one, those you used least recently sleep after 10 minutes. When the PC runs short of memory, tabs sleep after 5.</p>
+                      <p data-only="win" hidden>A tab you haven't looked at for 5 minutes stands still until you do. Pin a tab to keep it running.</p>
+                      <p>Pinned and private tabs stay awake. So does a tab in a call, with a download running, that you gave a file to in the last hour, or with something typed that wasn't sent.</p>
                       <p>Rest the pointer on a tab to see how much memory it uses.</p>
                     </details>
                   </div>
@@ -975,8 +1036,8 @@
                 <div>
                   <label class="label" for="graphics">Graphics acceleration</label>
                   <div class="desc">
-                    Draws pages with the graphics card. Turned off, Foxlite needs at least 50 MB less memory,
-                    but scrolling and video use more of the processor. Applies after a restart.
+                    Draws pages with the graphics card. Turned off, Foxlite needs about 100 MB less memory
+                    while you use a page, but video and scrolling use more of the processor. Applies after a restart.
                   </div>
                 </div>
                 <div class="ctl">

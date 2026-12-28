@@ -30,18 +30,16 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::profiles::{self, Profiles};
-use crate::url_util::without_login;
+use crate::url_util::plain;
 
 /// Keep at most this many history entries, of all profiles together (oldest
 /// are dropped past the cap).
 const HISTORY_CAP: usize = 5000;
 /// Trim in batches so we don't shift the vector on every visit.
 const HISTORY_TRIM_AT: usize = HISTORY_CAP + 500;
-/// Default UI accent (warm amber). `LEGACY_ACCENT` was the old default; stores
-/// still carrying it are moved to the new one on load (a user-picked colour is
-/// left alone).
-pub const DEFAULT_ACCENT: &str = "#d97b32";
-const LEGACY_ACCENT: &str = "#a78bfa";
+/// What the accent was by default before it followed the colour theme
+/// (`migrate_accent`).
+const OLD_ACCENTS: [&str; 2] = ["#d97b32", "#a78bfa"];
 /// Cap on the favicon cache (hosts).
 const FAVICON_CAP: usize = 600;
 
@@ -71,10 +69,16 @@ impl Default for Wallpaper {
     fn default() -> Self {
         Wallpaper {
             kind: "preset".into(),
-            value: "aurora".into(),
+            value: if cfg!(windows) { GLASS } else { OLD_WALLPAPER }.into(),
         }
     }
 }
+
+/// Windows: no picture, but the window itself, in the colours of the theme
+/// (`win::sheet`).
+const GLASS: &str = "glass";
+/// What the home page had there before (and has on a Mac).
+const OLD_WALLPAPER: &str = "aurora";
 
 /// All user preferences. `#[serde(default)]` on the container means older or
 /// partial files still load — missing fields fall back to `Default`.
@@ -83,10 +87,12 @@ impl Default for Wallpaper {
 pub struct Settings {
     pub theme: String,  // "dark" | "light" | "system"
     pub accent: String, // UI accent colour, hex e.g. "#a78bfa"; "" = the palette's own
-    /// Colour theme ("foxlite" | "graphite" | "ocean" | "forest" | "rose" |
-    /// "lavender" | "sand"), defined in `src/theme.css`; light and dark
-    /// variants each, picked by `theme`.
+    /// Colour theme ("ink", "foxlite", "midnight"…), defined in
+    /// `src/theme.css`; light and dark variants each, picked by `theme`.
     pub palette: String,
+    /// The themes somebody made themselves ("own-1"…; `custom_theme.rs`).
+    #[serde(deserialize_with = "crate::custom_theme::lenient")]
+    pub own_themes: Vec<crate::custom_theme::CustomTheme>,
     pub search_engine: String, // "duckduckgo" | "google" | "bing" | …
     pub show_bookmarks_bar: bool,
     pub wallpaper: Wallpaper,
@@ -101,7 +107,7 @@ pub struct Settings {
     pub block_malware: bool,
     /// Hide cookie banners and other consent pop-ups.
     pub block_annoyances: bool,
-    /// Download fresh blocklists every few days (`blocklist/refresh.rs`,
+    /// Download fresh blocklists regularly (`blocklist/refresh.rs`,
     /// which keeps its bookkeeping in a file of its own).
     pub update_blocklists: bool,
     /// Refuse `window.open` pop-ups that aren't user-initiated.
@@ -176,6 +182,17 @@ pub struct Settings {
     pub home_sites: bool,
     /// …but for those the owner took off it.
     pub home_hidden: Vec<crate::home::Hidden>,
+    /// …and the pages that were read last.
+    pub home_read: bool,
+    /// …and the time.
+    pub home_clock: bool,
+    /// The home page has been given today's background (`migrate_home`).
+    /// (Not there: a file from before.)
+    #[serde(default)]
+    pub home_glass: bool,
+    /// Keep the text of the pages that are read, to find them again by it
+    /// (`pages_read/`).
+    pub remember_pages: bool,
     /// Try http:// pages over https:// first; ask before falling back
     /// (`https_first.rs`).
     pub https_first: bool,
@@ -208,8 +225,9 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: "dark".into(),
-            accent: DEFAULT_ACCENT.into(),
-            palette: "foxlite".into(),
+            accent: String::new(),
+            palette: "ink".into(),
+            own_themes: Vec::new(),
             search_engine: "duckduckgo".into(),
             show_bookmarks_bar: true,
             wallpaper: Wallpaper::default(),
@@ -249,6 +267,10 @@ impl Default for Settings {
             bangs: true,
             home_sites: true,
             home_hidden: Vec::new(),
+            home_read: true,
+            home_clock: true,
+            home_glass: true,
+            remember_pages: true,
             https_first: true,
             fingerprint_protection: true,
             clear_on_exit_history: false,
@@ -265,6 +287,47 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// A home page that has the picture it always had gets the glass; one the
+    /// owner chose another for keeps that.
+    fn migrate_home(&mut self) -> bool {
+        if std::mem::replace(&mut self.home_glass, true) {
+            return false;
+        }
+        if self.wallpaper.kind == "preset" && self.wallpaper.value == OLD_WALLPAPER {
+            self.wallpaper = Wallpaper::default();
+        }
+        true
+    }
+
+    /// Themes there were before: the nearest there is.
+    fn migrate_palette(&mut self) -> bool {
+        let now = match self.palette.as_str() {
+            "graphite" => "ink",
+            "ocean" => "midnight",
+            "forest" => "aurora",
+            "rose" | "lavender" => "dusk",
+            "sand" => "foxlite",
+            _ => return false,
+        };
+        self.palette = now.into();
+        true
+    }
+
+    /// A look nobody chose, theme and accent as Foxlite came with them before:
+    /// it is the one Foxlite comes with now. (With another theme somebody did:
+    /// choosing a theme clears the accent.)
+    fn migrate_accent(&mut self) -> bool {
+        let old = OLD_ACCENTS
+            .iter()
+            .any(|a| self.accent.eq_ignore_ascii_case(a));
+        let unchosen = old && self.palette == "foxlite";
+        if unchosen {
+            self.accent.clear();
+            self.palette = Settings::default().palette;
+        }
+        unchosen
+    }
+
     /// A settings file from before layouts said `vertical_tabs: true`: that
     /// is the sidebar layout now. Returns whether anything changed (so the
     /// file is rewritten without the old field).
@@ -552,7 +615,7 @@ impl Store {
     /// The same for an address a tab went to, whoever's doing it was: it
     /// counts for suggestions only once `owner_visit` says so.
     pub fn record_address(&mut self, profile: u64, url: &str, title: &str) {
-        let url = &*without_login(url);
+        let url = &*plain(url);
         let last = self.history.iter().rfind(|e| e.profile == profile);
         if self.history_off
             || crate::url_util::made_up(url)
@@ -581,7 +644,7 @@ impl Store {
     /// `profile`'s last visit to `url` was the owner's doing: it counts.
     /// Returns whether that is news.
     pub fn owner_visit(&mut self, profile: u64, url: &str) -> bool {
-        let url = &*without_login(url);
+        let url = &*plain(url);
         let is_it = |e: &HistoryEntry| e.profile == profile && e.url == url;
         let Some(i) = self.history.iter().rposition(is_it) else {
             return false;
@@ -660,6 +723,14 @@ impl Store {
         self.flag_rewrite();
     }
 
+    /// Is there a visit of the page `key` (`pages_read`) in the history of
+    /// `profile`?
+    pub fn has_visit(&self, profile: u64, key: u64) -> bool {
+        self.history
+            .iter()
+            .any(|e| e.profile == profile && crate::pages_read::key_of(&e.url) == key)
+    }
+
     /// Remove one visit (url + time) of `profile` — History page ▸ ×.
     pub fn remove_visit(&mut self, profile: u64, url: &str, ts: u64) -> bool {
         let Some(i) = self
@@ -682,7 +753,7 @@ impl Store {
     /// has no title either): forget it. An older one stays.
     pub fn never_opened(&mut self, profile: u64, url: &str) -> bool {
         const JUST: u64 = 120; // (WebKit gives up after a minute)
-        let url = &*crate::url_util::without_login(url);
+        let url = &*crate::url_util::plain(url);
         let last = self.history.iter().rfind(|e| e.profile == profile);
         let ts = last
             .filter(|e| e.url == url && e.title.is_empty())
@@ -1005,7 +1076,7 @@ impl Store {
 
     /// (Bookmarks have no logins in their addresses.)
     pub fn is_bookmarked(&self, url: &str) -> bool {
-        let url = without_login(url);
+        let url = plain(url);
         self.bookmarks.iter().any(|b| b.url == url)
     }
 
@@ -1018,7 +1089,7 @@ impl Store {
 
     /// Remove every bookmark of `url` (the ★ toggle).
     pub fn remove_bookmark(&mut self, url: &str) {
-        let url = without_login(url);
+        let url = plain(url);
         self.bookmarks.retain(|b| b.url != url);
     }
 
@@ -1303,7 +1374,7 @@ fn write_atomic(path: &PathBuf, bytes: &[u8]) {
 
 /// Leave the login in the address `url` out. Was there one?
 fn drop_login(url: &mut String) -> bool {
-    match without_login(url) {
+    match plain(url) {
         std::borrow::Cow::Owned(plain) => {
             *url = plain;
             true
@@ -1485,9 +1556,14 @@ pub fn load(app: &AppHandle) -> (Store, bool) {
     if store.settings.migrate_layout() {
         migrated = true;
     }
-    // Old default accent → new default (only if the user never changed it).
-    if store.settings.accent.eq_ignore_ascii_case(LEGACY_ACCENT) {
-        store.settings.accent = DEFAULT_ACCENT.into();
+    // The home page's old background → the glass (Windows).
+    if store.settings.migrate_home() {
+        migrated = true;
+    }
+    if store.settings.migrate_palette() {
+        migrated = true;
+    }
+    if store.settings.migrate_accent() {
         migrated = true;
     }
     // The "Safari" choice of before is what Default sends now, up to date.
@@ -2493,6 +2569,54 @@ mod tests {
         };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
         assert!(back == s2);
+    }
+
+    #[test]
+    fn the_home_page_gets_the_glass_once() {
+        let read = |json: &str| serde_json::from_str::<Settings>(json).unwrap();
+        // The picture it always had goes; another one stays.
+        let mut s = read(r#"{"wallpaper":{"kind":"preset","value":"aurora"}}"#);
+        assert!(s.migrate_home());
+        assert!(s.wallpaper == Wallpaper::default());
+        let mut s = read(r#"{"wallpaper":{"kind":"preset","value":"dusk"}}"#);
+        assert!(s.migrate_home() && s.wallpaper.value == "dusk");
+        // Chosen again later, it is the owner's.
+        s.wallpaper.value = OLD_WALLPAPER.into();
+        let mut s = read(&serde_json::to_string(&s).unwrap());
+        assert!(!s.migrate_home() && s.wallpaper.value == OLD_WALLPAPER);
+        assert!(!Settings::default().migrate_home());
+    }
+
+    #[test]
+    fn themes_that_are_gone_become_the_nearest() {
+        let mut s: Settings = serde_json::from_str(r#"{"palette":"ocean"}"#).unwrap();
+        assert!(s.migrate_palette() && s.palette == "midnight");
+        assert!(!s.migrate_palette());
+        assert!(!Settings::default().migrate_palette());
+    }
+
+    #[test]
+    fn an_accent_nobody_chose_follows_the_theme() {
+        let with = |accent: &str, palette: &str| Settings {
+            accent: accent.into(),
+            palette: palette.into(),
+            ..Default::default()
+        };
+        for old in ["#D97B32", "#a78bfa"] {
+            let mut s = with(old, "foxlite");
+            assert!(s.migrate_accent() && s.accent.is_empty() && s.palette == "ink");
+            // Chosen from then on, it stays.
+            s.palette = "foxlite".into();
+            assert!(!s.migrate_accent() && s.palette == "foxlite");
+        }
+        for mut s in [
+            with("#d97b32", "midnight"),
+            with("#57c785", "foxlite"),
+            Settings::default(),
+        ] {
+            let before = s.accent.clone();
+            assert!(!s.migrate_accent() && s.accent == before);
+        }
     }
 
     #[test]

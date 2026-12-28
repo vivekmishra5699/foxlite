@@ -1,18 +1,20 @@
 //! Ad and tracker blocking: the lists (`blocklist`), read into
-//! [`matcher::List`]s off the main thread, asked about every request
-//! (`requests.rs`) and about what to hide in every page (`hide.js`).
+//! [`engine::List`]s off the main thread, asked about every request
+//! (`requests.rs`), about the scripts a page is to have (`page_scripts.rs`)
+//! and about what to hide in it (`hide.js`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
 use tauri::AppHandle;
 use url::Url;
 
-use super::matcher::{kind, List, Request};
-use super::{cdp, in_background, Kind, View};
+use super::engine::{self, kind, List, Page, Verdict};
+use super::{after, cdp, in_background, Kind, View};
 use crate::blocklist::{refresh, RuleSet, CATEGORY_SECURITY};
 use crate::native::BlockerStatus;
 
@@ -20,13 +22,23 @@ use crate::native::BlockerStatus;
 #[derive(Default)]
 pub struct Attached {
     categories: RefCell<HashSet<String>>,
+    /// What the last frame that asked is to have: names it finds later are
+    /// looked up with it.
+    page: RefCell<Option<(String, Rc<Page>)>>,
+    /// Where `hide.js` runs in the page that is there, frame by frame.
+    contexts: RefCell<Vec<i64>>,
 }
+
+/// Frames of a page that hear of a refused one in them.
+const FRAMES_TOLD: usize = 32;
 
 type Lists = Arc<Vec<List>>;
 
 thread_local! {
     static LISTS: RefCell<Option<Lists>> = const { RefCell::new(None) };
     static STATUS: Cell<BlockerStatus> = const { Cell::new(BlockerStatus::Compiling) };
+    /// Requests that wait for the lists.
+    static WAITING: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
     /// Chunks of a refreshed set, read but not in use yet: by identifier.
     static READ: RefCell<HashMap<String, List>> = RefCell::new(HashMap::new());
 }
@@ -90,8 +102,50 @@ pub fn init(app: &AppHandle, set: RuleSet, ready: fn(&AppHandle)) {
             };
             STATUS.with(|s| s.set(status));
             ready(&app);
+            go_on();
         },
     );
+}
+
+/// The first pages of a launch are there before the lists are read (a
+/// quarter of a second): they wait, but not for ever.
+const PATIENCE: Duration = Duration::from_secs(4);
+
+/// Must `v` wait for the lists?
+pub fn loading(v: &View) -> bool {
+    status() == BlockerStatus::Compiling
+        && LISTS.with(|l| l.borrow().is_none())
+        && !v.blocker.categories.borrow().is_empty()
+}
+
+/// Run `f` when they are read, or won't be.
+pub fn when_loaded(f: Box<dyn FnOnce()>) {
+    if status() != BlockerStatus::Compiling {
+        return f();
+    }
+    let first = WAITING.with(|w| {
+        w.borrow_mut().push(f);
+        w.borrow().len() == 1
+    });
+    if first {
+        after(PATIENCE, || {
+            if status() == BlockerStatus::Compiling {
+                crate::dbg_log!("blocklist: pages go on without it");
+                STATUS.with(|s| s.set(BlockerStatus::Failed));
+                go_on();
+            }
+        });
+    }
+}
+
+fn go_on() {
+    for f in WAITING.take() {
+        f();
+    }
+}
+
+pub fn leave() {
+    drop(WAITING.take());
 }
 
 /// Read one chunk of a refreshed set, using nothing of it yet.
@@ -157,38 +211,74 @@ fn in_use(v: &View, list: &List, ads_blocked: bool) -> bool {
         && v.blocker.categories.borrow().contains(&list.category)
 }
 
-fn host_of(url: &str) -> String {
+pub fn host_of(url: &str) -> String {
     Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_default()
 }
 
-/// Is this request of a page in `v` to be blocked? `kind`: see
-/// [`matcher::kind`](kind).
-pub fn blocks(v: &View, url: &str, kind: u16) -> bool {
+/// The page that is there, or (`own`: it's about that one) on its way.
+fn page_of(v: &View, own: Option<&str>) -> String {
+    own.map_or_else(|| v.nav.page(), str::to_string)
+}
+
+/// What becomes of a request of a page in `v`? `from`: the address of the
+/// frame that asks, if the request says so; `what`: see [`engine::kind`].
+/// `own`: it is the page itself.
+pub fn check(v: &View, url: &str, from: Option<&str>, what: &str, own: bool) -> Verdict {
     let Some(lists) = LISTS.with(|l| l.borrow().clone()) else {
-        return false;
+        return Verdict::Pass;
     };
-    // The page's own document, or something for the page that is there.
-    let heading = v.nav.heading();
-    let own = kind == kind::DOCUMENT && heading.as_deref().is_some_and(|h| h == url);
-    let page = if own {
-        host_of(url)
-    } else {
-        host_of(&v.nav.page())
+    let page = page_of(v, own.then_some(url));
+    let from = from.unwrap_or(&page);
+    let ads = super::privacy::blocking_on(&host_of(&page), v.private);
+    let ask = |lists: &[&List]| {
+        let said = engine::check(lists, url, from, what);
+        // A window that a page opened is for ads in ways a page isn't.
+        match said {
+            Verdict::Pass if own && v.kind == Kind::Popup => {
+                engine::check(lists, url, from, kind::POPUP)
+            }
+            said => said,
+        }
     };
-    let kind = match (own, v.kind) {
-        (true, Kind::Popup) => kind::DOCUMENT | kind::POPUP,
-        _ => kind,
-    };
-    let Some(request) = Request::new(url, &page, kind) else {
-        return false;
-    };
-    let ads = super::privacy::blocking_on(&page, v.private);
-    lists
+    // An ad list's exception is not one for malware.
+    let (security, others): (Vec<&List>, Vec<&List>) = lists
         .iter()
-        .any(|l| in_use(v, l, ads) && l.blocks(&request))
+        .filter(|l| in_use(v, l, ads))
+        .partition(|l| l.category == CATEGORY_SECURITY);
+    match ask(&security) {
+        Verdict::Pass => ask(&others),
+        refused => refused,
+    }
+}
+
+/// Is the window for `url` that the page in `v` asks for an ad's?
+pub fn refuses_window(v: &View, url: &str) -> bool {
+    let refused = check(v, url, None, kind::POPUP, false) != Verdict::Pass;
+    if refused {
+        crate::dbg_log!("{}: refused a window for {url}", v.label);
+    }
+    refused
+}
+
+/// The lists' scripts for a page (`top`) or frame at `url`, each list's by
+/// themselves ("": none).
+pub fn scripts(v: &View, url: &str, top: bool) -> String {
+    let Some(lists) = LISTS.with(|l| l.borrow().clone()) else {
+        return String::new();
+    };
+    let page = page_of(v, top.then_some(url));
+    let ads = super::privacy::blocking_on(&host_of(&page), v.private);
+    let mut all = String::new();
+    for l in lists.iter().filter(|l| in_use(v, l, ads)) {
+        let code = l.scripts(url);
+        if !code.is_empty() {
+            all.push_str(&format!("(() => {{\n{code}}})();\n"));
+        }
+    }
+    all
 }
 
 // ---- hiding -----------------------------------------------------------------------
@@ -205,45 +295,102 @@ pub fn attach(v: &Rc<View>) {
     );
 }
 
-/// `hide.js` in the frame `context` reports names (none: it just started).
+/// The frame `context` says (`hide.js`) where it is and which names it has
+/// come across (`null`: it just started).
 pub fn seen(v: &Rc<View>, payload: &str, context: i64) {
     let Some(lists) = LISTS.with(|l| l.borrow().clone()) else {
         return;
     };
-    let Ok(names) = serde_json::from_str::<Vec<String>>(payload) else {
+    let Ok((url, names)) = serde_json::from_str::<(String, Option<Vec<String>>)>(payload) else {
         return;
     };
-    // (A frame's own document starts when the page's is long there; the
-    // page's own may be a moment ahead of the news that it is.)
-    let url = v.nav.heading().unwrap_or_else(|| v.nav.page());
-    let host = host_of(&url);
-    let Some(page) = Request::new(&url, &host, kind::DOCUMENT) else {
-        return;
-    };
-    let ads = super::privacy::blocking_on(&host, v.private);
-    let mut hide: Vec<&str> = Vec::new();
-    for l in lists.iter().filter(|l| in_use(v, l, ads)) {
-        if names.is_empty() {
-            l.hide_on(&page, &mut hide);
-        } else {
-            l.hide_named(&page, &names, &mut hide);
+    if names.is_none() {
+        let mut contexts = v.blocker.contexts.borrow_mut();
+        if contexts.len() < FRAMES_TOLD {
+            contexts.push(context);
         }
     }
-    if hide.is_empty() {
-        return;
-    }
-    // Class names and ids may hold what CSS has a meaning for.
-    let hide: Vec<String> = if names.is_empty() {
-        hide.into_iter().map(str::to_string).collect()
-    } else {
-        hide.into_iter().map(escaped).collect()
+    // (The page's own may be a moment ahead of the news that it is there.)
+    let page = v.nav.heading().unwrap_or_else(|| v.nav.page());
+    let ads = super::privacy::blocking_on(&host_of(&page), v.private);
+    let lists: Vec<&List> = lists.iter().filter(|l| in_use(v, l, ads)).collect();
+    let known = {
+        let last = v.blocker.page.borrow();
+        last.as_ref()
+            .filter(|(at, _)| names.is_some() && *at == url)
+            .map(|(_, p)| p.clone())
     };
+    let page = known.unwrap_or_else(|| {
+        let mut p = Page::default();
+        for l in &lists {
+            l.look_up(&url, &mut p);
+        }
+        let p = Rc::new(p);
+        *v.blocker.page.borrow_mut() = Some((url, p.clone()));
+        p
+    });
+    let hide = match &names {
+        None => {
+            if !page.procedures.is_empty() {
+                in_world(
+                    v,
+                    context,
+                    PROCEDURES,
+                    json!([{ "value": page.procedures }]),
+                );
+            }
+            page.hide.clone()
+        }
+        Some(names) => {
+            let of = |mark: char| -> Vec<&str> {
+                names.iter().filter_map(|n| n.strip_prefix(mark)).collect()
+            };
+            let (classes, ids) = (of('.'), of('#'));
+            lists
+                .iter()
+                .flat_map(|l| l.hide_named(&page, &classes, &ids))
+                .map(|s| escaped(&s))
+                .collect()
+        }
+    };
+    let more = !page.no_generic && !lists.is_empty();
+    if !hide.is_empty() || (names.is_none() && !more) {
+        in_world(
+            v,
+            context,
+            "function (s, more) { foxliteHide(s, more) }",
+            json!([{ "value": hide }, { "value": more }]),
+        );
+    }
+}
+
+/// The tab goes to another page.
+pub fn next_page(v: &View) {
+    v.blocker.contexts.borrow_mut().clear();
+}
+
+/// The frame at `url` was refused and stays empty (`requests.rs`). Other
+/// browsers say `load` then, and some pages wait for it.
+pub fn refused_frame(v: &View, url: &str) {
+    for context in v.blocker.contexts.borrow().iter() {
+        in_world(
+            v,
+            *context,
+            "function (url) { foxliteRefused(url) }",
+            json!([{ "value": url }]),
+        );
+    }
+}
+
+const PROCEDURES: &str = include_str!("procedures.js");
+
+fn in_world(v: &View, context: i64, function: &str, args: serde_json::Value) {
     cdp::tell(
         v,
         "Runtime.callFunctionOn",
         json!({
-            "functionDeclaration": "function (s) { foxliteHide(s) }",
-            "arguments": [{ "value": hide }],
+            "functionDeclaration": function.trim_end().trim_end_matches(';'),
+            "arguments": args,
             "executionContextId": context,
             "silent": true,
         }),

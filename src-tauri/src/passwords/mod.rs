@@ -706,7 +706,7 @@ fn fill(app: &AppHandle, field: Field, what: Filling, user: String, pass: Secret
                 false => v.delete(id),
             });
         }
-        notice(app, &label, "The page changed — nothing was filled in");
+        notice(app, &label, "The page changed, so nothing was filled in");
     };
     let Some(view) = app.get_webview(&field.label) else {
         not_filled(app);

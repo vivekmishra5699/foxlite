@@ -101,6 +101,9 @@ fn clear_store_parts(app: &AppHandle, s: &Settings, keep_session: bool) {
             dirty.push(Dirty::Downloads);
         }
     }
+    if s.clear_on_exit_history {
+        crate::pages_read::forget_all(app); // what the pages said is history too
+    }
     for d in dirty {
         store::touch(app, d);
     }

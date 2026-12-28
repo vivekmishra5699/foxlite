@@ -24,10 +24,13 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::corners::pixels;
+use super::corners::{self, pixels, Ends};
 use super::pane::{self, Font, Pane};
 use super::tool_keys::{self, Typing};
-use super::{after, later, scale_of, split, top_window, value, view, Kind, View};
+use super::{
+    after, later, scale_of, set_window_long, split, top_window, value, view, window_long, Kind,
+    View,
+};
 use crate::layout::{Rect, GAP};
 use crate::panes::{Panes, RING_OUT};
 use crate::store::{self, Dirty};
@@ -420,12 +423,7 @@ fn class_of(hwnd: HWND) -> String {
 }
 
 fn style_of(hwnd: HWND) -> (isize, isize) {
-    unsafe {
-        (
-            GetWindowLongPtrW(hwnd, GWL_STYLE),
-            GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
-        )
-    }
+    (window_long(hwnd, GWL_STYLE), window_long(hwnd, GWL_EXSTYLE))
 }
 
 /// Of WebView2's windows, only that one is like any program's: with a title
@@ -627,8 +625,8 @@ impl Tools {
         let style = self.was.0 & !(frame.0 as isize) | WS_CHILD.0 as isize;
         let ex = self.was.1 & !(WS_EX_APPWINDOW.0 as isize);
         unsafe {
-            SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex);
+            set_window_long(self.hwnd, GWL_STYLE, style);
+            set_window_long(self.hwnd, GWL_EXSTYLE, ex);
             if let Err(e) = SetParent(self.hwnd, Some(self.holder)) {
                 crate::dbg_log!("the developer tools stay outside: {e}");
             }
@@ -671,6 +669,8 @@ impl Tools {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
         };
+        let size = (r.right - r.left, r.bottom - r.top);
+        corners::round(self.holder, size, true, Ends::Lower);
         self.cover();
         self.fit();
     }
@@ -752,6 +752,12 @@ impl Tools {
         self.grip.show(pixels(place.gap, s), under);
         self.bar
             .show(pixels(Rect::new(t.x, t.y, t.w, BAR), s), under);
+        let size = |hwnd| {
+            let r = pane::client(hwnd);
+            (r.right, r.bottom)
+        };
+        let bar = self.bar.hwnd();
+        corners::round(bar, size(bar), true, Ends::Upper);
         if !same {
             self.grip.redraw();
             self.bar.redraw();
@@ -783,8 +789,8 @@ impl Tools {
             let _ = GetWindowRect(self.holder, &mut r);
             self.hide();
             let _ = SetParent(self.hwnd, None);
-            SetWindowLongPtrW(self.hwnd, GWL_STYLE, self.was.0);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.was.1);
+            set_window_long(self.hwnd, GWL_STYLE, self.was.0);
+            set_window_long(self.hwnd, GWL_EXSTYLE, self.was.1);
             let s = scale_of(self.top());
             let (w, h) = ((900.0 * s) as i32, (640.0 * s) as i32);
             let step = (48.0 * s) as i32;
@@ -822,12 +828,11 @@ fn new_grip(top: HWND, tools: HWND) -> Option<Pane> {
             pane::redraw(hwnd);
         }
     };
-    Pane::new(
+    Pane::sheer(
         top,
         "Size of the developer tools",
-        WINDOW_EX_STYLE(0),
         move |hwnd, message, _, lparam| match message {
-            WM_PAINT => pane::paint(hwnd, |dc, r| split::draw_grip(dc, r, hot.get())),
+            pane::DRAW => split::draw_grip(hwnd, hot.get()),
             WM_SETCURSOR => unsafe {
                 let place = by_window(tools).and_then(|t| t.place.get());
                 let below = place.is_some_and(|p| p.side == Side::Below);
