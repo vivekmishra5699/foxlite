@@ -189,6 +189,7 @@ fn finish_delete(app: &AppHandle, gone: Profile) {
     }
     state::lock(app).forget_closed(gone.id);
     store::lock(app).drop_profile_history(gone.id);
+    crate::pages_read::forget_since(app, gone.id, 0);
     store::touch(app, Dirty::History);
     store::touch(app, Dirty::Favicons);
     store::touch(app, Dirty::Session); // the last one

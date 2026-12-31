@@ -26,26 +26,37 @@ pub const OTHER: &str = "?";
 /// Tab label → the page of Foxlite's in it. A tab with a web page isn't here.
 static SHOWN: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
 
-/// What the home page calls (newtab.js, suggest.js).
+/// What the home page calls (newtab.js, home_*.js, suggest.js).
 const NEW_TAB_CALLS: &[&str] = &[
+    "add_home_site",
+    "customise_home",
+    "delete_theme",
     "get_settings",
     "hide_home_site",
     "home_sites",
     "navigate",
     "open_url_new_tab",
+    "remove_home_site",
+    "save_theme",
+    "search_pages",
     "select_tab",
+    "set_home_background",
+    "set_look",
     "suggest",
     "suggestions",
+    "try_theme",
 ];
 
 /// history.js
 const HISTORY_CALLS: &[&str] = &[
     "clear_history_range",
     "delete_history_entry",
+    "forget_read_page",
     "get_history",
     "get_settings",
     "navigate",
     "open_url_new_tab",
+    "search_pages",
 ];
 
 /// source.js
@@ -73,9 +84,11 @@ const SETTINGS_CALLS: &[&str] = &[
     "delete_bookmark",
     "delete_bookmark_folder",
     "delete_profile",
+    "delete_theme",
     "download_update",
     "edit_bookmark",
     "export_bookmarks",
+    "forget_read_pages",
     "forget_site",
     "free_memory",
     "get_bookmark_tree",
@@ -93,6 +106,7 @@ const SETTINGS_CALLS: &[&str] = &[
     "open_profile",
     "open_update_page",
     "open_url_new_tab",
+    "pages_kept",
     "passwords_add",
     "passwords_ask_again",
     "passwords_ask_first",
@@ -111,6 +125,7 @@ const SETTINGS_CALLS: &[&str] = &[
     "rename_profile",
     "reset_shortcuts",
     "reveal_path",
+    "save_theme",
     "set_profile_color",
     "set_settings",
     "set_shortcut",
@@ -121,6 +136,7 @@ const SETTINGS_CALLS: &[&str] = &[
     "settings_section",
     "system_reduce_transparency",
     "translate_info",
+    "try_theme",
     "update_blocklists_now",
     "update_status",
     "webapp_list",

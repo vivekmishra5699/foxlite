@@ -1,0 +1,126 @@
+/* Controls that more than one page has: Settings, and the home page's own panel
+   (home_look.css, theme_editor.css). Tokens from theme.css. */
+
+/* ---- Toggle switch: the knob springs across ---- */
+.switch {
+  position: relative;
+  flex: none;
+  width: 38px;
+  height: 22px;
+}
+.switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.slider {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-pill);
+  background: var(--field-active);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  cursor: default;
+  transition: background-color var(--dur) var(--ease-out), box-shadow var(--dur) var(--ease-out);
+}
+.slider::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  transition: transform var(--dur-slow) var(--ease-spring);
+}
+.switch:hover .slider {
+  background: color-mix(in srgb, var(--text) 20%, transparent);
+}
+.switch input:checked + .slider {
+  background: var(--accent);
+  box-shadow: none;
+}
+.switch input:checked + .slider::before {
+  transform: translateX(16px);
+}
+.switch input:focus-visible + .slider {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.switch input:disabled + .slider {
+  opacity: 0.45;
+}
+
+/* Segmented control (theme): a capsule track, the chosen item a lifted
+   capsule inside it (32 = 2 + 28 + 2, concentric). */
+.seg {
+  display: inline-flex;
+  gap: var(--space-05);
+  padding: var(--space-05);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+}
+.seg button {
+  height: var(--h-md);
+  padding: 0 var(--space-4);
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-dim);
+}
+.seg button:hover {
+  background: var(--field-hover);
+  color: var(--text);
+}
+.seg button:active {
+  transform: none;
+}
+.seg button.active {
+  background: var(--ctl-strong);
+  color: var(--text);
+  box-shadow: var(--lift);
+}
+[data-theme="light"] .seg button.active {
+  background: #fff;
+}
+
+/* A slider: how much of something. What is chosen is filled (`--part`, set by
+   the page). */
+.range {
+  appearance: none;
+  width: 180px;
+  height: 22px;
+  margin: 0;
+  background: none;
+  cursor: default;
+}
+.range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(to right, var(--accent) var(--part, 50%), var(--field-active) 0);
+}
+.range::-webkit-slider-thumb {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -7px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.range:active::-webkit-slider-thumb {
+  transform: scale(1.1);
+}
+.range:focus-visible {
+  outline: none;
+}
+.range:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}

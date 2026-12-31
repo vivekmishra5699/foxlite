@@ -58,6 +58,10 @@ fn links(args: &[String], dir: &std::path::Path) -> Vec<Url> {
 }
 
 fn asked_for() -> Vec<Url> {
+    // (The one before this has opened them, and its tabs come back.)
+    if super::started_over() {
+        return Vec::new();
+    }
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())

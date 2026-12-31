@@ -24,7 +24,7 @@ pub struct Picture {
 }
 
 /// (`Com` first: what is made with it goes before it.)
-fn factory() -> Res<(Com, IWICImagingFactory)> {
+pub(super) fn factory() -> Res<(Com, IWICImagingFactory)> {
     let com = Com::new();
     let wic = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
     Ok((com, wic))

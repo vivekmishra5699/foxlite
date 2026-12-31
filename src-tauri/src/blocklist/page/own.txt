@@ -1,0 +1,6 @@
+www.youtube.com,m.youtube.com,music.youtube.com##+js(set, ytInitialPlayerResponse.adPlacements, undefined)
+www.youtube.com,m.youtube.com,music.youtube.com##+js(set, ytInitialPlayerResponse.adSlots, undefined)
+www.youtube.com,m.youtube.com,music.youtube.com##+js(set, ytInitialPlayerResponse.playerAds, undefined)
+www.youtube.com,m.youtube.com,music.youtube.com##+js(json-prune, playerResponse.adPlacements playerResponse.playerAds playerResponse.adSlots adPlacements playerAds adSlots)
+www.youtube.com,m.youtube.com,music.youtube.com##+js(json-prune-fetch-response, adPlacements adSlots playerAds playerResponse.adPlacements playerResponse.adSlots playerResponse.playerAds [].playerResponse.adPlacements [].playerResponse.adSlots, , propsToMatch, /player\?|get_watch|playlist\?/)
+www.youtube.com,m.youtube.com,music.youtube.com##+js(json-prune-xhr-response, adPlacements adSlots playerAds playerResponse.adPlacements playerResponse.adSlots playerResponse.playerAds, , propsToMatch, /player\?|get_watch|playlist\?/)

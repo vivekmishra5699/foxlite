@@ -20,7 +20,7 @@ pub use on_windows::{Listener, Stream};
 mod on_windows {
     use std::io::{self, Read, Write};
     use std::net::Shutdown;
-    use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket};
+    use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -63,7 +63,7 @@ mod on_windows {
     }
 
     fn own(s: SOCKET) -> OwnedSocket {
-        unsafe { OwnedSocket::from_raw_socket(s.0 as u64) }
+        unsafe { OwnedSocket::from_raw_socket(s.0 as RawSocket) }
     }
 
     fn raw(s: &OwnedSocket) -> SOCKET {

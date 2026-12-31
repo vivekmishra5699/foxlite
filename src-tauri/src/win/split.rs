@@ -193,12 +193,11 @@ fn new_divider(parent: HWND, win: &str) -> Option<Pane> {
     let win = win.to_string();
     let dragging = Cell::new(false);
     let watched = Cell::new(false);
-    Pane::new(
+    Pane::sheer(
         parent,
         "Split view divider",
-        WINDOW_EX_STYLE(0),
         move |hwnd, message, _, lparam| match message {
-            WM_PAINT => pane::paint(hwnd, |dc, r| draw_grip(dc, r, HOT.with(Cell::get))),
+            pane::DRAW => draw_grip(hwnd, HOT.with(Cell::get)),
             WM_SETCURSOR => unsafe {
                 SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
                 Some(LRESULT(1))
@@ -270,37 +269,33 @@ fn hot(hwnd: HWND, on: bool) {
 }
 
 /// A gap that can be dragged, upright or lying. `on`: the pointer has it.
-pub(super) fn draw_grip(dc: HDC, r: RECT, on: bool) {
-    let dark = style().dark;
-    let frame = crate::tabs::frame_color(dark);
-    let back = pane::rgb(frame.0, frame.1, frame.2);
-    pane::fill(dc, r, back);
+pub(super) fn draw_grip(hwnd: HWND, on: bool) -> Option<LRESULT> {
+    pane::sheer(hwnd, |to| grip(to, on))
+}
+
+fn grip(to: &mut pane::Sheer, on: bool) {
     // (Logical pixels: `GAP` is the divider's width.)
-    let lying = r.right > r.bottom;
-    let scale = f64::from(r.right.min(r.bottom)) / crate::layout::GAP;
+    let lying = to.w > to.h;
+    let scale = f64::from(to.w.min(to.h)) / crate::layout::GAP;
     let (thick, long) = (
         (GRIP_W * scale).round().max(2.0) as i32,
         ((if on { GRIP_H_HOT } else { GRIP_H }) * scale) as i32,
     );
     let look = pane::look();
-    let color = if on {
-        look.accent
+    let (color, part) = if on {
+        (look.accent, 1.0)
     } else {
-        pane::mix(back, look.text, 0.28)
+        (look.text, 0.28)
     };
     let (gw, gh) = if lying { (long, thick) } else { (thick, long) };
-    let left = (r.right - gw) / 2;
-    let top = (r.bottom - gh) / 2;
-    pane::fill(
-        dc,
-        RECT {
-            left,
-            top,
-            right: left + gw,
-            bottom: top + gh,
-        },
-        color,
-    );
+    let (left, top) = ((to.w - gw) / 2, (to.h - gh) / 2);
+    let at = RECT {
+        left,
+        top,
+        right: left + gw,
+        bottom: top + gh,
+    };
+    to.pill(at, color, part);
 }
 
 /// The window is closing.

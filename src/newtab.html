@@ -13,7 +13,7 @@
   <body>
     <div id="scrim"></div>
     <main>
-      <div id="clock"></div>
+      <div id="now"><span id="clock"></span><span id="date"></span></div>
       <form id="search">
         <div id="q-box">
           <i data-icon="search"></i>
@@ -36,7 +36,17 @@
           themselves can still see your visits.
         </p>
       </div>
-      <div id="sites" hidden></div>
+      <div id="below">
+        <div id="sites" hidden></div>
+        <section id="read" aria-labelledby="read-title" hidden>
+          <h2 id="read-title">Read lately</h2>
+          <ul role="list"></ul>
+        </section>
+      </div>
     </main>
+    <button id="customise" type="button" aria-expanded="false" aria-controls="look">
+      <i data-icon="sliders-horizontal"></i>Customise
+    </button>
+    <section id="look" class="home-pane" role="dialog" aria-label="Customise" hidden></section>
   </body>
 </html>

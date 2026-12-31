@@ -636,11 +636,9 @@ fn message(v: &Verdict, accel: Accel) -> String {
     match v {
         Verdict::Ok => String::new(),
         Verdict::NeedsModifier if cfg!(windows) => {
-            "Use Ctrl or Alt in a shortcut — other keys type characters.".into()
+            "Use Ctrl or Alt in a shortcut: other keys type characters.".into()
         }
-        Verdict::NeedsModifier => {
-            "Use ⌘ or ⌃ in a shortcut — ⇧ and ⌥ alone type characters.".into()
-        }
+        Verdict::NeedsModifier => "Use ⌘ or ⌃ in a shortcut: ⇧ and ⌥ alone type characters.".into(),
         Verdict::Reserved(what) => {
             let system = if cfg!(windows) { "Windows" } else { "macOS" };
             format!("{keys} is reserved by {system} ({what}).")

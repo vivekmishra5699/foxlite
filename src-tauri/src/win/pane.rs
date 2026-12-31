@@ -110,31 +110,7 @@ impl Pane {
     /// `pixel`: blue, green, red and how opaque, the colours already as
     /// strong as that.
     pub fn set_picture(&self, w: i32, h: i32, pixel: impl Fn(i32, i32) -> [u8; 4]) {
-        with_picture(w, h, pixel, |dc| {
-            let how = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-                ..Default::default()
-            };
-            let (size, from) = (SIZE { cx: w, cy: h }, POINT::default());
-            let r = unsafe {
-                UpdateLayeredWindow(
-                    self.0,
-                    None,
-                    None,
-                    Some(&size),
-                    Some(dc),
-                    Some(&from),
-                    COLORREF(0),
-                    Some(&how),
-                    ULW_ALPHA,
-                )
-            };
-            if let Err(e) = r {
-                crate::dbg_log!("a pane has no picture: {e}");
-            }
-        });
+        with_picture(w, h, pixel, |dc| look_like(self.0, w, h, dc));
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -147,6 +123,17 @@ impl Pane {
 
     pub fn hide(&self) {
         let _ = unsafe { ShowWindow(self.0, SW_HIDE) };
+    }
+
+    /// A hidden pane one can see through where it draws nothing: it draws
+    /// itself (`sheer`) when it is sent `DRAW` (`redraw`). The mouse notices
+    /// all of it.
+    pub fn sheer(
+        parent: HWND,
+        name: &str,
+        on: impl Fn(HWND, u32, WPARAM, LPARAM) -> Option<LRESULT> + 'static,
+    ) -> Option<Pane> {
+        Pane::new(parent, name, WS_EX_LAYERED, on)
     }
 
     /// Show it at `at` (the parent's pixels), above everything in its window
@@ -184,8 +171,41 @@ impl Drop for Pane {
     }
 }
 
+/// What is in `dc` is what `hwnd` looks like from here on.
+fn look_like(hwnd: HWND, w: i32, h: i32, dc: HDC) {
+    let how = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+        ..Default::default()
+    };
+    let (size, from) = (SIZE { cx: w, cy: h }, POINT::default());
+    let r = unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            None,
+            None,
+            Some(&size),
+            Some(dc),
+            Some(&from),
+            COLORREF(0),
+            Some(&how),
+            ULW_ALPHA,
+        )
+    };
+    if let Err(e) = r {
+        crate::dbg_log!("a pane has no picture: {e}");
+    }
+}
+
+/// A sheer pane is to draw itself. (Windows has no `WM_PAINT` for those.)
+pub const DRAW: u32 = WM_APP + 0x51;
+
 pub fn redraw(hwnd: HWND) {
-    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    unsafe {
+        SendMessageW(hwnd, DRAW, None, None);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 unsafe extern "system" fn on_message(
@@ -212,7 +232,17 @@ unsafe extern "system" fn on_message(
 /// A picture of `w`×`h` pixels (`Pane::set_picture` says what they are), in a
 /// device context for `f` to take it from.
 fn with_picture(w: i32, h: i32, pixel: impl Fn(i32, i32) -> [u8; 4], f: impl FnOnce(HDC)) {
-    let info = BITMAPINFO {
+    let all = |all: &mut [[u8; 4]]| {
+        for (i, p) in (0..).zip(all) {
+            *p = pixel(i % w, i / w);
+        }
+    };
+    with_bits(w, h, all, f);
+}
+
+/// Four bytes a pixel, the top row first.
+fn picture_of(w: i32, h: i32) -> BITMAPINFO {
+    BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w,
@@ -222,15 +252,21 @@ fn with_picture(w: i32, h: i32, pixel: impl Fn(i32, i32) -> [u8; 4], f: impl FnO
             ..Default::default()
         },
         ..Default::default()
-    };
+    }
+}
+
+/// …all of whose pixels `draw` sets, row by row from the top.
+fn with_bits(w: i32, h: i32, draw: impl FnOnce(&mut [[u8; 4]]), f: impl FnOnce(HDC)) {
+    if w <= 0 || h <= 0 {
+        return; // a minimised window has no inside
+    }
+    let info = picture_of(w, h);
     unsafe {
         let dc = CreateCompatibleDC(None);
         let mut bits = std::ptr::null_mut();
         if let Ok(map) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
             let all = std::slice::from_raw_parts_mut(bits.cast::<[u8; 4]>(), (w * h) as usize);
-            for (i, p) in (0..).zip(all) {
-                *p = pixel(i % w, i / w);
-            }
+            draw(all);
             let before = SelectObject(dc, map.into());
             f(dc);
             SelectObject(dc, before);
@@ -240,19 +276,28 @@ fn with_picture(w: i32, h: i32, pixel: impl Fn(i32, i32) -> [u8; 4], f: impl FnO
     }
 }
 
+/// Put a picture of `w` by `h` pixels there, which `draw` makes, row by row
+/// from the top (blue, green, red, how much of it).
+pub fn paint_bits(
+    to: HDC,
+    (x, y): (i32, i32),
+    (w, h): (i32, i32),
+    draw: impl FnOnce(&mut [[u8; 4]]),
+) {
+    with_bits(w, h, draw, |from| {
+        let _ = unsafe { BitBlt(to, x, y, w, h, Some(from), 0, 0, SRCCOPY) };
+    });
+}
+
 /// Fill `r` and say that it is opaque. (What Windows fills itself counts as
 /// see-through where that matters.)
 pub fn cover(to: HDC, r: RECT, color: COLORREF) {
     let [red, green, blue, _] = color.0.to_le_bytes();
     let (w, h) = (r.right - r.left, r.bottom - r.top);
-    with_picture(
-        1,
-        1,
-        |_, _| [blue, green, red, 255],
-        |from| {
-            let _ = unsafe { StretchBlt(to, r.left, r.top, w, h, Some(from), 0, 0, 1, 1, SRCCOPY) };
-        },
-    );
+    let one = |to: &mut [[u8; 4]]| to.fill([blue, green, red, 255]);
+    with_bits(1, 1, one, |from| {
+        let _ = unsafe { StretchBlt(to, r.left, r.top, w, h, Some(from), 0, 0, 1, 1, SRCCOPY) };
+    });
 }
 
 /// Put such a picture at `x`, `y`, in place of what is there, see-through
@@ -261,6 +306,102 @@ pub fn blit(to: HDC, x: i32, y: i32, w: i32, h: i32, pixel: impl Fn(i32, i32) ->
     with_picture(w, h, pixel, |from| {
         let _ = unsafe { BitBlt(to, x, y, w, h, Some(from), 0, 0, SRCCOPY) };
     });
+}
+
+/// Answer `DRAW`: `draw` gets the whole pane, with nothing on it.
+pub fn sheer(hwnd: HWND, draw: impl FnOnce(&mut Sheer)) -> Option<LRESULT> {
+    let r = client(hwnd);
+    if r.right > 0 && r.bottom > 0 {
+        // (Where a pane has nothing at all the mouse goes through it.)
+        let mut all = Sheer {
+            w: r.right,
+            h: r.bottom,
+            pixels: vec![[0, 0, 0, 1]; (r.right * r.bottom) as usize],
+        };
+        draw(&mut all);
+        let Sheer { w, h, pixels } = all;
+        let copy = |to: &mut [[u8; 4]]| to.copy_from_slice(&pixels);
+        with_bits(w, h, copy, |dc| look_like(hwnd, w, h, dc));
+    }
+    Some(LRESULT(0))
+}
+
+/// What a sheer pane draws on. The colours in it are as strong as they are
+/// opaque.
+pub struct Sheer {
+    pub w: i32,
+    pub h: i32,
+    pixels: Vec<[u8; 4]>,
+}
+
+impl Sheer {
+    /// Lay `color` over `r`, on each pixel as much of it as `part` says.
+    pub fn lay(&mut self, r: RECT, color: COLORREF, part: impl Fn(i32, i32) -> f64) {
+        let [red, green, blue, _] = color.0.to_le_bytes();
+        for y in r.top.max(0)..r.bottom.min(self.h) {
+            for x in r.left.max(0)..r.right.min(self.w) {
+                let part = part(x, y).clamp(0.0, 1.0);
+                if part > 0.0 {
+                    let p = &mut self.pixels[(y * self.w + x) as usize];
+                    let new = [blue, green, red, 255];
+                    *p = std::array::from_fn(|i| {
+                        (f64::from(new[i]) * part + f64::from(p[i]) * (1.0 - part)).round() as u8
+                    });
+                }
+            }
+        }
+    }
+
+    /// A shape with round ends and soft edges.
+    pub fn pill(&mut self, r: RECT, color: COLORREF, part: f64) {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let shape = round_part(w, h, w.min(h) / 2);
+        self.lay(r, color, |x, y| part * shape(x - r.left, y - r.top));
+    }
+
+    /// `text` in the middle of `r`, in one line.
+    pub fn write(&mut self, r: RECT, font: &Font, color: COLORREF, part: f64, text: &str) {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let mut ink = Vec::new();
+        // White on black: as bright as a pixel is, so much of it is ink.
+        let info = picture_of(w, h);
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let mut bits = std::ptr::null_mut();
+            if let Ok(map) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                let before = SelectObject(dc, map.into());
+                SetBkMode(dc, TRANSPARENT);
+                let all = RECT {
+                    right: w,
+                    bottom: h,
+                    ..Default::default()
+                };
+                let how = DT_SINGLELINE | DT_CENTER | DT_VCENTER;
+                write(dc, font, rgb(255, 255, 255), text, all, how);
+                let _ = GdiFlush();
+                let drawn = std::slice::from_raw_parts(bits.cast::<[u8; 4]>(), (w * h) as usize);
+                ink.extend(drawn.iter().map(|p| p[1]));
+                SelectObject(dc, before);
+                let _ = DeleteObject(map.into());
+            }
+            let _ = DeleteDC(dc);
+        }
+        self.lay(r, color, |x, y| {
+            let at = (y - r.top) * w + x - r.left;
+            part * f64::from(ink.get(at as usize).copied().unwrap_or(0)) / 255.0
+        });
+    }
+
+    /// Only so much of each pixel in `r` is there at all.
+    pub fn keep(&mut self, r: RECT, part: impl Fn(i32, i32) -> f64) {
+        for y in r.top.max(0)..r.bottom.min(self.h) {
+            for x in r.left.max(0)..r.right.min(self.w) {
+                let part = part(x, y).clamp(0.0, 1.0);
+                let p = &mut self.pixels[(y * self.w + x) as usize];
+                *p = p.map(|v| (f64::from(v) * part).round() as u8);
+            }
+        }
+    }
 }
 
 /// Answer `WM_PAINT`: `draw` gets the whole pane, which appears at once.
@@ -310,24 +451,27 @@ pub fn fill(dc: HDC, r: RECT, color: COLORREF) {
     }
 }
 
-/// A filled shape with round ends and soft edges.
-pub fn pill(dc: HDC, r: RECT, radius: i32, color: COLORREF) {
-    let [red, green, blue, _] = color.0.to_le_bytes();
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    // How far a point is from the edge, in pixels (outside: below 0).
-    let inside = |x: i32, y: i32| {
+/// How much of a pixel is in a rectangle of `w` by `h` with round corners.
+fn round_part(w: i32, h: i32, radius: i32) -> impl Fn(i32, i32) -> f64 {
+    move |x, y| {
         let from = |v: i32, n: i32| {
             let v = f64::from(v) + 0.5;
             (f64::from(radius) - v)
                 .max(v - f64::from(n - radius))
                 .max(0.0)
         };
-        f64::from(radius) - from(x, w).hypot(from(y, h))
-    };
-    let pixel = |x, y| {
-        let part = (inside(x, y) + 0.5).clamp(0.0, 1.0);
-        [blue, green, red, 255].map(|c| (f64::from(c) * part).round() as u8)
-    };
+        // (How far it is from the edge, in pixels. Outside: below 0.)
+        let inside = f64::from(radius) - from(x, w).hypot(from(y, h));
+        (inside + 0.5).clamp(0.0, 1.0)
+    }
+}
+
+/// A filled shape with round ends and soft edges.
+pub fn pill(dc: HDC, r: RECT, radius: i32, color: COLORREF) {
+    let [red, green, blue, _] = color.0.to_le_bytes();
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let part = round_part(w, h, radius);
+    let pixel = |x, y| [blue, green, red, 255].map(|c| (f64::from(c) * part(x, y)).round() as u8);
     with_picture(w, h, pixel, |from| {
         let how = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -507,24 +651,29 @@ pub fn look() -> Look {
     } else {
         rgb(255, 255, 255)
     };
+    // In the colours of the theme, as the menus are.
+    let (r, g, b) = super::sheet::panel(style.dark);
+    let back = rgb(r, g, b);
+    let with = |ink: COLORREF, part| mix(back, ink, part);
     if style.dark {
+        let white = rgb(255, 255, 255);
         Look {
-            back: rgb(38, 36, 44),
-            line: rgb(66, 63, 75),
+            back,
+            line: with(white, 0.14),
             text: rgb(242, 240, 246),
-            faint: rgb(172, 167, 184),
-            hover: rgb(56, 53, 64),
+            faint: rgb(184, 180, 194),
+            hover: with(white, 0.09),
             accent,
             on_accent,
             dark: true,
         }
     } else {
         Look {
-            back: rgb(255, 255, 255),
-            line: rgb(214, 210, 222),
+            back,
+            line: with(rgb(30, 25, 50), 0.14),
             text: rgb(30, 26, 38),
-            faint: rgb(98, 92, 112),
-            hover: rgb(240, 238, 244),
+            faint: rgb(84, 79, 97),
+            hover: with(rgb(30, 25, 50), 0.06),
             accent,
             on_accent,
             dark: false,

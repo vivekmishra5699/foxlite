@@ -1,0 +1,13 @@
+youtube.com,youtube-nocookie.com##+js(foxlite-video-ads)
+! Services that do nothing on a site but count its visitors, or bring ads. The
+! lists know them by some of their addresses only.
+||app.posthog.com^$third-party
+||eu.posthog.com^$third-party
+||i.posthog.com^$third-party
+||snap.licdn.com^$third-party
+||braze.com^$third-party
+||rudderstack.com^$third-party
+||jwpltx.com^$third-party
+||click.mailchimp.com^$third-party
+||bnc.lt^$third-party
+||ironsource.mobi^$third-party

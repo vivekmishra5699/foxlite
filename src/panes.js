@@ -117,7 +117,7 @@ export function initPanes() {
     shown = pane;
     markLinks();
     const title = pane.querySelector("h2");
-    document.title = pane.id === FIRST ? "Settings" : `Settings – ${title.textContent}`;
+    document.title = pane.id === FIRST ? "Settings" : `Settings: ${title.textContent}`;
     scrollTo(0, back ? left.get(pane.id) || 0 : 0);
     if (inside && !back) inside.scrollIntoView({ block: inside.matches(".group") ? "start" : "center" });
     if (!focus) return;

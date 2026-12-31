@@ -50,6 +50,8 @@ pub struct Rebuild {
     /// The step under way.
     load: Option<u64>,
     over: bool,
+    /// The tab hasn't been on `page` yet: the empty one is only in between.
+    new: bool,
 }
 
 impl Rebuild {
@@ -72,6 +74,7 @@ impl Rebuild {
             scroll,
             load: None,
             over: false,
+            new: false,
         })
     }
 
@@ -172,8 +175,33 @@ pub fn restore(v: &Rc<View>, state: &[u8]) -> bool {
         r.page
     );
     v.nav.rebuild(r);
-    go_on(&v.label);
+    // (Its page is to have the scripts of the block lists: `nav.rs`.)
+    if super::adblock::loading(v) {
+        let label = v.label.clone();
+        super::adblock::when_loaded(Box::new(move || go_on(&label)));
+    } else {
+        go_on(&v.label);
+    }
     true
+}
+
+/// Where the empty page is that a tab only goes through. (There is no such
+/// server, and no service worker that would answer first.)
+const NOWHERE: &str = "https://foxlite.invalid/";
+
+/// Go to `url`, through an empty page (`page_scripts.rs` has why).
+pub fn go_through(v: &Rc<View>, url: String) {
+    v.nav.rebuild(Rebuild {
+        steps: vec![(NOWHERE.into(), String::new())],
+        next: 0,
+        page: url,
+        back: 0,
+        scroll: None,
+        load: None,
+        over: false,
+        new: true,
+    });
+    go_on(&v.label);
 }
 
 /// The step under way is done with: the next one. (Not from inside the event
@@ -186,6 +214,7 @@ pub fn go_on(label: &str) {
 enum Next {
     Step(usize, String),
     End(String, usize, Option<(f64, f64)>),
+    New(String),
 }
 
 fn step(label: &str) {
@@ -201,7 +230,10 @@ fn step(label: &str) {
             }
             None => {
                 r.over = true;
-                Next::End(r.page.clone(), r.back, r.scroll)
+                match r.new {
+                    true => Next::New(r.page.clone()),
+                    false => Next::End(r.page.clone(), r.back, r.scroll),
+                }
             }
         }
     });
@@ -227,6 +259,10 @@ fn step(label: &str) {
                     go_on(&label);
                 }
             });
+        }
+        Some(Next::New(page)) => {
+            v.nav.is_first();
+            nav::load(&v, &page, 0.0);
         }
         Some(Next::End(page, back, scroll)) => {
             v.nav.scroll_to(&page, scroll);

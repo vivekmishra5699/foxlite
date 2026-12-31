@@ -3,6 +3,8 @@
 // for its wallpaper/theme and drive navigation from the search box.
 
 import { applyAppearance } from "./appearance.js";
+import { withPanes } from "./home_pane.js";
+import { homeRead } from "./home_read.js";
 import { homeSites } from "./home_sites.js";
 import { paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
@@ -45,6 +47,13 @@ function applyWallpaper(wp) {
   // body's own background).
   const b = document.body;
   const preset = !wp || wp.kind === "preset";
+  // The window's own glass (Windows): nothing is painted over it.
+  const clear = WINDOWS && preset && !PRESETS[wp?.value];
+  document.documentElement.classList.toggle("papered", !clear);
+  if (clear) {
+    b.style.background = "";
+    return Promise.resolve();
+  }
   const [mid, low] = preset ? SCRIM[wp?.value] || SCRIM.aurora : SCRIM_PICTURE;
   b.style.setProperty("--scrim", mid);
   b.style.setProperty("--scrim-low", low);
@@ -69,15 +78,20 @@ async function loadData() {
   // settings.
   const s = await invoke("get_settings");
   applyAppearance(s);
+  document.documentElement.classList.toggle("no-clock", s.home_clock === false);
   const papered = applyWallpaper(s.wallpaper);
   engine = engineName(s.search_engine);
-  qEl.placeholder = `Search with ${engine} or enter an address`;
-  qEl.setAttribute("aria-label", qEl.placeholder);
+  // (What was read can be found here by what it said: suggest.js.)
+  const read = !incognito && s.remember_pages !== false;
+  qEl.placeholder = read ? `Search ${engine}, or anything you've read` : `Search with ${engine} or enter an address`;
+  qEl.setAttribute("aria-label", `Search with ${engine} or enter an address`);
   await papered;
 }
 
 const clockEl = document.getElementById("clock");
+const dateEl = document.getElementById("date");
 let timeFmt = timeFormat();
+const dateFmt = new Intl.DateTimeFormat([], { weekday: "long", day: "numeric", month: "long" });
 
 // The clock shows minutes, so tick once per minute (aligned to the minute
 // boundary) rather than every second; skip entirely while hidden.
@@ -95,6 +109,8 @@ function tickClock() {
       return el;
     })
   );
+  const date = dateFmt.format(now);
+  if (dateEl.textContent !== date) dateEl.textContent = date;
   clearTimeout(clockTimer);
   if (document.visibilityState === "visible") {
     clockTimer = setTimeout(tickClock, 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 20);
@@ -129,11 +145,19 @@ listen("settings-changed", loadData);
 tickClock();
 const dressed = loadData();
 
-/// What `home_sites` says beside the tiles: this Mac's clock.
+document.getElementById("customise").addEventListener("click", async () => {
+  await withPanes();
+  (await import("./home_look.js")).toggle();
+});
+
+/// What `home_sites` says beside the tiles: this Mac's clock, and what was
+/// read last.
 function takeAnswer(answer) {
-  if (!setHour24(answer?.hour24)) return;
-  timeFmt = timeFormat();
-  tickClock();
+  if (setHour24(answer?.hour24)) {
+    timeFmt = timeFormat();
+    tickClock();
+  }
+  homeRead(document.getElementById("read"), answer?.read || [], timeFmt);
 }
 
 // The site tiles, after everything else. Private tabs have none.
@@ -143,14 +167,14 @@ if (incognito) invoke("home_sites").then(takeAnswer, () => {}).finally(tiled);
 else {
   homeSites(document.getElementById("sites"), qEl, (answer) => {
     takeAnswer(answer);
-    const has = answer.on && answer.favourites.length + answer.frequent.length > 0;
+    const has = (answer.on && answer.favourites.length + answer.frequent.length > 0) || answer.read.length > 0;
     try {
       if (has !== hadTiles) localStorage.setItem(TILES_KEY, has ? "1" : "0");
     } catch {
       // Then the next page is laid out as this one was.
     }
     hadTiles = has;
-    const icons = [...document.querySelectorAll("#sites img")].map((img) => img.decode());
+    const icons = [...document.querySelectorAll("#below img")].map((img) => img.decode());
     Promise.allSettled(icons).then(tiled);
   });
 }

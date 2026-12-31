@@ -25,6 +25,7 @@ pub fn ask(
     args: Value,
     done: impl FnOnce(Result<Value, String>) + 'static,
 ) {
+    super::memory::wake(view);
     let (name, args) = (Wide::new(method), Wide::new(&args.to_string()));
     let handler = answered(method, done);
     let _ = unsafe {

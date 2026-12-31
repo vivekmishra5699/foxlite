@@ -2,6 +2,7 @@
 
 import { icon } from "./icons.js";
 import { convertFileSrc } from "./ipc.js";
+import { WINDOWS } from "./platform.js";
 
 /// Host part of a URL (or the input itself when it doesn't parse).
 export function hostOf(url) {
@@ -34,6 +35,13 @@ export const PRESETS = {
   mono: "linear-gradient(135deg,#232526,#414345)",
 };
 
+/// Windows: no picture, but the window itself, in the colours of the theme
+/// (win/sheet.rs). This is what it looks like in Settings.
+const GLASS = "var(--glass)";
+
+/// What Settings offers: id -> CSS background.
+export const WALLPAPERS = WINDOWS ? { glass: GLASS, ...PRESETS } : PRESETS;
+
 /// Image source for a non-preset wallpaper: a remote URL, or the uploaded
 /// picture served from disk by the app's `wallpaper://` scheme (the value is a
 /// cache-busting version tag).
@@ -45,7 +53,7 @@ export function wallpaperSrc(wp) {
 
 /// Full CSS `background` shorthand for a wallpaper setting.
 export function wallpaperCss(wp) {
-  if (!wp || wp.kind === "preset") return PRESETS[wp?.value] || PRESETS.aurora;
+  if (!wp || wp.kind === "preset") return PRESETS[wp?.value] || (WINDOWS ? GLASS : PRESETS.aurora);
   return `var(--bg-sink) url("${wallpaperSrc(wp).replace(/"/g, '\\"')}") center / cover no-repeat`;
 }
 

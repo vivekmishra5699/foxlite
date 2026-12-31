@@ -11,6 +11,7 @@ const $ = (id) => document.getElementById(id);
 /// [control id, settings field]
 const TOGGLES = [
   ["bangs", "bangs"],
+  ["rememberpages", "remember_pages"],
   ["httpsfirst", "https_first"],
   ["fpprotect", "fingerprint_protection"],
   ["coe-history", "clear_on_exit_history"],
@@ -27,18 +28,27 @@ async function showStatus() {
     itp.textContent = `This version of ${here("macOS", "WebView2")} doesn't say whether it is on.`;
   } else if (st.tracking_prevention) {
     itp.textContent = here(
-      "On — WebKit blocks other sites' cookies and limits known trackers.",
-      "On — other sites' cookies and known trackers are blocked."
+      "On. WebKit blocks other sites' cookies and limits known trackers.",
+      "On. Other sites' cookies and known trackers are blocked."
     );
     $("itpmore").hidden = false;
   } else {
-    itp.textContent = `Off — ${here("WebKit", "WebView2")} says it is switched off for this session.`;
+    itp.textContent = `Off. ${here("WebKit", "WebView2")} says it is switched off for this session.`;
   }
   if (st && !st.fingerprint_supported) {
     $("fpprotect").disabled = true;
     $("fpdesc").textContent = "Needs macOS 14 or later.";
     $("fpmore").hidden = true;
   }
+}
+
+/// How much is kept of the pages that were read.
+async function showKept() {
+  const { pages, bytes } = await invoke("pages_kept").catch(() => ({ pages: 0, bytes: 0 }));
+  $("pageskept").textContent = pages
+    ? `${pages.toLocaleString()} page${pages === 1 ? "" : "s"}, ${bytes < 1e5 ? "under 0.1" : (bytes / 1e6).toFixed(1)} MB`
+    : "Nothing kept yet";
+  $("pagesforget").disabled = !pages;
 }
 
 /// The full bang list, grouped by site, built when first opened — each site
@@ -63,7 +73,7 @@ async function fillBangList() {
       const text = document.createElement("span");
       const name = document.createElement("b");
       name.textContent = s.name;
-      text.append(name, ` ${s.triggers.join(" ")} — ${s.host}`);
+      text.append(name, ` ${s.triggers.join(" ")} (${s.host})`);
       row.append(mark, text);
       return row;
     })
@@ -91,7 +101,13 @@ export function initPrivacySettings({ get, save }) {
       fillBangList();
     }
   });
+  $("pagesforget").addEventListener("click", async () => {
+    if (!confirm("Delete the text of all pages you've read? Your history stays. This can't be undone.")) return;
+    await invoke("forget_read_pages");
+    showKept();
+  });
   render();
   showStatus();
+  showKept();
   return { render };
 }

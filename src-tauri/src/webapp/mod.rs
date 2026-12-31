@@ -554,7 +554,7 @@ fn reset_permissions(app: &AppHandle) {
     if changed {
         crate::store::touch(app, crate::store::Dirty::Settings);
     }
-    tabs::notice(app, "Permissions reset — the site will ask again");
+    tabs::notice(app, "Permissions reset. The site will ask again");
 }
 
 /// Drop the permission answers from per-site settings (keeping zoom).
@@ -653,7 +653,7 @@ pub fn window_title(page_title: &str, url: &str, cfg: &bundle::Config) -> String
         t => t.to_string(),
     };
     match scope::title_bar(url, &cfg.start_url).host {
-        Some(host) if host != title => format!("{title} — {host}"),
+        Some(host) if host != title => format!("{title} ({host})"),
         _ => title,
     }
 }
@@ -725,7 +725,7 @@ mod tests {
         assert_eq!(w("  ", "https://docs.google.com/"), "Docs");
         assert_eq!(
             w("Sign in", "https://sites.google.com/view/x"),
-            "Sign in — sites.google.com"
+            "Sign in (sites.google.com)"
         );
         // A page whose title is its host doesn't say it twice.
         assert_eq!(w("example.org", "https://example.org/"), "example.org");

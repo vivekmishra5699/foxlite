@@ -124,7 +124,8 @@ pub fn set_frame_dark(app: &AppHandle, dark: bool) {
             }
         }
     }
-    if pages_opaque {
+    // (Windows: see-through as well.)
+    if pages_opaque && !cfg!(windows) {
         for label in &pages {
             if let Some(v) = app.get_webview(label) {
                 let _ = v.set_background_color(color);
@@ -163,7 +164,7 @@ pub fn create_window_in(
         .filter(|f| on_screen(app, f))
         .or_else(|| cascaded(app));
     let (label, chrome) = state::lock(app).add_window();
-    let bookmarks_bar = store::lock(app).settings.show_bookmarks_bar;
+    let bookmarks_bar = crate::bookmarks::bar_shown(&store::lock(app));
     {
         let mut state = state::lock(app);
         let prefs = state.layout;
@@ -570,8 +571,7 @@ pub fn to_front(window: &Window) {
 fn paint_title_bar(window: &Window, dark: bool) {
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
-        let c = tabs::frame_color(dark);
-        crate::win::system::paint_title_bar(hwnd, (c.0, c.1, c.2), dark);
+        crate::win::system::paint_title_bar(hwnd, crate::win::sheet::plain(dark), dark);
         crate::win::frame::repaint();
     }
 }
@@ -581,7 +581,7 @@ fn paint_title_bar(window: &Window, dark: bool) {
 /// tab bar to open it in a new tab, and tabs between windows).
 fn add_chrome(app: &AppHandle, window: &Window, chrome: &str, look: Look) -> tauri::Result<()> {
     let (w, h) = layout::window_size(window).unwrap_or(DEFAULT_SIZE);
-    let bookmarks_bar = store::lock(app).settings.show_bookmarks_bar;
+    let bookmarks_bar = crate::bookmarks::bar_shown(&store::lock(app));
     let (chrome_pos, chrome_size, prefs, store_id) = {
         let state = state::lock(app);
         let Some(win) = state.win(window.label()) else {
@@ -599,7 +599,12 @@ fn add_chrome(app: &AppHandle, window: &Window, chrome: &str, look: Look) -> tau
     let query = format!(
         "index.html?os={}{}{}{}{}",
         std::env::consts::OS,
-        if look.opaque { "&opaque=1" } else { "" },
+        // (Windows: the window itself is painted: `win::sheet`.)
+        if look.opaque && !cfg!(windows) {
+            "&opaque=1"
+        } else {
+            ""
+        },
         layout::chrome_query(),
         layout::chrome_prefs_query(prefs, bookmarks_bar),
         crate::webapp::chrome_query()

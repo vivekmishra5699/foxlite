@@ -1,13 +1,21 @@
-//! Round corners for the pages. WebView2 only has square ones, so a small
-//! window lies over each: in the window's colour outside the arc, with
-//! nothing inside it. They are as round as the window itself. Of the focused
-//! pane of a split they also draw the bends of its ring. Main thread.
+//! Round corners for the pages. WebView2 only has square ones, so they are cut
+//! off (`round`), and the window is seen there. Windows can only cut whole
+//! pixels. So a small window lies over each
+//! corner that has the window's colour where a pixel is but partly the page's:
+//! that makes the arc smooth. (Not over a page of Foxlite's own: the window is
+//! seen through it, so it has no edge.) They are as round as the window
+//! itself. Of the focused pane of a split they also draw the bends of its
+//! ring. Main thread.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use tauri::Webview;
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    ExtCreateRegion, GetWindowRgnBox, SetWindowRgn, COMPLEXREGION, RDH_RECTANGLES, RGNDATAHEADER,
+};
 
 use super::pane::{self, Pane};
 use super::scale_of;
@@ -20,21 +28,27 @@ pub const RADIUS: f64 = super::frame::ROUND;
 pub const RING_LINE: f64 = 1.5;
 
 /// What a corner looks like: how long it is, how far the page is from its
-/// edges, the scale (in thousandths), the colours outside and of the ring.
+/// edges, the scale (in thousandths), the window's colour there (`None`: the
+/// window is seen through the page) and that of the ring.
 #[derive(Clone, Copy, PartialEq)]
 struct Look {
     side: i32,
     out: i32,
     scale: i32,
-    outside: (u8, u8, u8),
+    window: Option<(u8, u8, u8)>,
     ring: Option<(u8, u8, u8)>,
 }
 
 struct Page {
+    /// The tab it is of, unless it is another thing.
+    tab: Option<String>,
     corners: Vec<Pane>,
-    look: Option<Look>,
+    /// What each of them shows.
+    looks: [Option<Look>; 4],
     at: RECT,
     ring: bool,
+    /// What they are below, if not above everything (the chrome).
+    under: Option<HWND>,
 }
 
 struct Window {
@@ -66,8 +80,8 @@ pub fn ring_out(scale: f64) -> i32 {
 }
 
 /// After a layout pass (the state is locked: nothing here may ask for it).
-/// `pages`: what is on the screen, and whether it has the ring.
-pub fn sync(chrome: &Webview, win: &str, pages: &[(Rect, bool)]) {
+/// `pages`: what is on the screen, where, and whether it has the ring.
+pub fn sync(chrome: &Webview, win: &str, pages: Vec<(Option<String>, Rect, bool)>) {
     let Some(v) = super::of(chrome) else { return };
     let (chrome, window) = (v.container(), super::top_window(&v));
     let mut mine = WINDOWS
@@ -81,42 +95,46 @@ pub fn sync(chrome: &Webview, win: &str, pages: &[(Rect, bool)]) {
     while mine.pages.len() < pages.len() {
         let corners = (0..4).filter_map(|_| Pane::picture(window)).collect();
         mine.pages.push(Page {
+            tab: None,
             corners,
-            look: None,
+            looks: [None; 4],
             at: RECT::default(),
             ring: false,
+            under: None,
         });
     }
     let under = pane::floats(chrome).then_some(chrome);
-    for (page, (r, ring)) in mine.pages.iter_mut().zip(pages) {
-        page.at = pixels(*r, scale);
-        page.ring = *ring;
-        page.show(scale, under);
+    for (page, (tab, r, ring)) in mine.pages.iter_mut().zip(pages) {
+        page.tab = tab;
+        page.at = pixels(r, scale);
+        page.ring = ring;
+        page.under = under;
+        page.show(window, scale);
     }
     WINDOWS.with(|w| w.borrow_mut().insert(win.to_string(), mine));
 }
 
 impl Page {
-    fn show(&mut self, scale: f64, under: Option<HWND>) {
-        let dark = super::split::style().dark;
-        let c = crate::tabs::frame_color(dark);
+    fn show(&mut self, window: HWND, scale: f64) {
+        let tab = self.tab.as_deref().and_then(super::view);
+        let clear = tab.is_some_and(|v| super::handover::is_clear(&v));
         let accent = pane::look().accent.0;
         let out = if self.ring { ring_out(scale) } else { 0 };
         let look = Look {
             side: (RADIUS * scale).ceil() as i32 + out,
             out,
             scale: (scale * 1000.0) as i32,
-            outside: (c.0, c.1, c.2),
+            window: None,
             ring: self
                 .ring
                 .then_some((accent as u8, (accent >> 8) as u8, (accent >> 16) as u8)),
         };
-        let fresh = self.look != Some(look);
-        self.look = Some(look);
         let (r, n) = (self.at, look.side);
         let small = r.right - r.left < 2 * n || r.bottom - r.top < 2 * n;
+        let nothing = clear && !self.ring;
+        let sheet = super::frame::sheet(window);
         for (i, corner) in self.corners.iter().enumerate() {
-            if small {
+            if small || nothing {
                 corner.hide();
                 continue;
             }
@@ -133,21 +151,41 @@ impl Page {
                 right: left + n,
                 bottom: top + n,
             };
-            if fresh {
+            // (The window isn't of one colour, and has another there once it is
+            // as wide as that.)
+            let look = Look {
+                window: (!clear).then(|| sheet.at(left + n / 2, top + n / 2)),
+                ..look
+            };
+            if self.looks[i].replace(look) != Some(look) {
+                let parts = look.parts();
                 corner.set_picture(n, n, |x, y| {
                     let x = if right { n - 1 - x } else { x };
                     let y = if low { n - 1 - y } else { y };
-                    look.pixel(x, y)
+                    look.pixel(parts[(y * n + x) as usize])
                 });
             }
-            corner.show(at, under);
+            corner.show(at, self.under);
         }
     }
 }
 
 impl Look {
-    /// The colour of a pixel of the top left corner, and how much of it.
-    fn pixel(&self, x: i32, y: i32) -> [u8; 4] {
+    /// How much of every pixel of the top left corner is outside the arc, and
+    /// how much of it on the ring, row by row. (Worked out once: a window
+    /// that is being moved needs them each time.)
+    fn parts(&self) -> Rc<Vec<(f64, f64)>> {
+        type Known = HashMap<(i32, i32, i32, bool), Rc<Vec<(f64, f64)>>>;
+        thread_local! {
+            static KNOWN: RefCell<Known> = RefCell::new(HashMap::new());
+        }
+        let n = self.side;
+        let what = (n, self.out, self.scale, self.ring.is_some());
+        let new = || Rc::new((0..n * n).map(|i| self.part(i % n, i / n)).collect());
+        KNOWN.with(|k| k.borrow_mut().entry(what).or_insert_with(new).clone())
+    }
+
+    fn part(&self, x: i32, y: i32) -> (f64, f64) {
         const PARTS: i32 = 6;
         let scale = f64::from(self.scale) / 1000.0;
         let radius = RADIUS * scale;
@@ -168,32 +206,123 @@ impl Look {
             }
         }
         let all = f64::from(PARTS * PARTS);
-        let (o, on) = (f64::from(outside) / all, f64::from(ring) / all);
-        let (a, b) = (self.outside, self.ring.unwrap_or_default());
+        (f64::from(outside) / all, f64::from(ring) / all)
+    }
+
+    /// The colour of a pixel, and how much of it: `o` of it is outside the
+    /// arc, `on` of it on the ring, and the page has the rest. One without
+    /// any page in it has been cut off: the window is seen there.
+    fn pixel(&self, (o, on): (f64, f64)) -> [u8; 4] {
+        let o = match self.window {
+            Some(_) if has_page((o, on)) => o,
+            _ => 0.0,
+        };
+        let a = self.window.unwrap_or_default();
+        let b = self.ring.unwrap_or_default();
         let mixed = |a: u8, b: u8| (f64::from(a) * o + f64::from(b) * on).round() as u8;
         let alpha = ((o + on) * 255.0).round() as u8;
         [mixed(a.2, b.2), mixed(a.1, b.1), mixed(a.0, b.0), alpha]
     }
 }
 
-/// The colours changed.
-pub fn repaint() {
-    WINDOWS.with(|w| {
-        for w in w.borrow_mut().values_mut() {
-            let scale = scale_of(w.hwnd);
-            for page in &mut w.pages {
-                page.repaint(scale);
-            }
-        }
-    });
+/// Is there any page in a pixel with these `Look::parts`?
+fn has_page((outside, ring): (f64, f64)) -> bool {
+    outside + ring < 1.0 - 1e-6
 }
 
-impl Page {
-    /// …where it is already.
-    fn repaint(&mut self, scale: f64) {
-        let first = self.corners.first().filter(|c| c.visible());
-        let above = first.and_then(|c| pane::above(c.hwnd()));
-        self.show(scale, above);
+/// Which corners of a window are round.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ends {
+    All,
+    Upper,
+    Lower,
+}
+
+/// `view` is about to be shown at `r`: with round corners, or (a page that
+/// reaches the edges of the window) without.
+pub fn round_page(view: &Webview, r: Rect, on: bool) {
+    if let Some(v) = super::of(view) {
+        let hwnd = v.container();
+        let r = pixels(r, scale_of(hwnd));
+        round(hwnd, (r.right - r.left, r.bottom - r.top), on, Ends::All);
+    }
+}
+
+/// Cut the corners off `hwnd`, which has a page (or part of one) in it and is
+/// of this size, or about to be. `on`: or give it back those it had.
+pub fn round(hwnd: HWND, (w, h): (i32, i32), on: bool, ends: Ends) {
+    let look = Look {
+        side: (RADIUS * scale_of(hwnd)).ceil() as i32,
+        out: 0,
+        scale: (scale_of(hwnd) * 1000.0) as i32,
+        window: None,
+        ring: None,
+    };
+    let mut is = RECT::default();
+    let cut = unsafe { GetWindowRgnBox(hwnd, &mut is) } == COMPLEXREGION;
+    let n = look.side;
+    if !on || w < 2 * n || h < 2 * n {
+        if cut {
+            unsafe { SetWindowRgn(hwnd, None, false) };
+        }
+        return;
+    }
+    if cut && (is.right, is.bottom) == (w, h) {
+        return;
+    }
+    let parts = look.parts();
+    // How many pixels of a row aren't the page's, from the edge.
+    let gone = |y: i32| {
+        let row = &parts[(y * n) as usize..((y + 1) * n) as usize];
+        row.iter().take_while(|p| !has_page(**p)).count() as i32
+    };
+    let row = |top: i32, bottom: i32, gone: i32| RECT {
+        left: gone,
+        top,
+        right: w - gone,
+        bottom,
+    };
+    let (upper, lower) = (ends != Ends::Lower, ends != Ends::Upper);
+    let mut rows = Vec::with_capacity(2 * n as usize + 1);
+    rows.extend((0..n).map(|y| row(y, y + 1, if upper { gone(y) } else { 0 })));
+    rows.push(row(n, h - n, 0));
+    let low = (0..n).rev();
+    rows.extend(low.map(|y| row(h - 1 - y, h - y, if lower { gone(y) } else { 0 })));
+    unsafe {
+        if let Some(region) = region(&rows, row(0, h, 0)) {
+            SetWindowRgn(hwnd, Some(region), false);
+        }
+    }
+}
+
+/// `rows`, all of them in `whole`, as Windows wants to have it.
+unsafe fn region(rows: &[RECT], whole: RECT) -> Option<windows::Win32::Graphics::Gdi::HRGN> {
+    let head = RGNDATAHEADER {
+        dwSize: size_of::<RGNDATAHEADER>() as u32,
+        iType: RDH_RECTANGLES,
+        nCount: rows.len() as u32,
+        nRgnSize: size_of_val(rows) as u32,
+        rcBound: whole,
+    };
+    // (Both are made of numbers of four bytes.)
+    let words = |from: *const u32, bytes: usize| std::slice::from_raw_parts(from, bytes / 4);
+    let mut all = words(std::ptr::from_ref(&head).cast(), size_of_val(&head)).to_vec();
+    all.extend(words(rows.as_ptr().cast(), size_of_val(rows)));
+    let made = ExtCreateRegion(None, size_of_val(&all[..]) as u32, all.as_ptr().cast());
+    (!made.is_invalid()).then_some(made)
+}
+
+/// The colours changed.
+pub fn repaint() {
+    WINDOWS.with(|w| w.borrow_mut().values_mut().for_each(Window::repaint));
+}
+
+impl Window {
+    fn repaint(&mut self) {
+        let scale = scale_of(self.hwnd);
+        for page in &mut self.pages {
+            page.show(self.hwnd, scale);
+        }
     }
 }
 
@@ -229,7 +358,7 @@ mod tests {
             side: (RADIUS * 1.25).ceil() as i32 + out,
             out,
             scale: 1250,
-            outside: (10, 20, 30),
+            window: Some((10, 20, 30)),
             ring: ring.then_some((250, 128, 60)),
         }
     }
@@ -255,18 +384,20 @@ mod tests {
     }
 
     #[test]
-    fn a_corner_covers_only_what_is_outside_the_arc() {
+    fn a_corner_covers_only_the_edge_of_the_arc() {
         let l = look(false);
-        assert_eq!(l.pixel(0, 0), [30, 20, 10, 255]);
+        // The page is cut off outside it.
+        assert_eq!(l.pixel(l.part(0, 0)), [0; 4]);
+        assert!(!has_page(l.part(0, 0)) && has_page(l.part(l.side - 1, 0)));
         // The arc meets the edges at the far ends; the page shows inside it.
         let end = l.side - 1;
-        assert!(l.pixel(end, 0)[3] < 40 && l.pixel(0, end)[3] < 40);
-        assert_eq!(l.pixel(end, end), [0, 0, 0, 0]);
+        assert!(l.pixel(l.part(end, 0))[3] < 40 && l.pixel(l.part(0, end))[3] < 40);
+        assert_eq!(l.pixel(l.part(end, end)), [0, 0, 0, 0]);
         // The same both ways, and soft where it bends.
-        let half = (0..l.side).filter(|x| (1..255).contains(&l.pixel(*x, 1)[3]));
+        let half = (0..l.side).filter(|x| (1..255).contains(&l.pixel(l.part(*x, 1))[3]));
         assert!(half.count() >= 1);
         for (x, y) in [(1, 4), (2, 7), (0, 5)] {
-            assert_eq!(l.pixel(x, y), l.pixel(y, x));
+            assert_eq!(l.pixel(l.part(x, y)), l.pixel(l.part(y, x)));
         }
     }
 
@@ -275,9 +406,9 @@ mod tests {
         let l = look(true);
         // On the straight ends its line is at the edge, then the gap.
         let end = l.side - 1;
-        assert_eq!(l.pixel(end, 0)[3], 255);
-        assert_eq!(l.pixel(end, 0)[2], 250);
-        assert_eq!(l.pixel(end, 2), [30, 20, 10, 255]);
-        assert!(l.pixel(end, 5)[3] == 0);
+        assert_eq!(l.pixel(l.part(end, 0))[3], 255);
+        assert_eq!(l.pixel(l.part(end, 0))[2], 250);
+        assert_eq!(l.pixel(l.part(end, 2)), [0; 4]);
+        assert!(l.pixel(l.part(end, 5))[3] == 0);
     }
 }

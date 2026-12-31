@@ -109,6 +109,8 @@ FOXLITE_SELFTEST=webapp FOXLITE_WEBAPP_ROOT=<scratch>/apps …  # install / open
                                                 # $HOME/foxlite-webapp-selftest.json (app mode)
 FOXLITE_SELFTEST=motion …                       # Windows: films tabs opening and closing,
                                                 # fails on a flash (needs a screen)
+FOXLITE_SELFTEST=reading target/debug/foxlite   # finding a page by what it said, and what is
+                                                # never kept
 FOXLITE_SELFTEST=agent target/debug/foxlite     # agent control: socket, approval, every
                                                 # tool on a local test page, isolation
 FOXLITE_SELFTEST_STALL=1 target/debug/foxlite   # hang watchdog: expect a hang-*.txt

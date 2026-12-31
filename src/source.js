@@ -3,7 +3,7 @@
 // numbers, a line filter, and copy — no highlighting library, to stay small.
 // Very large documents render in chunks ("Show more") so the page stays snappy.
 
-import { applyAppearance } from "./appearance.js";
+import { followAppearance } from "./appearance.js";
 import { invoke } from "./ipc.js";
 import { debounce } from "./util.js";
 
@@ -64,7 +64,7 @@ function renderChunk() {
     e.className = "empty";
     e.textContent = lines.length
       ? "No matching lines."
-      : "Nothing captured — use Develop ▸ View Page Source on a page.";
+      : "Nothing captured. Use Develop ▸ View Page Source on a page.";
     frag.appendChild(e);
   }
   out.appendChild(frag);
@@ -106,7 +106,7 @@ document.getElementById("wrap").addEventListener("click", (e) => {
   out.classList.toggle("nowrap", !wrap);
 });
 
-invoke("get_settings").then(applyAppearance);
+followAppearance();
 invoke("get_view_source").then(([url, src]) => {
   html = src || "";
   urlEl.textContent = url || "";

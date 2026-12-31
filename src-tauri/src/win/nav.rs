@@ -24,10 +24,13 @@ use webview2_com::{
     NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
 };
-use windows::core::Interface;
+use windows::core::{w, Interface};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
 
 use super::history::{self, Rebuild};
-use super::{after, cdp, flag, http_auth, later, text, value, view, Kind, View, Wide};
+use super::{
+    adblock, after, cdp, flag, http_auth, later, page_scripts, text, value, view, Kind, View, Wide,
+};
 use crate::error_page::{self, Problem};
 use crate::https_first::{NavCheck, NavKind};
 use crate::native::{NavHandler, NavState};
@@ -49,6 +52,12 @@ struct State {
     told_page: String,
     /// The load on its way.
     going: Option<Going>,
+    /// One that came before the block lists were read: it starts over.
+    put_off: Option<(u64, String)>,
+    /// The web view's first load.
+    first: Option<u64>,
+    /// A page has come up in it since.
+    settled: bool,
     /// Who started the latest load (kept after it: a page of its own making
     /// is told by it).
     start: Option<Start>,
@@ -317,6 +326,10 @@ impl Nav {
         self.0.borrow().page.clone()
     }
 
+    pub fn is_loading(&self) -> bool {
+        self.0.borrow().going.is_some()
+    }
+
     pub fn audible(&self) -> bool {
         self.0.borrow().audible
     }
@@ -374,6 +387,11 @@ impl Nav {
     /// Scroll there once `page` is up.
     pub fn scroll_to(&self, page: &str, at: Option<(f64, f64)>) {
         self.0.borrow_mut().scroll_to = at.map(|at| (page.to_string(), at));
+    }
+
+    /// The next page is the first: Back doesn't lead to one before it.
+    pub fn is_first(&self) {
+        self.0.borrow_mut().woke = true;
     }
 
     pub fn rebuild(&self, r: Rebuild) {
@@ -579,17 +597,32 @@ unsafe fn handlers(v: &Rc<View>) -> windows::core::Result<()> {
             &mut token,
         )?;
     }
-    let label = v.label.clone();
-    core.add_ProcessFailed(
-        &ProcessFailedEventHandler::create(Box::new(move |_, args| {
-            if let Some(args) = args {
-                process_failed(&label, value(|p| args.ProcessFailedKind(p)));
-            }
-            Ok(())
-        })),
-        &mut token,
-    )?;
     Ok(())
+}
+
+/// Notice when a process behind this view is gone: a page's, Foxlite's own
+/// bar's, or the one behind all of them.
+pub fn watch_processes(v: &Rc<View>) {
+    let label = v.label.clone();
+    let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args {
+            #[cfg(debug_assertions)]
+            if let Ok(more) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+                crate::dbg_log!(
+                    "why: reason {}, exit code {:#x}, {}",
+                    value(|p| unsafe { more.Reason(p) }).0,
+                    value(|p| unsafe { more.ExitCode(p) }),
+                    text(|p| unsafe { more.ProcessDescription(p) })
+                );
+            }
+            process_failed(&label, value(|p| unsafe { args.ProcessFailedKind(p) }));
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    if let Err(e) = unsafe { v.core.add_ProcessFailed(&failed, &mut token) } {
+        crate::dbg_log!("processes of {}: {e}", v.label);
+    }
 }
 
 fn starting(v: &Rc<View>, args: &ICoreWebView2NavigationStartingEventArgs) {
@@ -613,6 +646,11 @@ fn starting(v: &Rc<View>, args: &ICoreWebView2NavigationStartingEventArgs) {
     let cancel = || {
         let _ = unsafe { args.SetCancel(true) };
     };
+    {
+        let mut s = v.nav.0.borrow_mut();
+        s.first.get_or_insert(id);
+        s.put_off = None;
+    }
     // An agent's tab: the web, and nothing else.
     if super::agent::stops(v, &url, true) {
         cancel();
@@ -654,6 +692,20 @@ fn starting(v: &Rc<View>, args: &ICoreWebView2NavigationStartingEventArgs) {
         let next = s.next.as_ref().filter(|n| same(&n.at, &url));
         next.map(|n| n.kind)
     };
+    // Not without the scripts of the block lists (`page_scripts.rs`): a page
+    // of a launch can be ahead of the lists, and one after a first load that
+    // was called off gets none. `completed` has it start over.
+    let web = scheme_is(&url, "http") || scheme_is(&url, "https");
+    if web && !is_app_address(&url) && own.is_none() && !redirect && v.kind == Kind::Tab {
+        let late = {
+            let s = v.nav.0.borrow();
+            !s.settled && (s.first != Some(id) || adblock::loading(v))
+        };
+        if late && !v.is_agents() {
+            v.nav.0.borrow_mut().put_off = Some((id, url));
+            return cancel();
+        }
+    }
     // Foxlite's own pages open when Foxlite says so.
     if is_app_address(&url) {
         let nav = AppNav {
@@ -736,6 +788,13 @@ fn starting(v: &Rc<View>, args: &ICoreWebView2NavigationStartingEventArgs) {
                 s.progress = 0.1;
             }
         }
+    }
+    if own.is_none() {
+        if !redirect {
+            page_scripts::next_page(v);
+            adblock::next_page(v);
+        }
+        page_scripts::prepare(v, &url, true);
     }
     if owner_started(&v.label) {
         crate::external_links::left(&v.label);
@@ -840,6 +899,7 @@ fn frame_starting(v: &Rc<View>, args: &ICoreWebView2NavigationStartingEventArgs)
         return;
     }
     super::agent::frame_loads(&v.label, &url);
+    page_scripts::prepare(v, &url, false);
 }
 
 /// The page changed its address without loading another.
@@ -864,6 +924,9 @@ fn moved_within(v: &Rc<View>) {
 
 /// A document is there.
 fn came(v: &Rc<View>, id: u64, error: bool) {
+    if !error {
+        v.nav.0.borrow_mut().settled = true;
+    }
     if v.nav.is_rebuilding() {
         return; // (Its title is yet to come: `completed`.)
     }
@@ -902,6 +965,7 @@ fn came(v: &Rc<View>, id: u64, error: bool) {
         let s = v.nav.0.borrow();
         s.own.is_some() || url_util::is_internal(&s.page)
     };
+    page_scripts::tidy(v);
     super::handover::came(v, own);
     super::find::moved(v);
     tell_page(v, false);
@@ -914,6 +978,20 @@ fn completed(v: &Rc<View>, id: u64, ok: bool, status: COREWEBVIEW2_WEB_ERROR_STA
             first_page(v, |v| history::go_on(&v.label));
         }
         return;
+    }
+    let put_off = v.nav.0.borrow().put_off.as_ref().map(|p| p.0);
+    if put_off == Some(id) {
+        let label = v.label.clone();
+        return adblock::when_loaded(Box::new(move || {
+            let Some(v) = view(&label) else {
+                return;
+            };
+            // (Unless the tab has gone elsewhere since.)
+            let it = v.nav.0.borrow_mut().put_off.take_if(|p| p.0 == id);
+            if let Some((_, url)) = it {
+                history::go_through(&v, url);
+            }
+        }));
     }
     let going = {
         let mut s = v.nav.0.borrow_mut();
@@ -933,6 +1011,7 @@ fn completed(v: &Rc<View>, id: u64, ok: bool, status: COREWEBVIEW2_WEB_ERROR_STA
         g.came,
         g.failed
     );
+    super::memory::loaded(v);
     refresh_list(v);
     if let Some(code) = g.refused {
         if g.failed {
@@ -1052,6 +1131,7 @@ fn failed(v: &Rc<View>, url: &str, code: isize) -> bool {
 /// answer of `at`: in place of the load that failed there, if that is where
 /// the tab is.
 pub fn serve(v: &Rc<View>, at: &str, about: &str, html: String, kind: Own) {
+    let html = super::own_look::dress(html, v.kind == Kind::Tab);
     let (there, at) = {
         let s = v.nav.0.borrow();
         match &s.broken {
@@ -1163,6 +1243,10 @@ fn process_failed(label: &str, kind: COREWEBVIEW2_PROCESS_FAILED_KIND) {
                 let Some(v) = view(&label) else {
                     return;
                 };
+                if v.kind == Kind::Chrome {
+                    bar_again(&v);
+                    return;
+                }
                 let page = v.nav.page();
                 let often =
                     error_page::has_page(&page) && error_page::crashed(&label, Instant::now());
@@ -1175,19 +1259,52 @@ fn process_failed(label: &str, kind: COREWEBVIEW2_PROCESS_FAILED_KIND) {
             });
         }
         // Every page is gone with it. The session is on disk: start over.
-        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                later(|| {
-                    if let Some(app) = super::app() {
-                        crate::store::flush(app);
-                        app.request_restart();
-                    }
-                });
-            });
-        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => later(start_over),
         _ => {}
     }
+}
+
+/// Foxlite's own bar is gone from a window: load it again. What it had open
+/// over the page is gone with it.
+fn bar_again(v: &View) {
+    let Some(app) = super::app() else {
+        return;
+    };
+    if error_page::crashed(&v.label, Instant::now()) {
+        // Again: something is wrong with more than the bar.
+        start_over();
+        return;
+    }
+    crate::layout::nothing_open(app, &v.label);
+    let _ = unsafe { v.core.Reload() };
+}
+
+/// An engine that stops this soon won't do better the next time.
+const SOON: Duration = Duration::from_secs(60);
+
+/// Close Foxlite and open it again, with the tabs it had.
+fn start_over() {
+    // (Every view says that the engine is gone.)
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    let first = ONCE.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let Some(app) = super::app().filter(|_| first) else {
+        return;
+    };
+    crate::store::flush(app);
+    if super::started_over() && super::up_for() < SOON {
+        // Again, and at once: it would go on like that for ever.
+        let text = Wide::new(
+            "The part of Windows that shows web pages (Microsoft Edge WebView2) keeps \
+             stopping, so Foxlite can't start.\n\nRestart your PC and try again. If that \
+             doesn't help, install the latest Windows and graphics driver updates.\n\n\
+             Your tabs, bookmarks and passwords are safe.",
+        );
+        unsafe { MessageBoxW(None, text.p(), w!("Foxlite"), MB_OK | MB_ICONWARNING) };
+        app.exit(1);
+        return;
+    }
+    std::env::set_var(super::STARTED_OVER, "1");
+    app.request_restart();
 }
 
 // ---- back, forward and their list --------------------------------------------------

@@ -214,7 +214,7 @@ fn listed(closed: &[state::ClosedTab], profile: u64) -> Vec<(usize, String)> {
 fn title_or_address(title: &str, url: &str) -> String {
     let title = title.trim();
     if title.is_empty() {
-        url_util::without_login(url).into_owned()
+        url_util::plain(url).into_owned()
     } else {
         title.to_string()
     }

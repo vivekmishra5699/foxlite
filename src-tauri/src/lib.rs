@@ -27,6 +27,7 @@ mod blocklist;
 mod bookmarks;
 mod cli;
 mod commands;
+mod custom_theme;
 mod downloads;
 mod edit_menu;
 mod error_page;
@@ -47,6 +48,7 @@ mod native_privacy;
 mod native_split;
 mod own_pages;
 mod page_world;
+mod pages_read;
 mod panes;
 mod passwords;
 mod privacy;
@@ -248,6 +250,12 @@ pub fn run() {
             commands::open_settings,
             commands::open_history,
             commands::show_menu,
+            #[cfg(windows)]
+            commands::menu_rows,
+            #[cfg(windows)]
+            commands::run_menu_row,
+            #[cfg(windows)]
+            commands::bookmarks_in,
             commands::reveal_path,
             commands::toggle_devtools,
             commands::view_source,
@@ -265,7 +273,15 @@ pub fn run() {
             commands::get_settings,
             commands::set_settings,
             home::home_sites,
+            home::customise_home,
             home::hide_home_site,
+            home::set_look,
+            custom_theme::try_theme,
+            custom_theme::save_theme,
+            custom_theme::delete_theme,
+            home::set_home_background,
+            home::add_home_site,
+            home::remove_home_site,
             commands::blocker_status,
             commands::system_reduce_transparency,
             commands::blocklist_info,
@@ -289,6 +305,10 @@ pub fn run() {
             commands::import_browser_data,
             commands::bookmark_current,
             commands::get_history,
+            pages_read::search_pages,
+            pages_read::forget_read_page,
+            pages_read::forget_read_pages,
+            pages_read::pages_kept,
             commands::clear_history,
             commands::delete_history_entry,
             commands::clear_history_range,
@@ -336,11 +356,14 @@ pub fn run() {
             }
             let (startup, session, look) = init_services(&handle);
             handle.manage(Mutex::new(look));
+            #[cfg(windows)]
+            win::sheet::choose(&handle);
             // HTTPS-first hooks, tracking prevention, the quit hook (clear on
             // exit) — before the first page loads.
             privacy::init(&handle);
             // Data stores of deleted profiles, while nothing uses them.
             profiles::init(&handle);
+            pages_read::init(&handle);
             if webapp::active() {
                 // An installed web app: its one window, where it was.
                 webapp::open_window(&handle, session);
@@ -449,6 +472,13 @@ fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionWindow>, wind
         edit_menu::check_spelling_by_default();
     }
     let startup = store.settings.startup.clone();
+    // (Nobody closed that one: its tabs come back, whatever the setting says.)
+    #[cfg(windows)]
+    let startup = if win::started_over() {
+        "restore".to_string()
+    } else {
+        startup
+    };
     let session = store.session.clone();
     // Frosted glass is a macOS vibrancy feature; elsewhere the window is a
     // plain opaque frame (a transparent window without a blur would just show
@@ -483,7 +513,14 @@ fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionWindow>, wind
             update::tick(h);
             blocklist::refresh::tick(h);
             let inner = h.clone();
-            let _ = h.run_on_main_thread(move || tabs::discard_idle(&inner));
+            let _ = h.run_on_main_thread(move || {
+                tabs::discard_idle(&inner);
+                #[cfg(windows)]
+                {
+                    win::memory::still_the_idle(&inner);
+                    win::memory::give_back_the_unused();
+                }
+            });
         })),
     );
     if migrated {

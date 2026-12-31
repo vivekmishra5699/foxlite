@@ -339,7 +339,7 @@ fn abilities(owner_session: bool, read_active: bool) -> String {
         ""
     };
     format!(
-        "It will be able to open tabs of its own — in the background, {session} — \
+        "It will be able to open tabs of its own (in the background, {session}), \
          read and take pictures of the pages in them, click and type there, and run scripts in them. \
          {active}It can't see your other tabs, history, bookmarks, passwords or settings."
     )
@@ -563,7 +563,7 @@ fn serve(app: &AppHandle, stream: Stream, token: procinfo::AuditToken) {
                     id,
                     WireError::new(
                         ErrorCode::Denied,
-                        "The owner didn't allow this program to control Foxlite (Settings ▸ Agents & automation) — or refused one recently: try again later.",
+                        "The owner didn't allow this program to control Foxlite (Settings ▸ Agents & automation), or refused one recently: try again later.",
                     ),
                 ),
             );

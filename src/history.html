@@ -24,7 +24,7 @@
         position: relative;
         display: flex;
         align-items: center;
-        flex: 0 1 300px;
+        flex: 0 1 380px;
         min-width: 0;
       }
       .search-box svg.icon {
@@ -73,7 +73,25 @@
       .day h2.stuck {
         /* (A border image: unlike a wider box it can't make the page scroll
            sideways.) */
-        border-image: linear-gradient(var(--bg) calc(100% - 1px), var(--border) 0) fill 0 / 0 / 0 100vw;
+        border-image: linear-gradient(var(--page-solid) calc(100% - 1px), var(--border) 0) fill 0 / 0 / 0 100vw;
+      }
+      /* Windows: the window is seen through the page and isn't of one colour,
+         so a bar would show as one. The day floats over the rows instead. */
+      :root[data-os="windows"] .day h2 {
+        width: fit-content;
+      }
+      :root[data-os="windows"] .day h2.stuck {
+        border-image: none;
+      }
+      :root[data-os="windows"] .day h2.stuck::before {
+        content: "";
+        position: absolute;
+        inset: var(--space-15) 0 var(--space-05) -2px;
+        z-index: -1;
+        border-radius: var(--radius-pill);
+        background: var(--panel);
+        box-shadow: var(--shadow-pop);
+        animation: fx-fade var(--dur) var(--ease-out);
       }
       .day ul {
         margin: 0;
@@ -170,6 +188,63 @@
       .more {
         height: 1px;
       }
+      /* What pages said (while searching): each with the place in its text,
+         above the visits. */
+      #said {
+        margin-bottom: var(--space-6);
+      }
+      #said h2,
+      #list > h2 {
+        margin: 0;
+        padding: var(--space-3) var(--space-3) var(--space-2);
+        font-size: var(--text-base);
+        font-weight: var(--weight-strong);
+        line-height: 20px;
+      }
+      #said h2 span {
+        margin-left: var(--space-2);
+        font-size: var(--text-sm);
+        font-weight: var(--weight-regular);
+        color: var(--text-dim);
+      }
+      #said ul {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .item.page a {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+        height: auto;
+        padding-top: var(--space-25);
+        padding-bottom: var(--space-3);
+      }
+      .item.page .top {
+        display: flex;
+        align-items: baseline;
+        min-width: 0;
+      }
+      .item.page .quote {
+        grid-column: 2;
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 3;
+        margin: var(--space-05) 0 0;
+        overflow: hidden;
+        font-size: var(--text-md);
+        line-height: 1.55;
+        color: var(--text-dim);
+        overflow-wrap: anywhere;
+      }
+      .item.page mark {
+        padding: 0 1px;
+        border-radius: 3px;
+        background: color-mix(in srgb, var(--accent) 22%, transparent);
+        color: var(--text);
+      }
+      #more-said {
+        margin: var(--space-2) 0 0 var(--space-3);
+      }
       /* Nothing to list: no visits yet, or none that match. */
       .empty {
         display: flex;
@@ -216,7 +291,7 @@
         <h1>History</h1>
         <label class="search-box">
           <i data-icon="search"></i>
-          <input id="search" type="text" placeholder="Search history" autocomplete="off" spellcheck="false" />
+          <input id="search" type="text" placeholder="Search titles, sites and what pages said" autocomplete="off" spellcheck="false" />
         </label>
         <select id="clear-range" title="Clear history">
           <option value="" selected disabled>Clear…</option>
@@ -226,7 +301,10 @@
           <option value="all">All history</option>
         </select>
       </div>
-      <div id="list"></div>
+      <div id="found">
+        <section id="said" aria-label="What pages said" hidden></section>
+        <div id="list"></div>
+      </div>
     </div>
   </body>
 </html>

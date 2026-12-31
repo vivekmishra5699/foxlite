@@ -20,6 +20,7 @@ pub struct Text {
 }
 
 impl Text {
+    #[cfg(any(not(windows), test))]
     pub fn push_str(&mut self, s: &str) {
         self.push_bytes(s.as_bytes());
     }

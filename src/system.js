@@ -136,7 +136,7 @@ function renderShortcuts() {
       end.append(reset);
     }
     const kbd = document.createElement("kbd");
-    kbd.textContent = row.keys || "—";
+    kbd.textContent = row.keys || "None";
     kbd.classList.toggle("none", !row.keys);
     // (Its click is the row's.)
     const change = Object.assign(document.createElement("button"), { className: "key-change" });

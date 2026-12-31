@@ -1,2 +1,10 @@
 ! only comments
 
+!#if env_firefox
+||firefox-only.example^
+!#else
+||not-firefox.example^
+!#endif
+!#if !env_chromium && (env_safari)
+||safari-only.example^
+!#endif

@@ -1,7 +1,8 @@
 //! What the home / new-tab page shows under its search box: the owner's
-//! favourites (what is on the bookmarks bar itself) and the sites they go to
-//! most, worked out from this profile's history whenever a page asks —
-//! nothing about it is stored but the sites the owner took off it.
+//! favourites (what is on the bookmarks bar itself), the sites they go to
+//! most, worked out from this profile's history whenever a page asks
+//! (nothing about it is stored but the sites the owner took off it), and the
+//! pages they read last (`pages_read`), to go on with.
 //!
 //! Private tabs get neither: what is there is the owner's, and whoever looks
 //! at a private tab may not be meant to see it.
@@ -9,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Webview};
+use tauri::{AppHandle, Emitter, Webview};
 
 use crate::store::{self, now_secs, Dirty, HistoryEntry, Store};
 use crate::{native, profiles, state, url_util};
@@ -20,6 +21,9 @@ const MAX_FREQUENT: usize = 8;
 const MIN_VISITS: u32 = 3;
 const MAX_HIDDEN: usize = 200;
 const DAY: u64 = 24 * 60 * 60;
+const MAX_READ: usize = 3;
+/// What was read longer ago nobody goes on with.
+const READ_DAYS: u64 = 14;
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Site {
@@ -30,12 +34,22 @@ pub struct Site {
     host: String,
 }
 
+/// A page to go on with.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Read {
+    #[serde(flatten)]
+    site: Site,
+    /// When it was read (seconds since 1970).
+    ts: u64,
+}
+
 #[derive(Serialize)]
 pub struct HomeSites {
-    /// The setting: with it off the page is just the search box.
+    /// The setting: with it off there are no sites.
     on: bool,
     favourites: Vec<Site>,
     frequent: Vec<Site>,
+    read: Vec<Read>,
     /// This Mac's clock (the page's own idea of it goes by language only).
     hour24: Option<bool>,
 }
@@ -168,6 +182,32 @@ impl Store {
         (favourites, frequent)
     }
 
+    /// Of `latest` (the newest first) those to show: read in the last weeks,
+    /// not `open` in a tab, and no site more than twice.
+    fn home_read(
+        &self,
+        latest: Vec<crate::pages_read::Entry>,
+        open: &HashSet<u64>,
+        now: u64,
+    ) -> Vec<Read> {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let fresh = latest
+            .into_iter()
+            .filter(|e| now.saturating_sub(e.ts) < READ_DAYS * DAY && !open.contains(&e.key));
+        fresh
+            .map(|e| Read {
+                site: self.site(&e.title, &e.url),
+                ts: e.ts,
+            })
+            .filter(|r| {
+                let n = seen.entry(r.site.host.clone()).or_default();
+                *n += 1;
+                *n <= 2 && !r.site.title.trim().is_empty()
+            })
+            .take(MAX_READ)
+            .collect()
+    }
+
     fn hide_home_site(&mut self, profile: u64, host: &str) {
         let host = key(host).to_string();
         let hidden = &mut self.settings.home_hidden;
@@ -189,10 +229,100 @@ fn is_private(app: &AppHandle, webview: &Webview) -> bool {
     tab.is_none_or(|t| t.incognito)
 }
 
+/// The pages in tabs now, as `pages_read` numbers them.
+fn open_pages(app: &AppHandle) -> HashSet<u64> {
+    let s = state::lock(app);
+    let pages = s.all_tabs().filter(|t| !t.url.is_empty());
+    pages
+        .map(|t| crate::pages_read::key_of(&url_util::plain(&t.url)))
+        .collect()
+}
+
+/// The rest of what can be set, from the page's own panel.
+#[tauri::command]
+pub fn customise_home(app: AppHandle) {
+    profiles::open_settings_at(&app, "home");
+}
+
+/// What that panel (home_look.js) sets itself: how Foxlite looks, and what
+/// the page shows. The page may touch no other setting.
+const LOOK: &[&str] = &[
+    "accent",
+    "home_clock",
+    "home_read",
+    "home_sites",
+    "palette",
+    "theme",
+];
+
+fn only_look(patch: &mut serde_json::Map<String, serde_json::Value>) {
+    patch.retain(|field, _| LOOK.contains(&field.as_str()));
+}
+
+#[tauri::command]
+pub fn set_look(
+    app: AppHandle,
+    mut patch: serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    only_look(&mut patch);
+    crate::commands::set_settings(app, patch)
+}
+
+/// …and what is behind it: one of the ready-made ones (util.js).
+#[tauri::command]
+pub fn set_home_background(app: AppHandle, preset: String) {
+    crate::commands::set_wallpaper(app, "preset".into(), preset);
+}
+
+/// Keep a site on the page: it is a bookmark on the bar. `title` may be empty.
+#[tauri::command]
+pub fn add_home_site(app: AppHandle, title: String, url: String) -> Result<(), String> {
+    let (site, host) = web_page(&url).ok_or("not a web address")?;
+    let title = match title.trim() {
+        "" => key(&host).to_string(),
+        title => title.to_string(),
+    };
+    if store::lock(&app).is_bookmarked(&site) {
+        return Err("already there".into());
+    }
+    crate::commands::add_bookmark(app.clone(), title, site);
+    let _ = app.emit("settings-changed", ());
+    Ok(())
+}
+
+/// …and take it off again.
+#[tauri::command]
+pub fn remove_home_site(app: AppHandle, url: String) {
+    store::lock(&app).remove_bookmark(&url);
+    store::touch(&app, Dirty::Settings);
+    crate::tabs::emit_chrome_data(&app);
+    let _ = app.emit("settings-changed", ());
+}
+
+/// The address somebody meant with `typed`, if it is one of a web page, and
+/// its host.
+fn web_page(typed: &str) -> Option<(String, String)> {
+    let typed = typed.trim();
+    let url = match typed.split_once("://") {
+        Some(_) => typed.to_string(),
+        None => format!("https://{typed}"),
+    };
+    let url = url::Url::parse(&url).ok()?;
+    let host = url.host_str()?.to_string();
+    let real = host.contains('.') || host == "localhost" || host.starts_with('[');
+    let web = matches!(url.scheme(), "http" | "https");
+    (web && real && !typed.contains(char::is_whitespace)).then(|| (url.to_string(), host))
+}
+
 /// (Async: off the main thread.)
 #[tauri::command]
 pub async fn home_sites(app: AppHandle, webview: Webview) -> HomeSites {
     let profile = profiles::profile_of(&app, &webview).filter(|_| !is_private(&app, &webview));
+    let latest = profile
+        .filter(|_| store::lock(&app).settings.home_read)
+        .map(|p| crate::pages_read::latest(&app, p))
+        .unwrap_or_default();
+    let open = open_pages(&app);
     let s = store::lock(&app);
     let on = s.settings.home_sites;
     let (favourites, frequent) = profile
@@ -203,6 +333,7 @@ pub async fn home_sites(app: AppHandle, webview: Webview) -> HomeSites {
         on,
         favourites,
         frequent,
+        read: s.home_read(latest, &open, now_secs()),
         hour24: native::hour24(),
     }
 }
@@ -226,6 +357,75 @@ mod tests {
     use crate::store::Bookmark;
 
     const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn the_page_sets_how_it_looks_and_nothing_else() {
+        let mut patch = serde_json::json!({
+            "theme": "light", "palette": "ocean", "home_clock": false,
+            "block_ads": false, "agents_enabled": true, "wallpaper": {}
+        });
+        let patch = patch.as_object_mut().unwrap();
+        only_look(patch);
+        let mut left: Vec<_> = patch.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["home_clock", "palette", "theme"]);
+        // All of them are settings.
+        let all = serde_json::to_value(crate::store::Settings::default()).unwrap();
+        assert!(LOOK.iter().all(|field| all.get(field).is_some()));
+    }
+
+    #[test]
+    fn a_site_is_added_by_what_people_type() {
+        let page = |typed: &str| web_page(typed).map(|(url, _)| url);
+        assert_eq!(page(" github.com ").as_deref(), Some("https://github.com/"));
+        assert_eq!(
+            page("http://localhost:3000/a").as_deref(),
+            Some("http://localhost:3000/a")
+        );
+        for not in [
+            "",
+            "github",
+            "two words.com",
+            "javascript://x.y/",
+            "file:///C:/a",
+        ] {
+            assert_eq!(page(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn what_was_read_last_is_there_to_go_on_with() {
+        let key = crate::pages_read::key_of;
+        let read = |url: &str, days: u64| crate::pages_read::Entry {
+            ts: NOW - days * DAY,
+            key: key(url),
+            url: url.into(),
+            title: format!("About {url}"),
+        };
+        let latest = vec![
+            read("https://a.example/1", 0),
+            read("https://a.example/2", 1),
+            read("https://a.example/3", 1),
+            read("https://open.example/", 2),
+            read("https://b.example/", 3),
+            read("https://c.example/", 4),
+            read("https://old.example/", 90),
+        ];
+        let s = Store::default();
+        let open = HashSet::from([key("https://open.example/")]);
+        let urls = |r: Vec<Read>| r.into_iter().map(|r| r.site.url).collect::<Vec<_>>();
+        // Not a third of one site, and not what is in a tab.
+        assert_eq!(
+            urls(s.home_read(latest, &open, NOW)),
+            [
+                "https://a.example/1",
+                "https://a.example/2",
+                "https://b.example/"
+            ]
+        );
+        let old = vec![read("https://old.example/", 90)];
+        assert!(s.home_read(old, &open, NOW).is_empty());
+    }
 
     fn visit(url: &str, days_ago: u64) -> HistoryEntry {
         HistoryEntry {

@@ -1,18 +1,19 @@
 // Settings page. Reads/writes persisted settings over IPC; the backend
 // broadcasts `settings-changed` so the chrome + other pages update live.
 
-import { PALETTES, applyAppearance } from "./appearance.js";
+import { PALETTES, applyAppearance, ownThemes } from "./appearance.js";
 import { initBlocklistSettings } from "./blocklist_settings.js";
 import { brand, icon, loadBrands, paintIcons } from "./icons.js";
 import { invoke, listen } from "./ipc.js";
 import { initLayoutSettings } from "./layout_settings.js";
 import { initPanes } from "./panes.js";
 import { initPasswordsSettings } from "./passwords_settings.js";
-import { fitPage, here } from "./platform.js";
+import { WINDOWS, fitPage, here } from "./platform.js";
 import { initPrivacySettings } from "./privacy_settings.js";
 import { inThisProfile, initProfilesSettings } from "./profiles_settings.js";
 import { initSystemSettings } from "./system.js";
-import { PRESETS, changedFields, hostOf, paintFavicon, wallpaperCss } from "./util.js";
+import { newTheme, themeEditor } from "./theme_editor.js";
+import { WALLPAPERS, changedFields, hostOf, paintFavicon, wallpaperCss } from "./util.js";
 import { initWebAppsSettings } from "./webapps_settings.js";
 import { initAgentsSettings } from "./agents_settings.js";
 
@@ -132,10 +133,20 @@ async function setAccent(hex) {
 
 // Colour themes: each card is a small live preview painted by theme.css with
 // that palette (data-palette on the card), in the current light/dark mode.
+// The owner's own themes stand after them, and the one that is on has its
+// editor below.
+const maker = themeEditor();
+
 function renderPalettes() {
-  const cur = settings.palette || "foxlite";
+  const cur = settings.palette || "ink";
+  const own = ownThemes(settings);
+  const making = own.find((o) => o.id === cur);
+  $("palmake").hidden = !making;
+  // (A theme of one's own has its accent among its colours.)
+  $("accentrow").hidden = Boolean(making);
+  if (making) maker.show(making.theme);
   $("palettes").replaceChildren(
-    ...PALETTES.map(({ id, name }) => {
+    ...[...PALETTES, ...own].map(({ id, name }) => {
       const b = document.createElement("button");
       b.className = "pal" + (id === cur ? " sel" : "");
       b.setAttribute("role", "radio");
@@ -148,8 +159,27 @@ function renderPalettes() {
       b.querySelector(".pal-name").textContent = name;
       b.addEventListener("click", () => setPalette(id));
       return b;
-    })
+    }),
+    ...(WINDOWS ? [newCard()] : [])
   );
+}
+
+function newCard() {
+  const b = document.createElement("button");
+  b.className = "pal pal-new";
+  b.innerHTML = `<span class="pal-prev">${icon("plus")}</span><span class="pal-name">New theme</span>`;
+  b.addEventListener("click", async () => {
+    try {
+      await newTheme(settings);
+    } catch {
+      return toast("Foxlite keeps 24 themes. Delete one to make another.");
+    }
+    adopt(await invoke("get_settings"));
+    applyAppearance(settings);
+    renderPalettes();
+    maker.name();
+  });
+  return b;
 }
 
 async function setPalette(id) {
@@ -166,7 +196,7 @@ async function setPalette(id) {
 function renderSwatches() {
   const wp = settings.wallpaper;
   $("swatches").replaceChildren(
-    ...Object.entries(PRESETS).map(([id, css]) => {
+    ...Object.entries(WALLPAPERS).map(([id, css]) => {
       const el = document.createElement("button");
       const on = wp.kind === "preset" && wp.value === id;
       el.className = "swatch" + (on ? " sel" : "");
@@ -204,12 +234,10 @@ async function setWallpaper(kind, value) {
 }
 
 async function initTransparencyRow() {
+  if (WINDOWS) return; // (it has no such row)
   const sys = await invoke("system_reduce_transparency").catch(() => false);
   if (sys) {
-    $("rtdesc").textContent = here(
-      "Always on here: your Mac is set to reduce transparency.",
-      "Always on here: transparency effects are off in Windows' settings."
-    );
+    $("rtdesc").textContent = "Always on here: your Mac is set to reduce transparency.";
     $("reducetransparency").disabled = true;
     $("reducetransparency").checked = true;
   }
@@ -629,7 +657,10 @@ async function initBlocker() {
   ]);
   // (Runs again when the lists were updated.)
   const byCat = (cat) => info.sources.filter((s) => s.category === cat).map((s) => s.name).join(", ");
-  const cnt = (cat) => (info.categories?.[cat]?.rules ?? 0).toLocaleString();
+  const cnt = (cat) => {
+    const { rules = 0, names = 0 } = info.categories?.[cat] ?? {};
+    return (rules + names).toLocaleString();
+  };
   $("blockdesc").textContent =
     "Reload a page to see the change. If a site doesn't work without its ads, turn blocking off for just that site " +
     `from the padlock in the address bar. Lists: ${byCat("ads")} (${cnt("ads")} rules) and ${byCat("privacy")} ` +
@@ -684,7 +715,9 @@ function wireControls() {
   bind("engine", "change", "search_engine", (t) => t.value);
   bind("zoom", "change", "default_zoom", (t) => parseFloat(t.value));
   bind("bmbar", "change", "show_bookmarks_bar", (t) => t.checked);
+  bind("homeclock", "change", "home_clock", (t) => t.checked);
   bind("homesites", "change", "home_sites", (t) => t.checked);
+  bind("homeread", "change", "home_read", (t) => t.checked);
   bind("mrutabs", "change", "mru_tab_switching", (t) => t.checked);
   bind("discard", "change", "discard_after_min", (t) => parseInt(t.value, 10));
   bind("blockads", "change", "block_ads", (t) => t.checked);
@@ -829,8 +862,16 @@ async function init() {
   listen("settings-changed", async () => {
     const s = await invoke("get_settings");
     adopt(s);
+    // (Another window's settings can change the look as well.)
+    applyAppearance(settings);
+    renderTheme();
+    renderPalettes();
+    renderAccents();
+    $("reducetransparency").checked = !!s.reduce_transparency;
     $("bmbar").checked = s.show_bookmarks_bar;
+    $("homeclock").checked = s.home_clock !== false;
     $("homesites").checked = s.home_sites !== false;
+    $("homeread").checked = s.home_read !== false;
     layoutSettings?.render();
     agentsSettings?.render();
     passwordsSettings?.render();
@@ -838,13 +879,16 @@ async function init() {
   const s = await invoke("get_settings");
   adopt(s);
   renderTheme();
+  $("palmake").replaceChildren(maker.el);
   renderPalettes();
   renderAccents();
   $("engine").value = s.search_engine;
   $("engine").brandPaint?.();
   $("zoom").value = String(s.default_zoom);
   $("bmbar").checked = s.show_bookmarks_bar;
+  $("homeclock").checked = s.home_clock !== false;
   $("homesites").checked = s.home_sites !== false;
+  $("homeread").checked = s.home_read !== false;
   // Layout (⇧⌘S, ⇧⌘F and the View menu change it too) and toolbar.
   layoutSettings = initLayoutSettings({ get: () => settings, save });
   layoutSettings.render();

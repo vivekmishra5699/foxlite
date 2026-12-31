@@ -1,0 +1,198 @@
+/* Making a colour theme (theme_editor.js), in Settings and on the home page.
+   Tokens from theme.css, .range from controls.css. */
+
+.te {
+  display: grid;
+  grid-template-columns: 116px minmax(0, 1fr);
+  gap: var(--space-4) var(--space-5);
+  align-items: center;
+  font-size: var(--text-md);
+}
+
+.te-name {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-3);
+  font-weight: var(--weight-medium);
+}
+.te-name input {
+  width: 100%;
+  height: var(--h-lg);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  color: var(--text);
+  font-size: var(--text-md);
+  outline: none;
+}
+.te-name input:focus {
+  box-shadow: inset 0 0 0 1.5px var(--focus);
+}
+
+/* The glass as it will be, and the side its light comes from. */
+.te-dial {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 116px;
+  height: 116px;
+  border-radius: 50%;
+  cursor: default;
+  outline: none;
+  touch-action: none;
+}
+.te-glass {
+  position: absolute;
+  inset: 11px;
+  border-radius: 50%;
+  background: var(--glass);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+}
+.te-dial::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.te-dial output {
+  position: relative;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+.te-knob {
+  position: absolute;
+  inset: 0;
+  transform: rotate(var(--angle));
+}
+.te-knob::before {
+  content: "";
+  position: absolute;
+  top: -4px;
+  left: calc(50% - 9px);
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 0.5px rgba(0, 0, 0, 0.12);
+}
+.te-dial:focus-visible .te-knob::before {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.te-colours,
+.te-amounts {
+  display: grid;
+}
+.te-colours label,
+.te-amounts label {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  font-weight: var(--weight-medium);
+}
+.te-colours label {
+  justify-content: space-between;
+}
+.te input[type="color"] {
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  box-shadow: 0 0 0 0.5px var(--border-strong);
+  overflow: hidden;
+  cursor: default;
+}
+.te input[type="color"]::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.te input[type="color"]::-webkit-color-swatch {
+  border: 0;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.3);
+}
+.te input[type="color"]:hover {
+  box-shadow: 0 0 0 2px var(--border-strong);
+}
+.te input[type="color"]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.te-amounts {
+  grid-column: 1 / -1;
+}
+.te-amounts label {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr) 24px;
+  gap: var(--space-2);
+}
+.te-amounts .range {
+  width: 100%;
+}
+.te-amounts output {
+  width: 24px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--weight-regular);
+  text-align: right;
+}
+
+.te-acts {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: 0 calc(-1 * var(--space-2));
+}
+.te-said {
+  align-self: center;
+  color: var(--text-dim);
+}
+.te-acts button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-15);
+  height: var(--h-lg);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-dim);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  cursor: default;
+}
+.te-acts button:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.te-acts .te-drop.sure {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+.te-acts svg.icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* Settings: room for all of it side by side. */
+@media (min-width: 720px) {
+  .pal-make .te {
+    grid-template-columns: 116px minmax(0, 180px) minmax(0, 1fr);
+    column-gap: var(--space-8);
+  }
+  .pal-make .te-amounts {
+    grid-column: auto;
+  }
+}

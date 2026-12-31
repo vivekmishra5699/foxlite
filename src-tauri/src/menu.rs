@@ -4,7 +4,8 @@
 //! shortcuts keep working while you're on a web page.
 //!
 //! The ☰ toolbar button pops `build_popup` as a native context menu — no extra
-//! webview or process, and it dispatches through the same `handle`.
+//! webview or process, and it dispatches through the same `handle`. On Windows
+//! the chrome draws the same menu as a panel (`rows`, src/app_menu.js).
 
 use tauri::menu::{
     CheckMenuItem, CheckMenuItemBuilder, Menu, MenuBuilder, MenuItem, MenuItemBuilder,
@@ -486,8 +487,8 @@ pub const POPUP_WIDTH: f64 = 232.0;
 
 /// The ☰ dropdown, as a native popup menu. No accelerator hints here (they
 /// would widen it); the same items in the menu bar show the shortcuts.
-/// Windows has no menu bar: there it is the whole menu, shortcuts and all
-/// (`build_whole_popup`).
+/// Windows has no menu bar: there it is the whole menu (`build_whole_popup`),
+/// and the chrome shows it as a panel of its own (`rows`).
 pub fn build_popup(
     app: &AppHandle,
     overflow: &[crate::toolbar::Overflow],
@@ -518,11 +519,15 @@ pub fn build_popup(
         b = b.item(&PredefinedMenuItem::separator(app)?);
     }
     // Layout ▸ the four layouts and their toggles.
-    let layouts =
-        add_layout_items(app, SubmenuBuilder::new(app, "Layout"), cfg!(windows))?.build()?;
+    let layouts = add_layout_items(
+        app,
+        SubmenuBuilder::with_id(app, "menu-layout", "Layout"),
+        cfg!(windows),
+    )?
+    .build()?;
     // Profiles ▸ switch window, manage (`profiles.rs`).
     let profiles = if crate::profiles::available() {
-        let mut p = SubmenuBuilder::new(app, "Profiles");
+        let mut p = SubmenuBuilder::with_id(app, "menu-profiles", "Profiles");
         for i in profile_items(app)? {
             p = p.item(&i);
         }
@@ -574,20 +579,21 @@ fn build_whole_popup<'a>(
     layouts: &Submenu<tauri::Wry>,
     profiles: Option<&Submenu<tauri::Wry>>,
 ) -> tauri::Result<Menu<tauri::Wry>> {
-    let zoom = SubmenuBuilder::new(app, "Zoom")
+    let zoom = SubmenuBuilder::with_id(app, "menu-zoom", "Zoom")
         .item(&bar_item(app, "zoom-in", "Zoom In")?)
         .item(&bar_item(app, "zoom-out", "Zoom Out")?)
         .item(&bar_item(app, "zoom-reset", "Actual Size")?)
         .build()?;
-    let bookmarks = SubmenuBuilder::new(app, "Bookmarks")
+    let bookmarks = SubmenuBuilder::with_id(app, "menu-bookmarks", "Bookmarks")
         .item(&bar_item(app, "bookmark", "Bookmark This Page")?)
         .item(&bar_item(app, "toggle-bookmarks", "Toggle Bookmarks Bar")?)
+        .item(&item(app, "manage-bookmarks", "Manage Bookmarks…", "")?)
         .build()?;
-    let history = SubmenuBuilder::new(app, "History")
+    let history = SubmenuBuilder::with_id(app, "menu-history", "History")
         .item(&bar_item(app, "show-history", "Show All History")?)
         .item(&bar_item(app, "reopen-tab", "Reopen Closed Tab")?);
     let history = crate::reopen::add_closed(app, history)?.build()?;
-    let split = SubmenuBuilder::new(app, "Split View")
+    let split = SubmenuBuilder::with_id(app, "menu-split", "Split View")
         .item(&bar_item(app, "toggle-split", "Split View")?)
         .item(&bar_item(app, "swap-split", "Swap Split Sides")?)
         .item(&bar_item(app, "focus-other-pane", "Focus Other Pane")?)
@@ -599,7 +605,7 @@ fn build_whole_popup<'a>(
     let (install_text, install_enabled) = crate::webapp::install_item(app);
     let install = bar_item(app, crate::webapp::MENU_INSTALL, install_text)?;
     install.set_enabled(install_enabled)?;
-    let more = SubmenuBuilder::new(app, "More Tools")
+    let more = SubmenuBuilder::with_id(app, "menu-more", "More Tools")
         .item(&install)
         .item(&bar_item(app, "open-file", "Open File…")?)
         .item(&bar_item(app, "fill-password", "Fill Password…")?)
@@ -642,6 +648,83 @@ fn build_whole_popup<'a>(
         .item(&bar_item(app, "settings", "Settings…")?)
         .item(&item(app, "exit", "Exit Foxlite", "")?)
         .build()
+}
+
+/// One row of the ☰ panel (src/app_menu.js, which has the icons and knows
+/// the shortcuts).
+#[cfg(windows)]
+#[derive(serde::Serialize, Default, Debug, PartialEq)]
+pub struct Row {
+    /// Empty: a line between two groups.
+    id: String,
+    text: String,
+    off: bool,
+    /// What can be on or off: whether it is.
+    on: Option<bool>,
+    /// A submenu's rows.
+    rows: Vec<Row>,
+}
+
+/// The ☰ menu, told as rows.
+#[cfg(windows)]
+pub fn rows(app: &AppHandle, overflow: &[crate::toolbar::Overflow]) -> tauri::Result<Vec<Row>> {
+    use tauri::menu::MenuItemKind;
+    fn told(items: Vec<MenuItemKind<tauri::Wry>>, bar: bool) -> tauri::Result<Vec<Row>> {
+        items
+            .into_iter()
+            .map(|kind| {
+                let id = kind.id().as_ref().to_string();
+                Ok(match kind {
+                    // "Toggle…" doesn't say which way it is.
+                    MenuItemKind::MenuItem(_) if id == "toggle-bookmarks" => Row {
+                        id,
+                        text: "Show Bookmarks Bar".into(),
+                        on: Some(bar),
+                        ..Row::default()
+                    },
+                    MenuItemKind::MenuItem(i) => Row {
+                        id,
+                        text: unmarked(&i.text()?),
+                        off: !i.is_enabled()?,
+                        ..Row::default()
+                    },
+                    MenuItemKind::Check(c) => Row {
+                        id,
+                        text: unmarked(&c.text()?),
+                        off: !c.is_enabled()?,
+                        on: Some(c.is_checked()?),
+                        ..Row::default()
+                    },
+                    MenuItemKind::Submenu(s) => Row {
+                        id,
+                        text: unmarked(&s.text()?),
+                        off: !s.is_enabled()?,
+                        rows: told(s.items()?, bar)?,
+                        ..Row::default()
+                    },
+                    _ => Row::default(),
+                })
+            })
+            .collect()
+    }
+    let bar = crate::store::lock(app).settings.show_bookmarks_bar;
+    told(build_popup(app, overflow)?.items()?, bar)
+}
+
+/// A menu's text without the marks of the letters that pick its items: the
+/// other way round of `literal`.
+#[cfg(windows)]
+fn unmarked(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '&' {
+            out.push(c);
+        } else if let Some(c) = chars.next() {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// What the tab menu needs to know about the tab.
@@ -1002,7 +1085,7 @@ fn menu_title(n: &crate::bookmarks::Node) -> String {
     if t.chars().count() > 60 {
         s.push('…');
     }
-    s
+    literal(&s)
 }
 
 /// Right-click on a bookmarks-bar item.
@@ -1205,7 +1288,11 @@ pub fn handle(app: &AppHandle, id: &str) {
             crate::layout::reveal_focused(app);
             let _ = app.emit_to(tabs::focused_chrome_label(app).as_str(), "menu-action", id);
         }
-        "find" | "focus-address" | "search-tabs" | "downloads" => {
+        #[cfg(windows)]
+        "fullscreen" => crate::win::keys::full_screen(app),
+        #[cfg(windows)]
+        "manage-bookmarks" => crate::profiles::open_settings_at(app, "bookmarks"),
+        "find" | "focus-address" | "search-tabs" | "downloads" | "app-menu" => {
             // Tucked-away chrome (zen, the rail) comes out first: the
             // field (the downloads panel's button) lives in it.
             crate::layout::reveal_focused(app);

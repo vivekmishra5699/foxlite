@@ -27,7 +27,7 @@ impl Store {
         self.bookmarks.push(Bookmark {
             id,
             title: title.to_string(),
-            url: url_util::without_login(url).into_owned(),
+            url: url_util::plain(url).into_owned(),
             folder,
         });
         id
@@ -47,7 +47,7 @@ impl Store {
         match self.bookmarks.iter_mut().find(|b| b.id == id) {
             Some(b) => {
                 b.title = title.to_string();
-                b.url = url_util::without_login(url).into_owned();
+                b.url = url_util::plain(url).into_owned();
                 true
             }
             None => false,
@@ -179,6 +179,21 @@ pub fn bar_items(s: &Store) -> Vec<Node> {
             n
         })
         .collect()
+}
+
+/// What is right in `folder`, for a page of the ☰ panel.
+#[cfg(windows)]
+pub fn listed(s: &Store, folder: u64) -> Vec<Node> {
+    let mut nodes = tree(s, folder);
+    for n in &mut nodes {
+        n.children.clear();
+    }
+    nodes
+}
+
+/// Is there a bookmarks bar? Not without anything on it.
+pub fn bar_shown(s: &Store) -> bool {
+    s.settings.show_bookmarks_bar && !bar_items(s).is_empty()
 }
 
 fn changed(app: &AppHandle) {
@@ -417,6 +432,16 @@ mod tests {
         s.add_bookmark_in("Docs", "https://doc.rust-lang.org/", rust);
         s.add_bookmark_in("News", "https://news.ycombinator.com/", BAR);
         s
+    }
+
+    #[test]
+    fn an_empty_bar_takes_no_room() {
+        let mut s = Store::default();
+        assert!(s.settings.show_bookmarks_bar && !bar_shown(&s));
+        s.add_bookmark("News", "https://news.ycombinator.com/");
+        assert!(bar_shown(&s));
+        s.settings.show_bookmarks_bar = false;
+        assert!(!bar_shown(&s));
     }
 
     #[test]

@@ -1,11 +1,13 @@
 // History page. Lists visits newest-first, grouped by day, with search + clear.
+// A search also goes through the text of the pages that were read
+// (`search_pages`): those that say it come first, each with the place where.
 //
 // The backend pages the list (`get_history(offset, limit, query)`), so opening
 // this page never serialises or renders thousands of rows: the first page
 // renders immediately and more rows stream in as you scroll. Favicons come
 // from the app's own cache (what the sites themselves reported).
 
-import { applyAppearance } from "./appearance.js";
+import { followAppearance } from "./appearance.js";
 import { icon, paintIcons } from "./icons.js";
 import { invoke } from "./ipc.js";
 import { timeFormat } from "./timefmt.js";
@@ -15,6 +17,12 @@ const PAGE = 150;
 const DEL_ICON = icon("x");
 paintIcons(); // the search field's glyph
 
+/// How many pages that say it are shown at first, and with each "Show more".
+const SAID = 3;
+const SAID_MORE = 10;
+
+const foundEl = document.getElementById("found");
+const saidEl = document.getElementById("said");
 const listEl = document.getElementById("list");
 const searchEl = document.getElementById("search");
 
@@ -119,18 +127,18 @@ const stuckObserver = new IntersectionObserver(
   { rootMargin: "-1px 0px 0px 0px", threshold: [0, 1] }
 );
 
-const links = () => [...listEl.querySelectorAll(".item > a")];
+const links = () => [...foundEl.querySelectorAll(".item > a")];
 
 /// The row Tab reaches (with its remove button).
 function setStop(a) {
-  for (const el of listEl.querySelectorAll('.item > [tabindex="0"]')) el.tabIndex = -1;
+  for (const el of foundEl.querySelectorAll('.item > [tabindex="0"]')) el.tabIndex = -1;
   for (const el of a.parentElement.children) el.tabIndex = 0;
 }
-listEl.addEventListener("focusin", (e) => {
+foundEl.addEventListener("focusin", (e) => {
   const a = e.target.closest(".item")?.firstElementChild;
   if (a) setStop(a);
 });
-listEl.addEventListener("keydown", (e) => {
+foundEl.addEventListener("keydown", (e) => {
   const a = e.target.closest(".item")?.firstElementChild;
   const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
   if (!a || !step || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
@@ -155,6 +163,12 @@ function drop(item) {
   const hadFocus = item.contains(document.activeElement);
   const wasStop = item.firstElementChild.tabIndex === 0;
   item.remove();
+  if (!day) {
+    // (One of the pages that say it: the next in line takes its place.)
+    if (hadFocus) (next || searchEl).focus();
+    showSaid(query, saidEl.querySelectorAll(".item").length + 1);
+    return;
+  }
   shown -= 1;
   total -= 1;
   if (!day.querySelector(".item")) {
@@ -177,7 +191,8 @@ async function onClick(ev) {
   const del = ev.target.closest(".del");
   if (del) {
     if (ev.button !== 0) return;
-    await invoke("delete_history_entry", { url, ts: parseInt(del.dataset.ts, 10) });
+    if (item.classList.contains("page")) await invoke("forget_read_page", { url: item.dataset.url });
+    else await invoke("delete_history_entry", { url, ts: parseInt(del.dataset.ts, 10) });
     if (item.isConnected) drop(item);
     return;
   }
@@ -185,8 +200,104 @@ async function onClick(ev) {
   if (ev.metaKey || ev.button === 1) invoke("open_url_new_tab", { url });
   else invoke("navigate", { input: url });
 }
-listEl.addEventListener("click", onClick);
-listEl.addEventListener("auxclick", onClick);
+foundEl.addEventListener("click", onClick);
+foundEl.addEventListener("auxclick", onClick);
+
+// ---- what pages said ----------------------------------------------------------
+
+const whenFmt = new Intl.DateTimeFormat([], { day: "numeric", month: "short" });
+const whenYearFmt = new Intl.DateTimeFormat([], { day: "numeric", month: "short", year: "numeric" });
+
+/// When a page was read, short: "14:05", "Yesterday", "3 May", "3 May 2024".
+function when(ts) {
+  const ago = dayIndex(Date.now() / 1000) - dayIndex(ts);
+  const day = new Date(ts * 1000);
+  if (ago === 0) return timeFmt.format(day);
+  if (ago === 1) return "Yesterday";
+  return (day.getFullYear() === new Date().getFullYear() ? whenFmt : whenYearFmt).format(day);
+}
+
+/// A page that says it: like a visit, and the place in its text. It opens
+/// there.
+function pageRow(p, favicons) {
+  const li = row({ url: p.url, title: p.title, ts: p.ts }, favicons);
+  li.classList.add("page");
+  li.dataset.url = p.url;
+  const a = li.firstElementChild;
+  a.href = p.open;
+  const [fav, ...rest] = a.children;
+  a.querySelector(".time").textContent = when(p.ts);
+  const top = document.createElement("span");
+  top.className = "top";
+  top.append(...rest);
+  const quote = document.createElement("p");
+  quote.className = "quote";
+  for (const { text, hit } of p.snippet) {
+    if (!hit) quote.append(text);
+    else {
+      const m = document.createElement("mark");
+      m.textContent = text;
+      quote.append(m);
+    }
+  }
+  a.replaceChildren(fav, top, quote);
+  const del = li.querySelector(".del");
+  del.title = "Forget what this page said";
+  del.setAttribute("aria-label", `Forget what ${p.title || p.url} said`);
+  return li;
+}
+
+let saidTotal = 0;
+
+/// The best `count` pages that say `q`.
+async function showSaid(q, count = SAID) {
+  if (!q) {
+    saidTotal = 0;
+    saidEl.hidden = true;
+    saidEl.replaceChildren();
+    return;
+  }
+  const found = await invoke("search_pages", { query: q, offset: 0, limit: count }).catch(() => null);
+  if (!found || q !== query) return; // (typed on since)
+  saidTotal = found.total;
+  saidEl.hidden = !found.total;
+  if (!found.total) {
+    saidEl.replaceChildren();
+    showEmpty();
+    return;
+  }
+  const h = document.createElement("h2");
+  h.textContent = "What pages said";
+  const n = document.createElement("span");
+  n.textContent = found.total === 1 ? "1 page" : `${found.total} pages`;
+  h.append(n);
+  const ul = document.createElement("ul");
+  ul.setAttribute("role", "list");
+  ul.append(...found.hits.map((p) => pageRow(p, found.favicons)));
+  const parts = [h, ul];
+  if (found.total > found.hits.length && count < 50) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.id = "more-said";
+    more.textContent = "Show more";
+    more.addEventListener("click", async () => {
+      const at = found.hits.length;
+      await showSaid(q, count + SAID_MORE);
+      saidEl.querySelectorAll(".item > a")[at]?.focus();
+    });
+    parts.push(more);
+  }
+  saidEl.replaceChildren(...parts);
+  showEmpty();
+  const first = links()[0];
+  if (first && !foundEl.querySelector('.item > [tabindex="0"]')) setStop(first);
+}
+
+/// "Nothing found" is only true if no page says it either.
+function showEmpty() {
+  const none = listEl.querySelector(".empty");
+  if (none) none.hidden = saidTotal > 0;
+}
 
 /// The page without visits: nothing kept yet, or nothing that matches.
 function emptyEl(q) {
@@ -197,7 +308,7 @@ function emptyEl(q) {
   h.textContent = q ? `Nothing found for “${q.length > 60 ? `${q.slice(0, 60)}…` : q}”` : "No history yet";
   const p = document.createElement("p");
   p.textContent = q
-    ? "Try fewer words, or part of the site's address."
+    ? "Try fewer words, or others the page may have used."
     : "Pages you visit show up here. Private tabs leave nothing behind.";
   el.append(h, p);
   if (q) {
@@ -246,6 +357,7 @@ async function loadMore() {
   if (sentinel) sentinel.remove();
   if (shown === 0) frag.appendChild(emptyEl(q));
   listEl.appendChild(frag);
+  showEmpty();
   if (first && shown) setStop(links()[0]);
   if (shown < total) {
     // Sentinel just below the last row: scrolling to it loads the next page.
@@ -268,6 +380,7 @@ function reset(q = "") {
   stuckObserver.disconnect();
   listEl.replaceChildren();
   loadMore();
+  showSaid(q);
 }
 
 searchEl.addEventListener("input", debounce((e) => reset(e.target.value.trim()), 120));
@@ -287,5 +400,5 @@ rangeEl.addEventListener("change", async () => {
   reset(query);
 });
 
-invoke("get_settings").then(applyAppearance);
+followAppearance();
 reset();

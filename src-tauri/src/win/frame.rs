@@ -12,6 +12,8 @@
 //! corners, so the piece between those and ours is painted here (`Shade`):
 //! without it a bright desktop shines through as a white sliver.
 //!
+//! What is painted inside of that is the business of `sheet`.
+//!
 //! tao still takes the window for one with a title bar, and adds one to every
 //! size it is asked for: `set_inner_size` is for that. Main thread.
 
@@ -43,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::pane::{self, Font, Pane};
 use super::scale_of;
+use super::sheet::Sheet;
 use crate::layout::WINDOW_BUTTONS;
 
 /// How much of the top edge resizes the window (logical pixels). The chrome
@@ -260,15 +263,31 @@ pub fn buttons_at(window: HWND) -> Option<RECT> {
     pane::frame_in_parent(f.buttons.as_ref()?.hwnd()).map(|(_, r)| r)
 }
 
-/// The theme changed.
+/// The look changed: dark or light, or the colour theme.
 pub fn repaint() {
-    super::tools::repaint();
-    let all: Vec<_> = FRAMES.with(|f| f.borrow().iter().map(|(w, f)| (*w, f.clone())).collect());
-    for (window, f) in all {
-        if let Some(b) = &f.buttons {
+    let all: Vec<isize> = FRAMES.with(|f| f.borrow().keys().copied().collect());
+    for window in all.into_iter().map(|w| HWND(w as *mut _)) {
+        paint_window(window, None);
+        if let Some(b) = frame(window).as_ref().and_then(|f| f.buttons.as_ref()) {
             b.redraw();
         }
-        paint_window(HWND(window as *mut _));
+    }
+    super::corners::repaint();
+    super::tools::repaint();
+}
+
+/// A setting changed that says what windows look like (or Windows' contrast
+/// theme).
+pub fn dress(app: &tauri::AppHandle) {
+    if super::sheet::choose(app) {
+        super::post(repaint);
+    }
+}
+
+/// …or somebody is making a theme (`custom_theme::try_theme`).
+pub fn try_on(theme: &crate::custom_theme::CustomTheme) {
+    if super::sheet::try_on(theme) {
+        super::post(repaint);
     }
 }
 
@@ -303,9 +322,6 @@ fn place(window: HWND) {
     if !(there && pane::floats(b.hwnd()) && b.visible()) {
         b.show(want, None);
         b.redraw();
-    }
-    if !there {
-        shape_buttons(window, &f, radius(window, &f));
     }
 }
 
@@ -353,9 +369,11 @@ fn shape(window: HWND) {
     if before.map_or(0, |b| b.0).min(1) != r.min(1) {
         see_through(window, r > 0);
     }
-    paint_window(window);
+    paint_window(window, None);
     if before.is_none_or(|b| b.0 != r) {
-        shape_buttons(window, &f, r);
+        if let Some(b) = &f.buttons {
+            b.redraw();
+        }
     }
 }
 
@@ -381,6 +399,7 @@ fn see_through(window: HWND, on: bool) {
         let line = if on { NONE } else { USUAL };
         let line = std::ptr::from_ref(&line).cast();
         let _ = DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, line, 4);
+        // (`Sheet` has one of its own.)
         // Where that line was at the top, Windows paints the window's colour
         // up to its own corners, unless the frame reaches in there.
         let edge = MARGINS {
@@ -449,58 +468,68 @@ fn corners_of(inside: RECT, r: i32) -> [(i32, i32); 4] {
     [(0, 0), (right, 0), (0, low), (right, low)]
 }
 
-/// The close button leaves the corner out, up to the last pixel that is
-/// whole: the soft edge is the chrome's below it.
-fn shape_buttons(window: HWND, f: &Frame, r: i32) {
-    let Some(b) = &f.buttons else { return };
-    let size = pane::client(b.hwnd());
-    let there = pane::frame_in_parent(b.hwnd());
-    let at_corner = there.is_some_and(|(_, at)| at.right == pane::client(window).right);
-    unsafe {
-        if r == 0 || size.right == 0 || !at_corner {
-            SetWindowRgn(b.hwnd(), None, true);
-            return;
-        }
-        let all = CreateRectRgn(0, r, size.right, size.bottom.max(r));
-        for y in 0..r {
-            let whole = (0..r).find(|x| part_inside(*x, y, r) >= 1.0).unwrap_or(r);
-            let one = CreateRectRgn(0, y, size.right - whole, y + 1);
-            CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
-            let _ = DeleteObject(one.into());
-        }
-        b.shape(all);
-    }
+/// How much of each pixel in the top left corner is inside an arc of `r`
+/// pixels, row by row. (Worked out once: a window that is being sized needs
+/// them each time.)
+fn arc(r: i32) -> Rc<Vec<f64>> {
+    arc_in(r, 0)
 }
 
-/// How much of a pixel is inside an arc of `r` pixels, in the top left
-/// corner.
-fn part_inside(x: i32, y: i32, r: i32) -> f64 {
+/// …of an arc that is `line` pixels further in.
+fn arc_in(r: i32, line: i32) -> Rc<Vec<f64>> {
+    type Arcs = HashMap<(i32, i32), Rc<Vec<f64>>>;
+    thread_local! {
+        static ARCS: RefCell<Arcs> = RefCell::new(HashMap::new());
+    }
+    ARCS.with(|a| {
+        let mut all = a.borrow_mut();
+        let part = |i| part_inside(i % r, i / r, r, r - line);
+        let new = || Rc::new((0..r * r).map(part).collect());
+        all.entry((r, line)).or_insert_with(new).clone()
+    })
+}
+
+fn part_inside(x: i32, y: i32, r: i32, arc: i32) -> f64 {
     const PARTS: i32 = 8;
     let at = |v: i32, n: i32| f64::from(r - v) - (f64::from(n) + 0.5) / f64::from(PARTS);
-    let all = (0..PARTS * PARTS).filter(|i| at(x, i % PARTS).hypot(at(y, i / PARTS)) <= r.into());
+    let all = (0..PARTS * PARTS).filter(|i| at(x, i % PARTS).hypot(at(y, i / PARTS)) <= arc.into());
     all.count() as f64 / f64::from(PARTS * PARTS)
 }
 
-/// Paint the window itself, which is seen where no web view is: in its
-/// colour, and nothing outside the arcs but the shadow. (Also below the web
-/// views: one that shows nothing yet must not be a hole.)
-fn paint_window(window: HWND) {
-    let Some(f) = frame(window) else { return };
+/// The window as it is to look now.
+pub(super) fn sheet(window: HWND) -> Sheet {
     let inside = pane::client(window);
+    let size = (inside.right, inside.bottom);
+    Sheet::new(size, scale_of(window), is_dark())
+}
+
+/// How wide the line at its edge is, in physical pixels.
+fn edge(window: HWND) -> i32 {
+    (scale_of(window) + 0.25).floor().max(1.0) as i32
+}
+
+/// Paint the window itself (`only`: no more than that of it), which is seen
+/// where no web view is and through Foxlite's own pages; and nothing outside
+/// the arcs but the shadow. Also what is below the web views: one that shows
+/// nothing yet must not be a hole.
+fn paint_window(window: HWND, only: Option<RECT>) {
+    let Some(f) = frame(window) else { return };
     let r = f.cut.get().map_or(0, |c| c.0);
-    let c = crate::tabs::frame_color(is_dark());
+    let inside = pane::client(window);
+    // (One that fills the screen has no edge.)
+    let line = if r > 0 { edge(window) } else { 0 };
     unsafe {
         let to = GetDCEx(Some(window), None, DCX_CACHE);
         for (x, y) in corners_of(inside, r).into_iter().filter(|_| r > 0) {
             ExcludeClipRect(to, x, y, x + r, y + r);
         }
-        pane::cover(to, inside, pane::rgb(c.0, c.1, c.2));
+        sheet(window).paint(to, only.unwrap_or(inside), line);
         ReleaseDC(Some(window), to);
     }
     paint_corners(window, &f);
 }
 
-fn is_dark() -> bool {
+pub(super) fn is_dark() -> bool {
     super::app().is_none_or(crate::windows::look_dark)
 }
 
@@ -508,27 +537,41 @@ fn paint_corners(window: HWND, f: &Frame) {
     let r = f.cut.get().map_or(0, |c| c.0);
     if r > 0 {
         let dark = is_dark();
-        let c = crate::tabs::frame_color(dark);
-        let c = (c.0, c.1, c.2);
+        let (sheet, inside) = (sheet(window), pane::client(window));
+        let (all, within) = (arc(r), arc_in(r, edge(window)));
         let shadow = has_shadow();
         // Windows' shadow begins at its arc, inside the line round the window.
         // That line is outside but for the top one.
         let line = top_line(window);
         let theirs = (WINDOWS_ROUND * scale_of(window)).round() as i32 - line;
+        let their_arc = arc(theirs);
         let to = unsafe { GetDCEx(Some(window), None, DCX_CACHE) };
-        for (i, (x, y)) in (0..).zip(corners_of(pane::client(window), r)) {
+        for (i, (left, top)) in (0..).zip(corners_of(inside, r)) {
             let low = i >= 2;
             let shade = Shade::of(dark, f.active.get(), low);
-            pane::blit(to, x, y, r, r, |x, y| {
+            pane::blit(to, left, top, r, r, |x, y| {
+                let (at_x, at_y) = (left + x, top + y);
                 let x = if i % 2 == 1 { r - 1 - x } else { x };
                 let y = if low { r - 1 - y } else { y };
                 let shadow = match if low { y } else { y - line } {
                     _ if !shadow => 0.0,
                     ..0 => 0.0,
-                    y if x < theirs && y < theirs => part_inside(x, y, theirs),
+                    y if x < theirs && y < theirs => their_arc[(y * theirs + x) as usize],
                     _ => 1.0,
                 };
-                corner_pixel(part_inside(x, y, r), c, shadow * shade.at(x, y, r))
+                let i = (y * r + x) as usize;
+                let part = all[i];
+                if part == 0.0 {
+                    return corner_pixel(0.0, (0, 0, 0), shadow * shade.at(x, y, r));
+                }
+                // The line goes round the bend, as bright as the straight
+                // ones it comes from.
+                let up = match f64::from(x - y) / f64::from(r) {
+                    _ if low => 0.0,
+                    way => (way + 1.0) / 2.0,
+                };
+                let c = sheet.edge_at(at_x, at_y, up, 1.0 - within[i] / part);
+                corner_pixel(part, c, shadow * shade.at(x, y, r))
             });
         }
         unsafe { ReleaseDC(Some(window), to) };
@@ -601,13 +644,23 @@ unsafe extern "system" fn on_message(
             done
         }
         WM_ERASEBKGND => {
-            paint_window(window);
+            // (No more than what Windows asks for: often a gap that a pane has
+            // left.)
+            let mut only = RECT::default();
+            if GetClipBox(HDC(wparam.0 as *mut _), &mut only) != NULLREGION {
+                paint_window(window, Some(only));
+            }
             LRESULT(1)
         }
         // First of all: what is new of the window is a hole until then.
         WM_WINDOWPOSCHANGED => {
             shape(window);
             as_usual()
+        }
+        WM_SETTINGCHANGE => {
+            let done = as_usual();
+            super::later(|| super::app().into_iter().for_each(dress));
+            done
         }
         // (Dragged to the edge of the screen, or away from it.)
         WM_EXITSIZEMOVE => {
@@ -821,11 +874,11 @@ fn new_buttons(window: HWND) -> Option<Pane> {
                 done
             }
             WM_NCRBUTTONDOWN | WM_NCRBUTTONDBLCLK | WM_NCRBUTTONUP => done,
-            WM_PAINT => pane::paint(hwnd, |dc, r| draw(dc, r, window, &mouse)),
+            pane::DRAW => pane::sheer(hwnd, |to| draw(to, window, &mouse)),
             _ => None,
         }
     };
-    Pane::new(window, "", WINDOW_EX_STYLE(0), on)
+    Pane::sheer(window, "", on)
 }
 
 /// Ask for `WM_NCMOUSELEAVE`.
@@ -839,45 +892,54 @@ fn watch_leave(hwnd: HWND) {
     let _ = unsafe { TrackMouseEvent(&mut ask) };
 }
 
-fn draw(dc: HDC, r: RECT, window: HWND, mouse: &Mouse) {
-    let dark = is_dark();
-    let c = crate::tabs::frame_color(dark);
-    let back = pane::rgb(c.0, c.1, c.2);
-    let ink = if dark {
-        pane::rgb(255, 255, 255)
+fn draw(to: &mut pane::Sheer, window: HWND, mouse: &Mouse) {
+    let Some(f) = frame(window) else { return };
+    let white = pane::rgb(255, 255, 255);
+    let ink = if is_dark() {
+        white
     } else {
         pane::rgb(24, 22, 30)
     };
     let active = unsafe { GetForegroundWindow() } == window;
     let big = maximised(window);
     let font = Font::new(SYMBOL * scale_of(window), FW_NORMAL, pane::SYMBOLS);
-    pane::fill(dc, r, back);
+    let (w, h) = (to.w, to.h);
     for (n, b) in (0..).zip(Button::ALL) {
         let at = RECT {
-            left: r.right * n / 3,
-            right: r.right * (n + 1) / 3,
-            ..r
+            left: w * n / 3,
+            top: 0,
+            right: w * (n + 1) / 3,
+            bottom: h,
         };
         let over = mouse.over.get() == Some(b);
         let down = over && mouse.down.get() == Some(b);
-        // As Windows has them.
+        // As Windows has them: what is under the symbol, and how strong both
+        // are.
         let (under, on) = match b {
             Button::Close if over => {
-                let red = pane::rgb(196, 43, 28);
-                let part = if down { 0.12 } else { 0.0 };
-                (pane::mix(red, back, part), pane::rgb(255, 255, 255))
+                let part = if down { 0.88 } else { 1.0 };
+                (Some((pane::rgb(196, 43, 28), part)), (white, 1.0))
             }
-            _ if down => (pane::mix(back, ink, 0.06), pane::mix(back, ink, 0.75)),
-            _ if over => (pane::mix(back, ink, 0.1), ink),
-            _ if active => (back, pane::mix(back, ink, 0.88)),
-            _ => (back, pane::mix(back, ink, 0.45)),
+            _ if down => (Some((ink, 0.06)), (ink, 0.75)),
+            _ if over => (Some((ink, 0.1)), (ink, 1.0)),
+            _ if active => (None, (ink, 0.88)),
+            _ => (None, (ink, 0.45)),
         };
-        if under != back {
-            pane::fill(dc, at, under);
+        if let Some((colour, part)) = under {
+            to.lay(at, colour, |_, _| part);
         }
-        let how = DT_SINGLELINE | DT_CENTER | DT_VCENTER;
-        pane::write(dc, &font, on, b.symbol(big), at, how);
+        to.write(at, &font, on.0, on.1, b.symbol(big));
     }
+    // (They end where the window does: top right. Its corner is left out.)
+    let r = f.cut.get().map_or(0, |c| c.0);
+    let (all, corner) = (arc(r), (w - r, 0));
+    let at = RECT {
+        left: corner.0,
+        top: 0,
+        right: w,
+        bottom: r,
+    };
+    to.keep(at, |x, y| all[(y * r + w - 1 - x) as usize]);
 }
 
 #[cfg(test)]

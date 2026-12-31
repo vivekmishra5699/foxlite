@@ -20,7 +20,7 @@
   max-height: 400px;
   overflow: hidden;
   border-radius: var(--radius-lg);
-  background: var(--bg-elev);
+  background: var(--panel);
   color: var(--text);
   box-shadow: var(--shadow);
   text-shadow: none;
@@ -106,6 +106,17 @@ body.vertical .suggest {
   font-size: var(--text-sm);
   font-feature-settings: var(--features-url);
   color: var(--text-dim);
+}
+/* A page that says it: its title, then the words round the place. */
+.sg-said .sg-title {
+  flex-shrink: 0;
+  max-width: 42%;
+}
+.sg-said .sg-url {
+  font-feature-settings: normal;
+}
+.sg-said .sg-url b {
+  color: var(--text);
 }
 .sg-url[hidden] {
   display: block;

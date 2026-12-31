@@ -363,6 +363,9 @@ pub struct Geometry {
     /// Windows: how high they are (0: not shown).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub title_row: f64,
+    /// Windows: the bar they are in floats over the page.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub floats: bool,
     /// The chrome is tucked away (zen's edge strip, the sidebar's rail) and
     /// not revealed.
     pub tucked: bool,
@@ -485,6 +488,7 @@ pub fn geometry(prefs: Prefs, win: &WinState, w: f64, h: f64) -> Geometry {
             !tucked || revealed || win.fullscreen
         },
         title_row,
+        floats: revealed && !prefs.vertical(),
         tucked: tucked && !revealed,
     }
 }
@@ -606,6 +610,24 @@ pub fn put(view: &tauri::Webview, pos: LogicalPosition<f64>, size: LogicalSize<f
     let _ = view.set_size(size);
 }
 
+/// Has `view` to stay out of the window for now (`win::handover`)?
+#[cfg(windows)]
+pub fn waits_aside(
+    view: &tauri::Webview,
+    pos: LogicalPosition<f64>,
+    size: LogicalSize<f64>,
+) -> bool {
+    let place = Rect::new(pos.x, pos.y, size.width, size.height);
+    let place = crate::win::corners::pixels(place, scale_of(view));
+    crate::win::handover::waits_aside(view.label(), place)
+}
+
+/// Beside the window, for a page of this size that nobody is to see yet.
+#[cfg(windows)]
+pub fn aside(pos: LogicalPosition<f64>, size: LogicalSize<f64>) -> LogicalPosition<f64> {
+    LogicalPosition::new(-size.width - 100.0, pos.y)
+}
+
 /// `r` in the window's pixels.
 #[cfg(windows)]
 pub fn on_screen(r: Rect, scale: f64) -> tauri::Rect {
@@ -624,6 +646,11 @@ fn place_visible(
     pos: LogicalPosition<f64>,
     size: LogicalSize<f64>,
 ) {
+    #[cfg(windows)]
+    let pos = match waits_aside(view, pos, size) {
+        true => aside(pos, size),
+        false => pos,
+    };
     let binding = applied(app);
     let mut cache = binding.lock().unwrap_or_else(|e| e.into_inner());
     let prev = cache.0.get(view.label()).copied();
@@ -801,6 +828,8 @@ fn apply_win(app: &AppHandle, state: &BrowserState, win: &WinState) {
     let kept: Vec<String> = Vec::new();
     for (id, frame) in &panes.tabs {
         if let Some(view) = app.get_webview(&state::label_for(*id)) {
+            #[cfg(windows)]
+            crate::win::corners::round_page(&view, *frame, !win.app_mode);
             place_visible(app, &view, frame.pos(), frame.size());
         }
     }
@@ -832,13 +861,13 @@ fn apply_win(app: &AppHandle, state: &BrowserState, win: &WinState) {
         #[cfg(windows)]
         {
             crate::win::tools::sync(&chrome, &tools, &kept);
-            let pages = panes.tabs.iter().map(|(_, r)| {
+            let pages = panes.tabs.iter().map(|(id, r)| {
                 let ring = panes.ring.is_some_and(|x| x.x < r.x && r.x < x.x + GAP);
-                (*r, ring)
+                (Some(state::label_for(*id)), *r, ring)
             });
-            let pages = pages.chain(tools.iter().map(|(_, t)| (t.tools, false)));
-            let pages = pages.filter(|_| !win.app_mode).collect::<Vec<_>>();
-            crate::win::corners::sync(&chrome, &win.label, &pages);
+            let pages = pages.chain(tools.iter().map(|(_, t)| (None, t.tools, false)));
+            let pages = pages.filter(|_| !win.app_mode).collect();
+            crate::win::corners::sync(&chrome, &win.label, pages);
         }
     }
 }
@@ -856,6 +885,7 @@ fn apply_full_screen(app: &AppHandle, win: &WinState, w: f64, h: f64) -> bool {
     let Some(view) = app.get_webview(&full) else {
         return false;
     };
+    crate::win::corners::round_page(&view, whole, false);
     place_visible(app, &view, whole.pos(), whole.size());
     native::bring_to_front(&view);
     if let Some(hwnd) = app.get_window(&win.label).and_then(|w| w.hwnd().ok()) {
@@ -870,7 +900,7 @@ fn apply_full_screen(app: &AppHandle, win: &WinState, w: f64, h: f64) -> bool {
     if let Some(chrome) = app.get_webview(&win.chrome) {
         crate::native_split::sync(&chrome, &win.label, None, None);
         crate::win::tools::sync(&chrome, &[], &[]);
-        crate::win::corners::sync(&chrome, &win.label, &[]);
+        crate::win::corners::sync(&chrome, &win.label, Vec::new());
     }
     true
 }
@@ -966,6 +996,23 @@ pub fn set_reveal(app: &AppHandle, chrome: &str, on: bool) {
         relayout(app);
         emit_window_state(app, chrome);
     }
+}
+
+/// The chrome of this window starts afresh: what it had open over the page
+/// is gone.
+#[cfg(windows)]
+pub fn nothing_open(app: &AppHandle, chrome: &str) {
+    {
+        let mut state = state::lock(app);
+        let Some(w) = state.windows.iter_mut().find(|w| w.chrome == chrome) else {
+            return;
+        };
+        w.switcher = None;
+        w.dropdown_overlay = None;
+        w.reveal = false;
+        w.toast = None;
+    }
+    relayout(app);
 }
 
 /// ⌘L / ⌘F / ⇧⌘A / ⌘T while the chrome is tucked away: reveal the focused

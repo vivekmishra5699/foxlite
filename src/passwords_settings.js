@@ -127,7 +127,7 @@ export function initPasswordsSettings({ get, save, toast }) {
   async function copy(l) {
     try {
       await invoke("passwords_copy", { id: l.id });
-      toast("Copied — cleared from the clipboard in 90 seconds");
+      toast("Copied. It is cleared from the clipboard in 90 seconds");
     } catch (e) {
       failed(e);
     }
@@ -367,7 +367,7 @@ export function initPasswordsSettings({ get, save, toast }) {
     if (r.updated) parts.push(`${r.updated} updated`);
     if (r.skipped) parts.push(`${r.skipped} skipped (no web address or password)`);
     const kept = r.updated ? " Edit brings a replaced password back." : "";
-    note.textContent = `Imported from ${r.file}: ${parts.join(", ")}.${kept} That file holds your passwords in plain text — delete it now, and empty the Trash.`;
+    note.textContent = `Imported from ${r.file}: ${parts.join(", ")}.${kept} That file holds your passwords in plain text. Delete it now, and empty the Trash.`;
     note.hidden = false;
   });
 

@@ -1,7 +1,7 @@
 # For AI agents and developers
 
-Foxlite can be driven by AI coding agents — so they can research the web in
-a real browser, or check and debug the web app you are building — and by
+Foxlite can be driven by AI coding agents, so they can research the web in
+a real browser, or check and debug the web app you are building, and by
 your own scripts. It is **off by default**: turn it on in Settings ▸ Agents
 & automation ▸ *Allow agents and scripts to control Foxlite*. Off, nothing
 listens and nothing is added to any page.
@@ -32,7 +32,7 @@ revision 2026-07-28 (stateless, `server/discover`) and, through
 When the agent first needs Foxlite and it isn't open, it starts in the
 background, hidden and without taking focus. The first time a program
 connects, Foxlite asks you (Allow / Always Allow / Don't Allow), naming the
-program from the system — never from what it says about itself:
+program from the system, never from what it says about itself:
 
 - Who connected comes from the kernel (the socket peer's audit token, so a
   process that execs something else after connecting no longer matches) and
@@ -41,8 +41,8 @@ program from the system — never from what it says about itself:
   (e.g. the Developer ID certificate's name); anything else by its file name
   and full path, shown as a path.
 - *Always Allow* is remembered by signing identity (team + signing
-  identifier), or for unsigned code by its code hash and path — this exact
-  build — and checked again on every connection. Earlier builds' saved
+  identifier), or for unsigned code by its code hash and path (this exact
+  build), and checked again on every connection. Earlier builds' saved
   entries (bare paths) are dropped.
 - When a shell or an interpreter ran `foxlite` (`foxlite ctl` in Terminal, an
   npm-installed agent under `node`), Foxlite can't tell which program asked:
@@ -54,7 +54,7 @@ program from the system — never from what it says about itself:
   each refusal in a row, up to 10 min), and never more than four prompts a
   minute.
 
-What the prompt is: informed consent — a program you didn't mean to let in
+What the prompt is: informed consent. A program you didn't mean to let in
 isn't let in silently. What it is not: a wall against malware already
 running as you, which could edit Foxlite's settings file (or anything else of
 yours) directly.
@@ -84,7 +84,7 @@ switched off or not allowed, 4 timed out.
 | `tabs` · `close` | Your tabs; close one or `all` |
 | `navigate` · `back` · `forward` · `reload` | Go somewhere, waiting for the load |
 | `wait` | For the load, some text, a selector (or its going), a URL, the page settling |
-| `read` | The page as Markdown — main content, headings, lists, tables, code, links, alt text, title / byline / date; paged with `max_chars` + `offset`; `selector`; `mode` text or html |
+| `read` | The page as Markdown: main content, headings, lists, tables, code, links, alt text, title / byline / date; paged with `max_chars` + `offset`; `selector`; `mode` text or html |
 | `links` | Links as text + absolute URL, filterable |
 | `find` | Text or regex matches with context and the heading above |
 | `search` | Your search engine's results as title / URL / snippet |
@@ -100,11 +100,11 @@ switched off or not allowed, 4 timed out.
 
 **What agents can and can't do.** Their tabs open in the background (your
 tab and keyboard focus never change), grouped under the agent's name with a
-robot badge, in a temporary session of their own — no access to your
+robot badge, in a temporary session of their own, with no access to your
 cookies or logins unless you turn on *Use my signed-in session* (turning it
 off again closes the agent tabs that had it; the agent is told). They see
 only the tabs they opened; with *Let agents read the tab I'm looking at* on,
-they may also read (never change) the page in front of you — without any
+they may also read (never change) the page in front of you, without any
 form-field values, and never with a CSS selector or a regular expression
 (plain-text `find`, or `snapshot` and its refs); turning it off stops it at
 once, mid-call included. In pictures of it, filled fields and frames are
@@ -118,8 +118,8 @@ or opens another app.
 Agent tabs load web pages only: `http`/`https` and `about:blank` in the main
 frame (frames may also hold `about:srcdoc`, `data:` and web-origin `blob:`
 documents). Foxlite's own pages (`tauri:`), `file:`, other apps' schemes are
-refused in every frame — whether a link, a script, a form, a meta refresh, a
-server redirect or history asked — and a refused main-frame navigation is
+refused in every frame, whether a link, a script, a form, a meta refresh, a
+server redirect or history asked, and a refused main-frame navigation is
 reported to the agent as an error. Their webviews (`agent-{id}`) have no IPC
 at all. Page helpers and `evaluate` run without a user gesture (no user
 activation), except `click`; and agent tabs never get a file chooser (the
@@ -129,7 +129,7 @@ runs any script in the agent's own tabs, and a script can read every field
 there: don't type a password into an agent's tab that the agent shouldn't
 know. (Foxlite never fills in a saved login there.) Their pages go through the
 same blocking, tracking prevention and HTTPS-first as yours; `localhost` and
-your network are open to them only in their own session — with your session,
+your network are open to them only in their own session. With your session,
 every request (frames, scripts, images, fetch, WebSockets) to loopback or
 private addresses, `localhost` and local names is blocked. A public name that
 resolves to a private address (DNS rebinding) is not caught: the check is on
@@ -140,14 +140,14 @@ content (a fresh random fence per answer), page text in error messages
 included; control characters and bidi overrides are removed before anything
 leaves Foxlite. *Stop all agent activity* closes their tabs and disconnects
 them; Settings also lists who is connected and a log of what they did (tool,
-tab, address — never page content).
+tab, address, never page content).
 
 **Network capture, honestly:** WKWebView has no public request observer, and on
 Windows WebView2's is used for the same things only, so that both report alike.
 Documents (main frame and frames) are reported by the engine itself, with
 their status and MIME type, as are failed loads, local-network blocks and
-refused downloads. `fetch` and `XMLHttpRequest` — method, URL, status,
-timing, failures — are seen by small wrappers in the agent tab's page.
+refused downloads. `fetch` and `XMLHttpRequest` (method, URL, status,
+timing, failures) are seen by small wrappers in the agent tab's page.
 Other resources (scripts, styles, images…) come from the page's Resource
 Timing: URL, type, transfer size, duration, and status where the engine reports
 it. Not available: request and response headers and bodies, WebSockets'

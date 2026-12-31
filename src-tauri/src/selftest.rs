@@ -25,6 +25,8 @@ mod layouts;
 mod motion;
 /// `FOXLITE_SELFTEST=profiles`: two profiles kept apart, one deleted.
 mod profiles;
+/// `FOXLITE_SELFTEST=reading`: finding a page by what it said.
+mod reading;
 /// `FOXLITE_SELFTEST=system`: links from other apps, shortcuts, translate,
 /// update check.
 mod system;
@@ -1341,6 +1343,10 @@ fn check_dock(app: &AppHandle, what: &str, expect_inspector: bool, expect_right:
     );
 }
 
+/// The bookmark on the bar while it is looked at.
+#[cfg(not(windows))]
+const BAR_MARK: &str = "https://example.com/bar";
+
 #[cfg(not(windows))]
 const DEVTOOLS_STEPS: &[Step] = &[
     Step {
@@ -1400,6 +1406,10 @@ const DEVTOOLS_STEPS: &[Step] = &[
         at_ms: 8650,
         name: "drag the inspector's divider (to 500 px)",
         run: |app| {
+            // (There is no bookmarks bar without a bookmark, and it is
+            // toggled in a moment.)
+            crate::store::lock(app).add_bookmark("Bar", BAR_MARK);
+            crate::tabs::emit_chrome_data(app);
             if let Some(v) = active_view(app) {
                 native::inspector_frontend_eval(
                     &v,
@@ -1507,6 +1517,7 @@ const DEVTOOLS_STEPS: &[Step] = &[
             // It was flipped at 9500: flip it back (the setting is the
             // profile's, and the next mode counts on it).
             crate::commands::toggle_bookmarks_bar(app.clone());
+            crate::store::lock(app).remove_bookmark(BAR_MARK);
             crate::store::flush(app);
             crate::dbg_log!("DEVTOOLS SELFTEST FINISHED");
             app.exit(0);
@@ -2397,6 +2408,7 @@ enum Mode {
     Webapp,
     Agent,
     Motion,
+    Reading,
     /// `FOXLITE_SELFTEST_STALL`: the hang watchdog.
     Stall,
 }
@@ -2418,6 +2430,7 @@ const MODES: &[(&str, Mode)] = &[
     ("webapp", Mode::Webapp),
     ("agent", Mode::Agent),
     ("motion", Mode::Motion),
+    ("reading", Mode::Reading),
 ];
 
 /// What the environment says about a run (read once, so `vet` is pure).
@@ -2617,6 +2630,7 @@ fn needs_fresh_start(mode: Mode) -> bool {
             | Mode::Layouts
             | Mode::Agent
             | Mode::Motion
+            | Mode::Reading
     )
 }
 
@@ -2699,6 +2713,7 @@ pub fn maybe_start(app: &AppHandle) {
         Mode::System => system::STEPS,
         Mode::ColdLink => system::COLD_STEPS,
         Mode::Layouts => layouts::STEPS,
+        Mode::Reading => reading::STEPS,
         // Run 1 in the browser; run 2 as the app (FOXLITE_WEBAPP_CONFIG).
         Mode::Webapp if crate::webapp::active() => webapps::APP_STEPS,
         Mode::Webapp => webapps::STEPS,

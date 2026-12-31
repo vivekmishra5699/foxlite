@@ -16,6 +16,11 @@
 // conversion, src-tauri/src/blocklist/convert.rs. Same lists in, same bytes
 // out: change both together (the tests there compare them).
 //
+// For Windows, where Foxlite blocks by itself (src-tauri/src/win/engine.rs),
+// the filters stay as they are: `plainFilters` writes them to
+// src-tauri/blocklist/filters.jsonl.br, for src-tauri/src/blocklist/filters.rs
+// to do the same with later. (`--windows FILE`: that one for tests.)
+//
 // Rules are grouped into categories the user can toggle separately:
 //   ads         EasyList
 //   privacy     EasyPrivacy, Peter Lowe's, NoCoin (cryptominers)
@@ -48,7 +53,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 const option = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : null);
 const cacheDir = option("--cache") || join(here, "cache");
 const testOut = option("--out");
+const testWindowsOut = option("--windows");
 const outFile = join(here, "../../src-tauri/blocklist/rules.jsonl.br");
+const windowsFile = join(here, "../../src-tauri/blocklist/filters.jsonl.br");
+const ownFilters = join(here, "../../src-tauri/src/blocklist/page/own.txt");
 const CHUNK = 50_000;
 
 const args = new Set(process.argv.slice(2));
@@ -447,10 +455,98 @@ function ingest(text, src) {
   }
 }
 
+// ---- the filters as they are, for Windows -------------------------------------
+// The twin of src-tauri/src/blocklist/filters.rs: same lists in, same bytes out.
+
+/// What a line `!#if …` asks for: is it so on Windows?
+function holds(condition) {
+  const one = (c) => {
+    c = c.trim();
+    const not = c.startsWith("!");
+    return ["env_chromium", "cap_user_stylesheet", "true"].includes(not ? c.slice(1).trim() : c) !== not;
+  };
+  return condition
+    .trim()
+    .replace(/^[()]+|[()]+$/g, "")
+    .split("||")
+    .some((all) => all.split("&&").every(one));
+}
+
+function hostFilter(line) {
+  if (line.startsWith("#") || line.startsWith("!")) return null;
+  const words = line.split(/\s+/).filter(Boolean);
+  const host = (words[1] ?? words[0] ?? "").toLowerCase();
+  const good = host.includes(".") && domainOk(host) && host !== "localhost.localdomain";
+  return good ? `||${host}^$all` : null;
+}
+
+const WINDOWS_CHUNKS = [
+  ["ads", ["ads", "privacy"]],
+  ["security", ["security"]],
+  ["annoyances", ["annoyances"]],
+];
+const plain = WINDOWS_CHUNKS.map(() => []);
+const plainCounts = Object.fromEntries(CATEGORIES.map((c) => [c, { block: 0, hide: 0, rules: 0 }]));
+let plainExceptions = 0;
+
+function plainFilters(text, src) {
+  const out = plain[WINDOWS_CHUNKS.findIndex(([, of]) => of.includes(src.category))];
+  const count = plainCounts[src.category];
+  const within = [];
+  for (let line of text.split("\n")) {
+    line = line.trim();
+    if (src.format === "hosts") {
+      const filter = hostFilter(line);
+      if (filter) {
+        count.block++;
+        count.rules++;
+        out.push(filter);
+      }
+      continue;
+    }
+    if (line.startsWith("!#")) {
+      if (line.startsWith("!#if ")) within.push(holds(line.slice(5)));
+      else if (line.startsWith("!#else") && within.length) within.push(!within.pop());
+      else if (line.startsWith("!#endif")) within.pop();
+      continue;
+    }
+    const hides = line.includes("##") || line.includes("#@#") || line.includes("#?#");
+    const comment = line.startsWith("!") || line.startsWith("[") || (line.startsWith("#") && !hides);
+    if (!line || comment || !within.every(Boolean)) continue;
+    if (line.startsWith("@@")) plainExceptions++;
+    else {
+      count.rules++;
+      if (hides) count.hide++;
+      else count.block++;
+    }
+    out.push(line);
+  }
+}
+
+function windowsLists() {
+  const sum = (key) => CATEGORIES.reduce((n, c) => n + plainCounts[c][key], 0);
+  const meta = {
+    generated: new Date().toISOString().slice(0, 10),
+    rules: sum("rules"),
+    network: sum("block"),
+    hide: sum("hide"),
+    exceptions: plainExceptions,
+    categories: plainCounts,
+    chunks: WINDOWS_CHUNKS.map(([category, of]) => ({ category, rules: of.reduce((n, c) => n + plainCounts[c].rules, 0) })),
+    sources: used,
+  };
+  // (Beside them: what only lists we trust may ask for. Of those the build
+  // has none, but a few filters of our own.)
+  const own = readFileSync(ownFilters, "utf8").replaceAll("\r\n", "\n");
+  const chunks = plain.map((lines, i) => JSON.stringify([lines.map((l) => l + "\n").join(""), i === 0 ? own : ""]));
+  return [JSON.stringify(meta), ...chunks, ""].join("\n");
+}
+
 const used = [];
 for (const src of SOURCES) {
   const text = await fetchList(src);
   ingest(text, src);
+  plainFilters(text, src);
   used.push({ category: src.category, name: src.name, url: src.url, home: src.home, license: src.license });
   console.error(`✓ ${src.name}`);
 }
@@ -526,22 +622,26 @@ const meta = {
   sources: used,
 };
 let out = JSON.stringify(meta) + "\n" + chunkLines.join("\n") + "\n";
-if (testOut) {
-  writeFileSync(testOut, out);
+if (testOut || testWindowsOut) {
+  if (testOut) writeFileSync(testOut, out);
+  if (testWindowsOut) writeFileSync(testWindowsOut, windowsLists());
   process.exit(0);
 }
-const br = brotliCompressSync(Buffer.from(out), {
-  params: { [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_SIZE_HINT]: out.length },
-});
+const compressed = (text) =>
+  brotliCompressSync(Buffer.from(text), {
+    params: { [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_SIZE_HINT]: text.length },
+  });
+const br = compressed(out);
 mkdirSync(dirname(outFile), { recursive: true });
 writeFileSync(outFile, br);
+writeFileSync(windowsFile, compressed(windowsLists()));
 
 // Notices for what src/ bundles besides our own code: the interface icons and
 // brand marks (src/icons.js, src/brands.js — generated by tools/icons/build.mjs)
 // and the typeface (src/fonts/geist.woff2 — see theme.css). Kept here so this
 // script stays the one generator of THIRD-PARTY-NOTICES.md; update it when the
 // icon set, Simple Icons or the font changes.
-const ICONS_NOTICE = "## Icons\n\nThe interface icons (`src/icons.js`) are [Phosphor](https://phosphoricons.com)\nicons (regular and fill weights), copied from the `@iconify-json/ph` package\n(1.2.2, Phosphor Icons 2.1) by `tools/icons/build.mjs` and used under the MIT\nLicense below. Only the icons Foxlite uses are included; their path data is\nrounded to 0.1 unit.\n\n```text\nMIT License\n\nCopyright (c) 2023 Phosphor Icons\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n```\n\n## Brand marks\n\nThe brand marks (`src/brands.js`: search engines, browsers to import from,\ntranslation and bang targets, GitHub) come from [Simple Icons](https://simpleicons.org)\n(16.39.0), released under CC0 1.0 Universal (public-domain dedication) — except\nthe Vivaldi mark, which Simple Icons carries under CC BY 4.0\n(https://creativecommons.org/licenses/by/4.0/), © Vivaldi Technologies. Their\npath data is rounded to 0.01 unit; nothing else is changed. The marks are\ntrademarks of their respective owners; Foxlite shows each one only\nto identify the service named beside it, and implies no endorsement.\n\n## Typeface\n\nThe interface typeface (`src/fonts/geist.woff2`) is\n[Geist](https://vercel.com/font) by Vercel and basement.studio (the `geist`\npackage, 1.9.2), subset to Latin, Latin Extended and common punctuation and\narrows, and used under the SIL Open Font License 1.1 below. The subset is a\nModified Version under the OFL; the font declares no Reserved Font Name.\n\n```text\nCopyright (c) 2023 Vercel, in collaboration with basement.studio\n\nThis Font Software is licensed under the SIL Open Font License, Version 1.1.\nThis license is copied below, and is also available with a FAQ at:\nhttp://scripts.sil.org/OFL\n\n-----------------------------------------------------------\nSIL OPEN FONT LICENSE Version 1.1 - 26 February 2007\n-----------------------------------------------------------\n\nPREAMBLE\nThe goals of the Open Font License (OFL) are to stimulate worldwide\ndevelopment of collaborative font projects, to support the font creation\nefforts of academic and linguistic communities, and to provide a free and\nopen framework in which fonts may be shared and improved in partnership\nwith others.\n\nThe OFL allows the licensed fonts to be used, studied, modified and\nredistributed freely as long as they are not sold by themselves. The\nfonts, including any derivative works, can be bundled, embedded,\nredistributed and/or sold with any software provided that any reserved\nnames are not used by derivative works. The fonts and derivatives,\nhowever, cannot be released under any other type of license. The\nrequirement for fonts to remain under this license does not apply\nto any document created using the fonts or their derivatives.\n\nDEFINITIONS\n\"Font Software\" refers to the set of files released by the Copyright\nHolder(s) under this license and clearly marked as such. This may\ninclude source files, build scripts and documentation.\n\n\"Reserved Font Name\" refers to any names specified as such after the\ncopyright statement(s).\n\n\"Original Version\" refers to the collection of Font Software components as\ndistributed by the Copyright Holder(s).\n\n\"Modified Version\" refers to any derivative made by adding to, deleting,\nor substituting -- in part or in whole -- any of the components of the\nOriginal Version, by changing formats or by porting the Font Software to a\nnew environment.\n\n\"Author\" refers to any designer, engineer, programmer, technical\nwriter or other person who contributed to the Font Software.\n\nPERMISSION AND CONDITIONS\nPermission is hereby granted, free of charge, to any person obtaining\na copy of the Font Software, to use, study, copy, merge, embed, modify,\nredistribute, and sell modified and unmodified copies of the Font\nSoftware, subject to the following conditions:\n\n1) Neither the Font Software nor any of its individual components,\nin Original or Modified Versions, may be sold by itself.\n\n2) Original or Modified Versions of the Font Software may be bundled,\nredistributed and/or sold with any software, provided that each copy\ncontains the above copyright notice and this license. These can be\nincluded either as stand-alone text files, human-readable headers or\nin the appropriate machine-readable metadata fields within text or\nbinary files as long as those fields can be easily viewed by the user.\n\n3) No Modified Version of the Font Software may use the Reserved Font\nName(s) unless explicit written permission is granted by the corresponding\nCopyright Holder. This restriction only applies to the primary font name as\npresented to the users.\n\n4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font\nSoftware shall not be used to promote, endorse or advertise any\nModified Version, except to acknowledge the contribution(s) of the\nCopyright Holder(s) and the Author(s) or with their explicit written\npermission.\n\n5) The Font Software, modified or unmodified, in part or in whole,\nmust be distributed entirely under this license, and must not be\ndistributed under any other license. The requirement for fonts to\nremain under this license does not apply to any document created\nusing the Font Software.\n\nTERMINATION\nThis license becomes null and void if any of the above conditions are\nnot met.\n\nDISCLAIMER\nTHE FONT SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\nEXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF\nMERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT\nOF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE\nCOPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,\nINCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL\nDAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING\nFROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM\nOTHER DEALINGS IN THE FONT SOFTWARE.\n```\n";
+const ICONS_NOTICE = "## Icons\n\nThe interface icons (`src/icons.js`) are [Phosphor](https://phosphoricons.com)\nicons (regular and fill weights), copied from the `@iconify-json/ph` package\n(1.2.2, Phosphor Icons 2.1) by `tools/icons/build.mjs` and used under the MIT\nLicense below. Only the icons Foxlite uses are included; their path data is\nrounded to 0.1 unit.\n\n```text\nMIT License\n\nCopyright (c) 2023 Phosphor Icons\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n```\n\n## Brand marks\n\nThe brand marks (`src/brands.js`: search engines, browsers to import from,\ntranslation and bang targets, GitHub) come from [Simple Icons](https://simpleicons.org)\n(16.39.0), released under CC0 1.0 Universal (public-domain dedication), except\nthe Vivaldi mark, which Simple Icons carries under CC BY 4.0\n(https://creativecommons.org/licenses/by/4.0/), © Vivaldi Technologies. Their\npath data is rounded to 0.01 unit; nothing else is changed. The marks are\ntrademarks of their respective owners; Foxlite shows each one only\nto identify the service named beside it, and implies no endorsement.\n\n## Typeface\n\nThe interface typeface (`src/fonts/geist.woff2`) is\n[Geist](https://vercel.com/font) by Vercel and basement.studio (the `geist`\npackage, 1.9.2), subset to Latin, Latin Extended and common punctuation and\narrows, and used under the SIL Open Font License 1.1 below. The subset is a\nModified Version under the OFL; the font declares no Reserved Font Name.\n\n```text\nCopyright (c) 2023 Vercel, in collaboration with basement.studio\n\nThis Font Software is licensed under the SIL Open Font License, Version 1.1.\nThis license is copied below, and is also available with a FAQ at:\nhttp://scripts.sil.org/OFL\n\n-----------------------------------------------------------\nSIL OPEN FONT LICENSE Version 1.1 - 26 February 2007\n-----------------------------------------------------------\n\nPREAMBLE\nThe goals of the Open Font License (OFL) are to stimulate worldwide\ndevelopment of collaborative font projects, to support the font creation\nefforts of academic and linguistic communities, and to provide a free and\nopen framework in which fonts may be shared and improved in partnership\nwith others.\n\nThe OFL allows the licensed fonts to be used, studied, modified and\nredistributed freely as long as they are not sold by themselves. The\nfonts, including any derivative works, can be bundled, embedded,\nredistributed and/or sold with any software provided that any reserved\nnames are not used by derivative works. The fonts and derivatives,\nhowever, cannot be released under any other type of license. The\nrequirement for fonts to remain under this license does not apply\nto any document created using the fonts or their derivatives.\n\nDEFINITIONS\n\"Font Software\" refers to the set of files released by the Copyright\nHolder(s) under this license and clearly marked as such. This may\ninclude source files, build scripts and documentation.\n\n\"Reserved Font Name\" refers to any names specified as such after the\ncopyright statement(s).\n\n\"Original Version\" refers to the collection of Font Software components as\ndistributed by the Copyright Holder(s).\n\n\"Modified Version\" refers to any derivative made by adding to, deleting,\nor substituting -- in part or in whole -- any of the components of the\nOriginal Version, by changing formats or by porting the Font Software to a\nnew environment.\n\n\"Author\" refers to any designer, engineer, programmer, technical\nwriter or other person who contributed to the Font Software.\n\nPERMISSION AND CONDITIONS\nPermission is hereby granted, free of charge, to any person obtaining\na copy of the Font Software, to use, study, copy, merge, embed, modify,\nredistribute, and sell modified and unmodified copies of the Font\nSoftware, subject to the following conditions:\n\n1) Neither the Font Software nor any of its individual components,\nin Original or Modified Versions, may be sold by itself.\n\n2) Original or Modified Versions of the Font Software may be bundled,\nredistributed and/or sold with any software, provided that each copy\ncontains the above copyright notice and this license. These can be\nincluded either as stand-alone text files, human-readable headers or\nin the appropriate machine-readable metadata fields within text or\nbinary files as long as those fields can be easily viewed by the user.\n\n3) No Modified Version of the Font Software may use the Reserved Font\nName(s) unless explicit written permission is granted by the corresponding\nCopyright Holder. This restriction only applies to the primary font name as\npresented to the users.\n\n4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font\nSoftware shall not be used to promote, endorse or advertise any\nModified Version, except to acknowledge the contribution(s) of the\nCopyright Holder(s) and the Author(s) or with their explicit written\npermission.\n\n5) The Font Software, modified or unmodified, in part or in whole,\nmust be distributed entirely under this license, and must not be\ndistributed under any other license. The requirement for fonts to\nremain under this license does not apply to any document created\nusing the Font Software.\n\nTERMINATION\nThis license becomes null and void if any of the above conditions are\nnot met.\n\nDISCLAIMER\nTHE FONT SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\nEXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF\nMERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT\nOF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE\nCOPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,\nINCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL\nDAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING\nFROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM\nOTHER DEALINGS IN THE FONT SOFTWARE.\n```\n";
 
 // Attribution: the compiled rules stay under the source lists' licenses, so the
 // notices file is regenerated from the same `used` table that goes into meta.
@@ -559,11 +659,16 @@ const ICONS_NOTICE = "## Icons\n\nThe interface icons (`src/icons.js`) are [Phos
       "filter lists (GPLv3)**. A binary carrying these rules is not covered by the\n" +
       "arrangement above and should not be redistributed under these notices."
     : "uBlock Origin's own filter lists (GPLv3) are **not** in the shipped blocklist.\n" +
-      "`npm run blocklist:ubo` adds them for local builds only — a build made that way\n" +
-      "should not be redistributed under these notices.";
+      "`npm run blocklist:ubo` adds them for local builds only: a build made that way\n" +
+      "should not be redistributed under these notices. Foxlite for Windows downloads\n" +
+      "those lists, and the Light list of\n" +
+      "[HaGeZi's DNS blocklists](https://github.com/hagezi/dns-blocklists) (GPLv3), from\n" +
+      "their publishers onto the user's own computer, as uBlock Origin does; they are\n" +
+      "not part of what is distributed here. The scripts and stand-ins that filters\n" +
+      "name (`src-tauri/src/blocklist/page/`) are Foxlite's own.";
   writeFileSync(
     join(here, "../../THIRD-PARTY-NOTICES.md"),
-    `<!-- Generated by tools/blocklist/build.mjs — do not edit by hand. -->
+    `<!-- Generated by tools/blocklist/build.mjs: do not edit by hand. -->
 
 # Third-party notices
 
@@ -573,9 +678,9 @@ which are unaffected by Foxlite's license.
 
 ## Bundled filter lists
 
-\`src-tauri/blocklist/rules.jsonl.br\` is compiled from the filter lists below and
-embedded in the Foxlite binary as a data resource. The compiled rule set is a
-derivative work of those lists and stays subject to their licenses — the Apache
+\`src-tauri/blocklist/rules.jsonl.br\` (macOS) and \`filters.jsonl.br\` (Windows) are
+compiled from the filter lists below and embedded in the Foxlite binary as a data
+resource. The compiled rule set is a derivative work of those lists and stays subject to their licenses; the Apache
 License covers the converter (\`tools/blocklist/build.mjs\`), not the rules it
 produces.
 
@@ -604,7 +709,11 @@ licensed under the Apache License 2.0, the text of which is in
 ## Dependencies
 
 Foxlite's Rust and JavaScript dependencies are permissively licensed
-(MIT, Apache-2.0 or BSD-3-Clause). The authoritative list is
+(MIT, Apache-2.0 or BSD-3-Clause), but for a few crates under the Mozilla Public
+License 2.0, all of them used unchanged: Brave's
+[\`adblock\`](https://github.com/brave/adblock-rust) (Windows only), \`cssparser\`,
+\`selectors\`, \`dtoa-short\` and \`option-ext\`. Their source is on
+[crates.io](https://crates.io). The authoritative list is
 \`src-tauri/Cargo.lock\` and \`package-lock.json\`; run \`cargo license\` in
 \`src-tauri/\` for a current per-crate breakdown.
 

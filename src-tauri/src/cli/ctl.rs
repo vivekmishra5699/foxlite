@@ -47,7 +47,7 @@ pub enum Command {
 
 fn usage() -> String {
     let mut s = String::from(
-        "foxlite ctl — drive Foxlite from a shell (the same tools agents use over MCP).\n\n\
+        "foxlite ctl: drive Foxlite from a shell (the same tools agents use over MCP).\n\n\
          Usage: foxlite ctl [--json] <command> [arguments] [--flags]\n\n\
          Commands:\n",
     );
@@ -81,7 +81,7 @@ fn usage() -> String {
 
 fn tool_help(t: &ToolDef) -> String {
     let mut s = format!(
-        "foxlite ctl {} — {}\n\n{}\n\nParameters:\n",
+        "foxlite ctl {}: {}\n\n{}\n\nParameters:\n",
         t.name, t.title, t.description
     );
     let props = (t.props)();
@@ -429,7 +429,7 @@ pub fn main(argv: &[String]) -> i32 {
             return match connect(std::io::stderr().is_terminal()) {
                 Ok(c) => {
                     println!(
-                        "Foxlite is reachable — {}",
+                        "Foxlite is reachable: {}",
                         serde_json::to_string(&c.hello).unwrap_or_default()
                     );
                     EXIT_OK

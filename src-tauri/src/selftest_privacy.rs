@@ -221,7 +221,8 @@ fn serve() {
                         "",
                         format!(
                             "<script>window.__tp='pending';addEventListener('message',function(e){{window.__tp=e.data}})</script>\
-                             <iframe src='http://{frame_host}:{}/frame'></iframe>",
+                             <iframe src='http://{frame_host}:{}/frame'></iframe>\
+                             <iframe id=ad src='https://securepubads.g.doubleclick.net/ad.html' onload='window.__ad=1'></iframe>",
                             port()
                         ),
                     )
@@ -658,6 +659,20 @@ const PHASE1: &[Step] = &[
                     &r,
                 );
             });
+            // (The page can look into it as long as it is the empty one that
+            // came with the element: no document from elsewhere, no process.)
+            #[cfg(windows)]
+            probe_active(
+                app,
+                "[window.__ad, !!document.getElementById('ad').contentDocument].join()",
+                |r| {
+                    check(
+                        "a refused frame says it has loaded and stays the page's own",
+                        r.contains("1,true"),
+                        &r,
+                    );
+                },
+            );
         },
     },
     // ---- fingerprinting ----
@@ -994,9 +1009,9 @@ const PHASE2: &[Step] = &[
                             && r.contains("coe-history=true")
                             && r.contains("coe-downloads=true")
                             && r.contains(if cfg!(windows) {
-                                "| On — other sites"
+                                "| On. Other sites"
                             } else {
-                                "| On — WebKit"
+                                "| On. WebKit"
                             }),
                         &r,
                     );
