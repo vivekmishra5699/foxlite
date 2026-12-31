@@ -135,7 +135,7 @@ pub fn hooks() -> Option<Rc<PageHooks>> {
     HOOKS.with(|h| h.borrow().clone())
 }
 
-pub fn install_page_hooks(_chrome: &Webview, hooks: PageHooks) {
+pub fn install_page_hooks(_chrome: Option<&Webview>, hooks: PageHooks) {
     HOOKS.with(|h| {
         let mut h = h.borrow_mut();
         if h.is_none() {

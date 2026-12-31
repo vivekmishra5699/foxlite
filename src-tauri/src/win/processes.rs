@@ -33,6 +33,11 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
@@ -50,6 +55,35 @@ impl Drop for Handle {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.0) };
     }
+}
+
+/// From now on, what this process starts ends with it, however it ends: for
+/// a headless Foxlite, whose engine is its own. (Left to itself WebView2 stays
+/// for a minute after a page whose server wasn't found, and for good when
+/// Foxlite was killed at a bad moment.) Only what is started to stay
+/// (`command::start`) does.
+pub fn end_all_with_this() {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    let job = unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else {
+            return;
+        };
+        let job = Handle(job);
+        let set = SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        );
+        if set.is_err() || AssignProcessToJobObject(job.0, GetCurrentProcess()).is_err() {
+            return;
+        }
+        job
+    };
+    // (Windows closes it, with the process.)
+    std::mem::forget(job);
 }
 
 fn open(pid: i32) -> Option<Handle> {

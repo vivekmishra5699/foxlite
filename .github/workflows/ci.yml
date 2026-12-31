@@ -58,6 +58,8 @@ jobs:
           grep -q 'agents_enabled: false' src-tauri/src/store.rs || fail "agent control must be off by default"
           ! grep -rnE 'Tcp(Listener|Stream)' src-tauri/src/agent src-tauri/src/cli || fail "agent control is a Unix socket, never TCP"
           awk '/pub fn run\(\)/{r=1} r&&/cli::maybe_run\(\)/{print "ok"; exit} r&&/tauri::Builder|selftest::preflight|webapp::boot/{exit 1}' src-tauri/src/lib.rs | grep -q ok || fail "foxlite mcp / ctl must be dispatched before anything else in run()"
+          # A headless Foxlite never touches the owner's data: its own folder comes first.
+          awk '/pub fn run\(\)/{r=1} r&&/headless::begin\(\)/{print "ok"; exit} r&&/tauri::Builder|selftest::preflight|webapp::boot/{exit 1}' src-tauri/src/lib.rs | grep -q ok || fail "headless::begin must come before anything that opens the owner's data in run()"
           grep -q 'worldWithName' src-tauri/src/agent/mac.rs || fail "agent page helpers run in an isolated content world"
 
       - name: rustfmt

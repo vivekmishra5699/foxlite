@@ -6,6 +6,9 @@ your own scripts. It is **off by default**: turn it on in Settings ▸ Agents
 & automation ▸ *Allow agents and scripts to control Foxlite*. Off, nothing
 listens and nothing is added to any page.
 
+For work that has nothing to do with your own browser there is Foxlite
+[without a window](#without-a-window-headless): `foxlite headless`.
+
 **Set up** (Settings shows these lines with the real path, ready to copy;
 the path below is the default install on a Mac, and
 [windows.md](windows.md#for-ai-agents-and-scripts) has the lines for Windows):
@@ -89,6 +92,7 @@ switched off or not allowed, 4 timed out.
 | `find` | Text or regex matches with context and the heading above |
 | `search` | Your search engine's results as title / URL / snippet |
 | `screenshot` | PNG of the viewport, the full page or one element (the engine's own snapshot: works in the background, no screen recording) |
+| `pdf` | The page as a PDF with selectable text: `paper` (a4, a3, a5, letter, legal), `landscape`, `background` (on a Mac one long page) |
 | `snapshot` | Outline of landmarks, headings and interactive elements with refs (`e12`) |
 | `click` · `type` · `press` · `select` · `check` · `hover` · `scroll` | Act on a ref, CSS selector or label; reports navigation, dialogs and new tabs |
 | `dialog` | Answer an alert / confirm / prompt the page opened |
@@ -98,7 +102,69 @@ switched off or not allowed, 4 timed out.
 | `set_viewport` · `emulate` | Viewport size and device scale; user agent, `prefers-color-scheme` |
 | `page_info` | Title, URL, load state, status, security, zoom, viewport, open dialog |
 
-**What agents can and can't do.** Their tabs open in the background (your
+## Without a window (headless)
+
+`foxlite headless` starts a Foxlite of its own that never shows a window, does
+one job and is gone. It needs no switch in Settings and asks nothing, because
+there is nothing of yours in it: no tabs, logins, history or settings. It
+blocks ads and trackers as Foxlite does. Your own Foxlite may be open or not.
+
+```bash
+foxlite headless https://example.com > page.md                  # the main text, as Markdown
+foxlite headless http://localhost:3000 --screenshot home.png --full-page --dark
+foxlite headless https://example.com --pdf page.pdf --json      # address, title, HTTP status
+foxlite headless https://example.com --eval "document.links.length"
+```
+
+| Option | What it does |
+| --- | --- |
+| `--markdown` · `--text` · `--html` | The page's main text, or its HTML after its scripts ran; `--whole` for all of the text |
+| `--eval SCRIPT` | What a script in the page gives: an expression, or a function's body with `return` |
+| `--screenshot FILE` · `--full-page` | A PNG of what fits the window, or of the whole page |
+| `--pdf FILE` | The page as a PDF, on A4 |
+| `--json` | All of it in one answer, with the page's address, title and status |
+| `--size 390x844` · `--scale 3` · `--dark` · `--user-agent UA` | What kind of screen and browser the page sees (1280x800 and 1, unless you say so) |
+| `--wait-for SELECTOR` · `--wait-text TEXT` · `--delay SECONDS` | When it is ready; without these, once it has loaded and come to rest |
+| `--timeout SECONDS` | How long the page may take, 30 unless you say so, 60 at most |
+| `--no-blocking` | With ads and trackers |
+
+`-` as the file writes to stdout. What you asked for goes there or into the
+file, all else to stderr. Exit codes are those of `foxlite ctl`. In this mode a
+page's alerts and questions are dismissed at once. Only `http` and `https` pages
+load: for files, serve their folder (`python -m http.server`).
+
+**Several steps.** `foxlite headless ctl …` takes every command of `foxlite ctl`
+and keeps its tabs between them, until `foxlite headless stop` or ten minutes
+without one:
+
+```bash
+foxlite headless ctl open http://localhost:5173
+foxlite headless ctl type "hello" --selector "#search" --submit
+foxlite headless ctl screenshot -o result.png
+foxlite headless stop
+```
+
+**For an agent.** `foxlite headless mcp` is the same MCP server with a browser of
+its own, for agents that work while you do, on a server, or in CI:
+
+```bash
+claude mcp add --scope user foxlite-headless -- /Applications/Foxlite.app/Contents/MacOS/foxlite headless mcp
+```
+
+How it stays apart: each has a new folder among the system's temporary files,
+which only your account can read (on Windows your profile's `Temp`), and refuses
+one that is there already. Only the `foxlite` command may connect to it. It ends
+when its client does, also when that was killed, and its folder goes with it.
+What agents can't do, below, holds here, too, except that `localhost` and your
+network are always open to it.
+
+It uses the system's web engine like any Foxlite, so it needs what that needs: on
+Windows WebView2, on a Mac a user who is logged in. **The Mac side is written
+but hasn't been tried on a Mac yet.**
+
+## What agents can and can't do
+
+Their tabs open in the background (your
 tab and keyboard focus never change), grouped under the agent's name with a
 robot badge, in a temporary session of their own, with no access to your
 cookies or logins unless you turn on *Use my signed-in session* (turning it

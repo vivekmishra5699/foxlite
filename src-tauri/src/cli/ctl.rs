@@ -6,6 +6,7 @@
 //!
 //! Output: the page's text (Markdown, outline, JSON lists) on stdout, a
 //! one-line summary on stderr; `--json` prints the whole result as JSON.
+//! `foxlite headless ctl …` is this too, for a Foxlite without a window.
 //! Exit codes: 0 ok · 1 the tool failed · 2 usage · 3 can't reach Foxlite
 //! (off, not allowed, not running) · 4 timed out.
 
@@ -30,7 +31,7 @@ pub struct Invocation {
     pub tool: &'static str,
     pub args: Map<String, Value>,
     pub json: bool,
-    /// `screenshot -o FILE`.
+    /// `screenshot -o FILE`, `pdf -o FILE`.
     pub out: Option<String>,
     /// `console --follow` / `network --follow`.
     pub follow: bool,
@@ -68,8 +69,8 @@ fn usage() -> String {
         "  status                         Is Foxlite reachable?\n  \
          tools                          The tools' JSON schemas\n\n\
          Flags are the tool's parameters: --tab 3, --max-chars 5000, --full-page, --no-submit.\n\
-         `foxlite ctl help <command>` explains one. Extra: screenshot -o FILE; console/network --follow;\n\
-         evaluate - (script from stdin). Without --tab a command uses your current tab.\n\n\
+         `foxlite ctl help <command>` explains one. Extra: screenshot/pdf -o FILE; console/network\n\
+         --follow; evaluate - (script from stdin). Without --tab a command uses your current tab.\n\n\
          Examples:\n  \
          foxlite ctl read https://example.com > page.md\n  \
          foxlite ctl screenshot http://localhost:3000 --full-page -o home.png\n  \
@@ -188,7 +189,7 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         if a == "-h" || a == "--help" {
             return Ok(Command::Help(Some(def.name)));
         }
-        if (a == "-o" || a == "--out") && def.name == "screenshot" {
+        if (a == "-o" || a == "--out") && matches!(def.name, "screenshot" | "pdf") {
             out = Some(argv.get(i).cloned().ok_or("-o needs a file name")?);
             i += 1;
             continue;
@@ -322,6 +323,20 @@ pub fn exit_code(e: &WireError) -> i32 {
     }
 }
 
+/// Write what a tool made of a page to `path`, or to `stdout` for "-".
+pub fn save(data: &str, path: &str, stdout: &mut dyn Write) -> Result<usize, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| format!("bad data for {path}: {e}"))?;
+    let done = match path {
+        "-" => stdout.write_all(&bytes).and_then(|()| stdout.flush()),
+        _ => std::fs::write(path, &bytes),
+    };
+    done.map_err(|e| format!("can't write {path}: {e}"))?;
+    Ok(bytes.len())
+}
+
 /// Print a result the way a shell user wants it. Returns the exit code.
 pub fn print_result(
     inv: &Invocation,
@@ -330,37 +345,49 @@ pub fn print_result(
     stderr: &mut dyn Write,
 ) -> i32 {
     let mut r = r.clone();
+    // (what it is in the JSON, about it, in words)
     let mut saved = None;
-    if let Some(img) = r.image.take() {
-        use base64::Engine;
-        let bytes = match base64::engine::general_purpose::STANDARD.decode(img.data.as_bytes()) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = writeln!(stderr, "foxlite: bad image data: {e}");
-                return EXIT_TOOL;
-            }
-        };
+    let (image, document) = (r.image.take(), r.document.take());
+    let made = match (&image, &document) {
+        (Some(img), _) => Some((&img.data, "screenshot", "png")),
+        (None, Some(doc)) => Some((&doc.data, "page", "pdf")),
+        (None, None) => None,
+    };
+    if let Some((data, name, kind)) = made {
         let path = inv.out.clone().unwrap_or_else(|| {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            format!("foxlite-screenshot-{secs}.png")
+            format!("foxlite-{name}-{secs}.{kind}")
         });
+        let bytes = match save(data, &path, stdout) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = writeln!(stderr, "foxlite: {e}");
+                return EXIT_TOOL;
+            }
+        };
         if path == "-" {
-            let _ = stdout.write_all(&bytes);
             return EXIT_OK;
         }
-        if let Err(e) = std::fs::write(&path, &bytes) {
-            let _ = writeln!(stderr, "foxlite: can't write {path}: {e}");
-            return EXIT_TOOL;
-        }
-        saved = Some((path, img.width, img.height));
+        saved = Some(match &image {
+            Some(img) => (
+                "image",
+                json!({"path": path, "width": img.width, "height": img.height}),
+                format!("{path} ({}×{})", img.width, img.height),
+            ),
+            None => (
+                "document",
+                json!({"path": path, "bytes": bytes}),
+                path.clone(),
+            ),
+        });
     }
     if inv.json {
         let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
-        if let Some((path, w, h)) = &saved {
-            v["image"] = json!({"path": path, "width": w, "height": h});
+        if let Some((what, about, _)) = &saved {
+            v[*what] = about.clone();
         }
         let _ = writeln!(
             stdout,
@@ -372,8 +399,8 @@ pub fn print_result(
     if !r.summary.is_empty() {
         let _ = writeln!(stderr, "{}", r.summary);
     }
-    if let Some((path, w, h)) = saved {
-        let _ = writeln!(stdout, "{path} ({w}×{h})");
+    if let Some((_, _, words)) = saved {
+        let _ = writeln!(stdout, "{words}");
     } else if let Some(p) = &r.page {
         let _ = write!(stdout, "{}", p.text);
         if !p.text.ends_with('\n') {
@@ -389,32 +416,35 @@ pub fn print_result(
     EXIT_OK
 }
 
-fn connect(stderr_tty: bool) -> Result<std::sync::Arc<client::Conn>, WireError> {
-    let ep = Endpoint::from_env();
-    client::open(&ep, Role::Ctl, None, &|m| {
-        if stderr_tty || !m.is_empty() {
-            eprintln!("foxlite: {m}");
-        }
+pub fn connect(ep: &Endpoint) -> Result<std::sync::Arc<client::Conn>, WireError> {
+    client::open(ep, Role::Ctl, None, &|m| {
+        eprintln!("foxlite: {m}");
     })
 }
 
 /// `foxlite ctl …`.
 pub fn main(argv: &[String]) -> i32 {
+    run(argv, "foxlite ctl", &Endpoint::from_env())
+}
+
+/// The same for the Foxlite at `ep`, called `command`.
+pub fn run(argv: &[String], command: &str, ep: &Endpoint) -> i32 {
+    let ours = |text: String| text.replace("foxlite ctl", command);
     let cmd = match parse(argv) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("foxlite ctl: {e}");
+            eprintln!("{}", ours(format!("foxlite ctl: {e}")));
             return EXIT_USAGE;
         }
     };
     let mut inv = match cmd {
         Command::Help(None) => {
-            print!("{}", usage());
+            print!("{}", ours(usage()));
             return EXIT_OK;
         }
         Command::Help(Some(name)) => {
             if let Some(t) = tools::find(name) {
-                print!("{}", tool_help(t));
+                print!("{}", ours(tool_help(t)));
             }
             return EXIT_OK;
         }
@@ -426,7 +456,16 @@ pub fn main(argv: &[String]) -> i32 {
             return EXIT_OK;
         }
         Command::Status => {
-            return match connect(std::io::stderr().is_terminal()) {
+            // (Asking about a headless one doesn't start it.)
+            let ep = Endpoint {
+                may_launch: ep.may_launch && ep.headless.is_none(),
+                ..ep.clone()
+            };
+            if ep.headless.as_ref().is_some_and(|p| !p.runs()) {
+                eprintln!("foxlite: no headless Foxlite is running; the next command starts one");
+                return EXIT_UNREACHABLE;
+            }
+            return match connect(&ep) {
                 Ok(c) => {
                     println!(
                         "Foxlite is reachable: {}",
@@ -445,13 +484,13 @@ pub fn main(argv: &[String]) -> i32 {
     if inv.tool == "evaluate" && inv.args.get("script") == Some(&json!("-")) {
         let mut s = String::new();
         if std::io::stdin().read_to_string(&mut s).is_err() || s.trim().is_empty() {
-            eprintln!("foxlite ctl: evaluate - reads the script from stdin, which was empty");
+            eprintln!("foxlite: evaluate - reads the script from stdin, which was empty");
             return EXIT_USAGE;
         }
         inv.args.insert("script".into(), Value::String(s));
     }
     let err_tty = std::io::stderr().is_terminal();
-    let conn = match connect(err_tty) {
+    let conn = match connect(ep) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{}", error_text(&e, err_tty));
@@ -541,6 +580,12 @@ mod tests {
         let i = run("screenshot http://localhost:3000 --full-page -o home.png");
         assert_eq!(i.out.as_deref(), Some("home.png"));
         assert_eq!(i.args["full_page"], true);
+        let i = run("pdf https://example.com -o page.pdf --landscape --no-background");
+        assert_eq!(i.out.as_deref(), Some("page.pdf"));
+        assert_eq!(
+            Value::Object(i.args),
+            json!({"url": "https://example.com", "landscape": true, "background": false})
+        );
         let i = run("console --level error --follow");
         assert!(i.follow);
         let i = run("eval return document.title");
@@ -628,6 +673,22 @@ mod tests {
         assert_eq!(print_result(&inv, &r, &mut out, &mut Vec::new()), EXIT_OK);
         assert_eq!(std::fs::read(&file).unwrap(), b"hello");
         assert!(String::from_utf8(out).unwrap().contains("(2×3)"));
+        // So do PDFs.
+        let file = dir.join("p.pdf");
+        let inv = run(&format!("pdf --json -o {}", file.display()));
+        let r = ToolResult {
+            summary: "pdf".into(),
+            document: Some(crate::agent::wire::Document {
+                mime: "application/pdf".into(),
+                data: "aGVsbG8=".into(),
+            }),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        assert_eq!(print_result(&inv, &r, &mut out, &mut Vec::new()), EXIT_OK);
+        assert_eq!(std::fs::read(&file).unwrap(), b"hello");
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["document"]["bytes"], 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

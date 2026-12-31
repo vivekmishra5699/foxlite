@@ -2,6 +2,7 @@
 //! `foxlite ctl`: find the socket, make sure it is Foxlite listening there,
 //! start Foxlite in the background when it isn't running (and agent control
 //! is on), say hello (the owner may have to allow us), then multiplex calls.
+//! Or, for `foxlite headless`, the same with a Foxlite of our own.
 //!
 //! Environment:
 //!   - `FOXLITE_AGENT_SOCKET=<path>` (debug builds only — ignored by a
@@ -30,6 +31,7 @@ use crate::agent::sock::Stream;
 use crate::agent::wire::{
     self, ClientInfo, ErrorCode, Request, Response, Role, WireError, MAX_RESPONSE_LINE,
 };
+use crate::headless::{self, Plan, There};
 
 /// How long we wait for the owner to answer the "allow?" prompt.
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(150);
@@ -48,6 +50,8 @@ pub struct Endpoint {
     pub data_dir: PathBuf,
     /// This executable (what to launch, what the server must be).
     pub own_exe: PathBuf,
+    /// Not the owner's Foxlite: this one, without a window (`headless`).
+    pub headless: Option<Plan>,
 }
 
 impl Endpoint {
@@ -78,6 +82,19 @@ impl Endpoint {
             may_launch: std::env::var("FOXLITE_AGENT_NO_LAUNCH").ok().as_deref() != Some("1"),
             data_dir,
             own_exe,
+            headless: None,
+        }
+    }
+
+    /// A Foxlite of our own, without a window.
+    pub fn headless(plan: Plan) -> Endpoint {
+        let dir = plan.folder();
+        Endpoint {
+            socket: wire::socket_path_in(&dir),
+            verify_server: true,
+            data_dir: dir,
+            headless: Some(plan),
+            ..Endpoint::from_env()
         }
     }
 }
@@ -223,6 +240,9 @@ fn is_running(ep: &Endpoint) -> bool {
 /// Reach Foxlite's socket: connect, or explain, or start Foxlite and wait.
 /// `notify` gets progress lines for a human (stderr).
 pub fn reach(ep: &Endpoint, notify: &dyn Fn(&str)) -> Result<Stream, ConnectError> {
+    if let Some(plan) = &ep.headless {
+        return reach_headless(ep, plan);
+    }
     let first = match connect_once(ep) {
         Ok(s) => return Ok(s),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -280,6 +300,60 @@ pub fn reach(ep: &Endpoint, notify: &dyn Fn(&str)) -> Result<Stream, ConnectErro
                 }
             }
         }
+    }
+}
+
+/// Reach the headless Foxlite `plan` is about: start it, unless it runs.
+fn reach_headless(ep: &Endpoint, plan: &Plan) -> Result<Stream, ConnectError> {
+    let unavailable = |why: String| ConnectError::new(ErrorCode::Unavailable, why);
+    let fail = |why: String| Err(unavailable(why));
+    let until = Instant::now() + LAUNCH_WAIT;
+    let mut started: Option<super::Started> = None;
+    loop {
+        match connect_once(ep) {
+            Ok(s) => return Ok(s),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(ConnectError::new(ErrorCode::Denied, e.to_string()))
+            }
+            Err(_) => {}
+        }
+        let ended = started.as_mut().map(super::Started::ended);
+        match (plan.there(), ended) {
+            (There::Leftover, Some(_)) => {
+                let why = plan.why().unwrap_or_else(|| "it ended at once".into());
+                headless::clear_away(plan.name(), Duration::from_secs(2));
+                return fail(format!("Foxlite couldn't start without a window: {why}"));
+            }
+            (There::Leftover, None) => {
+                headless::clear_away(plan.name(), Duration::from_secs(2));
+            }
+            (There::Nothing, Some(true)) => {
+                return fail(format!(
+                    "Foxlite couldn't start without a window: no folder can be made in {}",
+                    std::env::temp_dir().display()
+                ));
+            }
+            (There::Nothing, None) if !ep.may_launch => {
+                return fail(
+                    "no headless Foxlite is running, and starting one is disabled here \
+                     (FOXLITE_AGENT_NO_LAUNCH)"
+                        .into(),
+                );
+            }
+            (There::Nothing, None) => {
+                headless::sweep();
+                // (A shell session outlives the command that started it.)
+                let stays = plan.what == headless::For::Shell;
+                let one = super::start(&ep.own_exe, &plan.args(), stays);
+                started = Some(one.map_err(unavailable)?);
+            }
+            // It is starting.
+            _ => {}
+        }
+        if Instant::now() >= until {
+            return fail("Foxlite without a window doesn't answer".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -437,6 +511,14 @@ impl Conn {
         Conn::finish(rx, timeout)
     }
 
+    /// Tell a headless Foxlite that it may go. (It ends the connection.)
+    pub fn quit(&self) {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Ok(rx) = self.send(Request::Quit { id }, id) {
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
     pub fn cancel(&self, id: u64) {
         self.pending
             .lock()
@@ -494,6 +576,7 @@ mod tests {
             may_launch: false,
             data_dir: dir.clone(),
             own_exe: std::env::current_exe().unwrap(),
+            headless: None,
         };
         // No settings file: control is off.
         let e = reach(&ep, &|_| {}).unwrap_err();
@@ -512,6 +595,22 @@ mod tests {
     }
 
     #[test]
+    fn a_headless_foxlite_is_nobody_elses() {
+        let plan = Plan::new(headless::For::Page, true);
+        let ep = Endpoint {
+            may_launch: false,
+            ..Endpoint::headless(plan.clone())
+        };
+        // In its own folder, whatever the environment says, and checked.
+        assert!(ep.socket.starts_with(plan.folder()) && ep.data_dir == plan.folder());
+        assert!(ep.verify_server);
+        let e = reach(&ep, &|_| {}).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Unavailable);
+        assert!(e.message.contains("NO_LAUNCH"), "{}", e.message);
+        assert_eq!(plan.there(), There::Nothing);
+    }
+
+    #[test]
     fn a_listener_that_is_not_foxlite_is_refused() {
         // This test binary listens; with verification on, the client must
         // refuse unless the listener is the same executable — which a test
@@ -526,6 +625,7 @@ mod tests {
             may_launch: false,
             data_dir: dir.clone(),
             own_exe: PathBuf::from("/Applications/NotFoxlite.app/Contents/MacOS/foxlite"),
+            headless: None,
         };
         let e = reach(&ep, &|_| {}).unwrap_err();
         assert_eq!(e.code, ErrorCode::Denied);

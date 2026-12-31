@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tauri::webview::PageLoadEvent;
 use tauri::{
     webview::{NewWindowFeatures, NewWindowResponse, WebviewBuilder},
-    AppHandle, Emitter, LogicalPosition, Manager, WebviewUrl,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl,
 };
 use url::Url;
 
@@ -487,7 +487,11 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         let page = layout::geometry(state.layout, win, w, h).page;
         // A split pane is built at its pane's frame (no resize right after).
         let frame = crate::panes::tab_frame(win, page, id);
-        let (pos, size) = (frame.pos(), frame.size());
+        let (pos, mut size) = (frame.pos(), frame.size());
+        if crate::headless::active() {
+            let (w, h) = tab.viewport.unwrap_or(crate::headless::SIZE);
+            size = LogicalSize::new(w, h);
+        }
         // An agent tab starts blank: its capture scripts must be in place
         // before its first document (`agent::prepare_view`), then it loads.
         let agent = tab.agent.is_some();
@@ -502,7 +506,7 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
         };
         #[cfg(windows)]
         {
-            in_front = win.active_tab().is_some_and(|t| t.id == id);
+            in_front = !crate::headless::active() && win.active_tab().is_some_and(|t| t.id == id);
             own = tab.url.is_empty();
         }
         (
@@ -681,7 +685,7 @@ fn build_tab(app: &AppHandle, id: usize) -> bool {
                 let page =
                     layout::geometry(state.layout, w, f64::from(1 << 12), f64::from(1 << 12)).page;
                 let panes = crate::panes::panes(w, page);
-                panes.tabs.iter().any(|(t, _)| *t == id)
+                !crate::headless::active() && panes.tabs.iter().any(|(t, _)| *t == id)
             })
     };
     #[cfg(windows)]

@@ -58,6 +58,12 @@ mock control socket (`src-tauri/tests/agent_cli.rs`, with
 `FOXLITE_AGENT_SOCKET` works in debug builds only (it switches off the check
 of who is listening); a release build ignores it.
 
+`cargo test --test headless` (Windows) starts the built Foxlite without a window,
+against a small web server of its own: one page with all it can give, errors and
+time limits, a shell session, an agent, and that nothing is left when its client
+is killed. Each test has a temporary folder of its own, so your Foxlite's data
+isn't touched.
+
 `cargo test --test webkit` drives the real WebKit hooks — per-site blocking,
 login prompts, error pages, links to other apps, quitting, what the address bar
 is told, who may open Foxlite's own pages and that no Web Inspector gets into
@@ -285,6 +291,10 @@ broke, or would have. Please keep them.
   refusal.
 - `foxlite mcp` / `ctl` are handled first thing in `run()` and never touch
   Tauri, AppKit or WebKit (`cli/`).
+- A headless Foxlite (`headless.rs`) never uses the owner's folder: it makes
+  its own, new one, and an error in its command line ends it rather than
+  opening the owner's browser. It lets in `foxlite` without asking only
+  because nothing of the owner's is there; keep it so.
 - An agent sees and acts only on its own tabs (`policy::decide`), and only
   while they show a web page; the owner's front tab only to read, only when
   allowed, never its form-field values — so no selectors there

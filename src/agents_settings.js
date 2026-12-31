@@ -133,7 +133,8 @@ export function initAgentsSettings({ get, save, toast }) {
         ? "On. Only programs running as you can connect."
         : `On, but nothing can connect: ${status.error || "unknown error"}`;
     st.title = status.running ? `Listening at ${status.socket}` : "";
-    for (const k of ["claude", "codex", "codex-toml", "shell"]) {
+    for (const { dataset } of document.querySelectorAll("#agents [data-copy]")) {
+      const k = dataset.copy;
       const el = $(`setup-${k}`);
       el.textContent = status.setup[k] || "";
       el.title = status.setup[k] || "";

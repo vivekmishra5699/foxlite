@@ -122,6 +122,8 @@ In December 2026, in the Windows version unless it says otherwise:
 - **It picks itself up.** When a page, Foxlite's own bar or the whole engine crashes,
   Foxlite brings it back, with your tabs.
 - **No white bar** any more when you scroll past the top of a page.
+- **Without a window.** `foxlite headless` gives scripts and AI agents a page's text, a
+  picture or a PDF, from a Foxlite that never opens a window.
 
 ## Memory use
 
@@ -256,6 +258,18 @@ claude mcp add --scope user foxlite -- /Applications/Foxlite.app/Contents/MacOS/
 # On Windows
 claude mcp add --scope user foxlite -- "$env:LOCALAPPDATA\Foxlite\foxlite.exe" mcp
 ```
+
+**Without a window.** `foxlite headless` opens a page in a Foxlite of its own that you
+never see, takes what you ask for and is gone. It has none of your tabs or logins, so it
+works with that switch off, too:
+
+```bash
+foxlite headless https://example.com > page.md
+foxlite headless http://localhost:3000 --screenshot home.png --full-page
+foxlite headless https://example.com --pdf page.pdf
+```
+
+(**Settings ▸ Agents & automation ▸ Install command** gives you `foxlite` in a terminal.)
 
 Setup for other tools, the command line and the safety rules are in
 [docs/agents.md](docs/agents.md).

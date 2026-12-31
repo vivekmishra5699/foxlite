@@ -37,7 +37,7 @@ use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKNavigationActio
 use serde_json::{Map, Value};
 use tauri::Webview;
 
-use super::policy::Covers;
+use super::policy::{Covers, Print};
 use crate::native::with_view;
 
 /// Name of Foxlite's isolated content world.
@@ -1137,6 +1137,34 @@ pub(crate) fn snapshot_of(
 /// scrolling), rasterised here at `width` px wide; taller than
 /// `max_height` CSS px, the top part.
 pub fn full_page(webview: &Webview, width: f64, max_height: f64, guard: UrlGuard, done: ShotDone) {
+    let make = move |data: &AnyObject| unsafe { raster_pdf(data, width, max_height) };
+    as_pdf(webview, guard, make, done);
+}
+
+pub type PdfDone = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+
+/// The page as a PDF: one page, as long as it is. (Sheets of paper WebKit
+/// only makes for a printer.)
+pub fn pdf(webview: &Webview, _print: Print, guard: UrlGuard, done: PdfDone) {
+    let make = |data: &AnyObject| unsafe {
+        let (bytes, len): (*const c_void, usize) =
+            (msg_send![data, bytes], msg_send![data, length]);
+        if bytes.is_null() || len == 0 {
+            return Err("WebKit returned no page".to_string());
+        }
+        Ok(std::slice::from_raw_parts(bytes.cast::<u8>(), len).to_vec())
+    };
+    as_pdf(webview, guard, make, done);
+}
+
+/// Have WebKit draw the whole page into a one-page PDF (an `NSData`), and
+/// `make` of it what was asked for.
+fn as_pdf<T: 'static>(
+    webview: &Webview,
+    guard: UrlGuard,
+    make: impl Fn(&AnyObject) -> Result<T, String> + Send + 'static,
+    done: Box<dyn FnOnce(Result<T, String>) + Send>,
+) {
     let pending = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
     let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let r2 = ran.clone();
@@ -1160,7 +1188,7 @@ pub fn full_page(webview: &Webview, width: f64, max_height: f64, guard: UrlGuard
                 });
             let out = match (pdf.as_ref(), error.as_ref()) {
                 _ if still.is_err() => Err(still.err().unwrap_or_default()),
-                (Some(data), _) => raster_pdf(data, width, max_height),
+                (Some(data), _) => make(data),
                 (None, Some(e)) => Err(e.localizedDescription().to_string()),
                 (None, None) => Err("WebKit returned no page".to_string()),
             };
@@ -1211,7 +1239,7 @@ unsafe fn raster_pdf_image(
     // model APIs accept.
     let shown_h = bh
         .min(max_height)
-        .min(super::policy::MAX_IMAGE_PIXELS / scale);
+        .min(super::policy::max_image_pixels() / scale);
     let (pw, ph) = (
         (bw * scale).round().max(1.0),
         (shown_h * scale).round().max(1.0),

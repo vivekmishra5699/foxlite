@@ -6,9 +6,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::{
-    CoCreateInstance, IStream, CLSCTX_INPROC_SERVER, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
-};
+use windows::Win32::System::Com::{CoCreateInstance, IStream, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use super::dialogs::Com;
@@ -363,15 +361,7 @@ fn png(kit: &Kit, bitmap: &IWICBitmap) -> Res<Vec<u8>> {
         frame.WriteSource(&straight, std::ptr::null())?;
         frame.Commit()?;
         encoder.Commit()?;
-        let mut about = STATSTG::default();
-        stream.Stat(&mut about, STATFLAG_NONAME)?;
-        let mut out = vec![0u8; about.cbSize as usize];
-        stream.Seek(0, STREAM_SEEK_SET, None)?;
-        let mut got = 0;
-        let to = out.as_mut_ptr().cast();
-        stream.Read(to, out.len() as u32, Some(&mut got)).ok()?;
-        out.truncate(got as usize);
-        Ok(out)
+        super::read_all(&stream)
     }
 }
 

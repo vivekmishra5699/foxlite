@@ -70,6 +70,10 @@ impl CallToken {
 /// Where tool calls go: the app (`AppBackend`), or a fake in tests.
 pub trait Backend: Send + Sync + 'static {
     fn set_client_info(&self, _info: ClientInfo) {}
+    /// What a client is told about using it.
+    fn instructions(&self) -> String {
+        tools::INSTRUCTIONS.into()
+    }
     fn call(
         &self,
         tool: &str,
@@ -106,11 +110,26 @@ impl AppBackend {
         *slot = Some(c.clone());
         Ok(c)
     }
+
+    /// Nobody calls any more. (Only a Foxlite of our own ends with that.)
+    fn finish(&self) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let (Some(plan), Some(conn)) = (&self.ep.headless, conn) {
+            super::headless::finish(&conn, plan);
+        }
+    }
 }
 
 impl Backend for AppBackend {
     fn set_client_info(&self, info: ClientInfo) {
         *self.info.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+    }
+
+    fn instructions(&self) -> String {
+        match self.ep.headless {
+            Some(_) => format!("{} {}", tools::HEADLESS, tools::INSTRUCTIONS),
+            None => tools::INSTRUCTIONS.into(),
+        }
     }
 
     fn call(
@@ -396,7 +415,7 @@ impl Server {
                         "protocolVersion": version,
                         "capabilities": {"tools": {"listChanged": false}},
                         "serverInfo": server_info(),
-                        "instructions": tools::INSTRUCTIONS,
+                        "instructions": self.backend.instructions(),
                     }),
                 ))
             }
@@ -418,7 +437,7 @@ impl Server {
                     json!({
                         "supportedVersions": [MODERN],
                         "capabilities": {"tools": {}},
-                        "instructions": tools::INSTRUCTIONS,
+                        "instructions": self.backend.instructions(),
                         "ttlMs": 3_600_000,
                         "cacheScope": "public",
                     }),
@@ -532,6 +551,11 @@ pub fn to_mcp(mut r: ToolResult, nonce: &str) -> Value {
     if let Some(img) = r.image {
         content.push(json!({"type": "image", "data": img.data, "mimeType": img.mime}));
     }
+    if let Some(doc) = r.document {
+        content.push(json!({"type": "resource", "resource": {
+            "uri": format!("foxlite://page/{nonce}.pdf"), "mimeType": doc.mime, "blob": doc.data,
+        }}));
+    }
     json!({"content": content, "isError": false})
 }
 
@@ -570,9 +594,15 @@ pub fn main(args: &[String]) -> i32 {
         );
         return 0;
     }
-    let backend = Arc::new(AppBackend::new(Endpoint::from_env()));
-    let server = Server::new(backend, Box::new(std::io::stdout()));
+    run(Endpoint::from_env())
+}
+
+/// The same for the Foxlite at `ep`.
+pub fn run(ep: Endpoint) -> i32 {
+    let backend = Arc::new(AppBackend::new(ep));
+    let server = Server::new(backend.clone(), Box::new(std::io::stdout()));
     server.serve(std::io::stdin().lock());
+    backend.finish();
     0
 }
 

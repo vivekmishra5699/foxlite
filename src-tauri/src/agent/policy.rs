@@ -27,6 +27,58 @@ pub const MAX_IMAGE_BYTES: usize = 4_500_000;
 pub const MAX_IMAGE_PIXELS: f64 = 8000.0;
 /// Full-page screenshots stop at this height (CSS px).
 pub const MAX_FULL_PAGE_HEIGHT: f64 = 16_384.0;
+/// Largest file made of a page: base64, it still fits in one answer
+/// (`wire::MAX_RESPONSE_LINE`).
+pub const MAX_FILE_BYTES: usize = 15_000_000;
+
+/// The same for what `foxlite headless <url>` writes to a file: no model
+/// looks at that.
+pub fn max_image_bytes() -> usize {
+    if crate::headless::for_a_page() {
+        MAX_FILE_BYTES
+    } else {
+        MAX_IMAGE_BYTES
+    }
+}
+
+pub fn max_image_pixels() -> f64 {
+    if crate::headless::for_a_page() {
+        MAX_FULL_PAGE_HEIGHT
+    } else {
+        MAX_IMAGE_PIXELS
+    }
+}
+
+/// How a page is printed (`pdf`).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Print {
+    /// The sheet, upright (inches).
+    pub width: f64,
+    pub height: f64,
+    pub landscape: bool,
+    /// Colours and pictures behind the text, too.
+    pub background: bool,
+}
+
+impl Print {
+    pub fn on(paper: &str, landscape: bool, background: bool) -> Result<Print, String> {
+        let (width, height) = match paper.to_ascii_lowercase().as_str() {
+            "a3" => (11.69, 16.54),
+            "a4" => (8.27, 11.69),
+            "a5" => (5.83, 8.27),
+            "letter" => (8.5, 11.0),
+            "legal" => (8.5, 14.0),
+            _ => return Err("paper must be a3, a4, a5, letter or legal".into()),
+        };
+        Ok(Print {
+            width,
+            height,
+            landscape,
+            background,
+        })
+    }
+}
 /// How long a JavaScript dialog in an agent tab waits for an answer.
 pub const DIALOG_TIMEOUT_SECS: u64 = 60;
 /// Calls one connection may have running at once.

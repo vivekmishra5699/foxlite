@@ -12,7 +12,9 @@
 
 use std::sync::Mutex;
 
-use tauri::{webview::WebviewBuilder, AppHandle, Manager, WebviewUrl, Window};
+use tauri::{
+    webview::WebviewBuilder, AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl, Window,
+};
 
 use crate::state::{self, Tab};
 use crate::store::{self, SessionWindow, Settings, WindowFrame};
@@ -204,6 +206,39 @@ pub fn create_window_in(
     watch_window(app, &window);
     state::lock(app).note_focus(&label);
     Some(label)
+}
+
+/// The one window of a headless Foxlite (`headless`): never shown, and with
+/// nothing in it but the pages.
+pub fn open_unseen(app: &AppHandle) {
+    let (label, chrome) = state::lock(app).add_window();
+    let (w, h) = crate::headless::SIZE;
+    let window = tauri::window::WindowBuilder::new(app, &label)
+        .title("Foxlite")
+        .inner_size(w, h)
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        .build();
+    let window = match window {
+        Ok(window) => window,
+        Err(e) => {
+            crate::dbg_log!("no window for the pages: {e}");
+            state::lock(app).windows.clear();
+            return;
+        }
+    };
+    // (A Mac's page hooks are learned from a web view that is there before
+    // the first page: an empty one, where a window has its tab bar.)
+    if !cfg!(windows) {
+        let empty = WebviewUrl::External("about:blank".parse().expect("about:blank parses"));
+        let view = WebviewBuilder::new(&chrome, empty).incognito(true);
+        let (at, size) = (LogicalPosition::new(0.0, 0.0), LogicalSize::new(1.0, 1.0));
+        if let Err(e) = window.add_child(view, at, size) {
+            crate::dbg_log!("no web view for the page hooks: {e}");
+        }
+    }
+    crate::install_page_hooks(app, &chrome);
 }
 
 /// A window of `profile` to open something in: the focused one if it is

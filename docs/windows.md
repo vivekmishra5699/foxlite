@@ -227,8 +227,23 @@ Install command** puts it on your Path, for terminals you open after that.
 to finish.
 
 PowerShell takes what programs print for an old character set. Before you put
-text from `foxlite ctl` in a variable or a file, tell it once per window that it is
-UTF-8: `[Console]::OutputEncoding = [Text.Encoding]::UTF8`.
+text from `foxlite` in a variable or a file, tell it once per window that it is
+UTF-8: `[Console]::OutputEncoding = [Text.Encoding]::UTF8`. It also drops the quotes
+around an address with `&` in it, and the rest of the address with them. Give it two
+kinds: `foxlite ctl read '"https://example.com/?a=1&b=2"'`.
+
+[Without a window](agents.md#without-a-window-headless) it is `foxlite headless`,
+and for an agent:
+
+```powershell
+claude mcp add --scope user foxlite-headless -- "$env:LOCALAPPDATA\Foxlite\foxlite.exe" headless mcp
+```
+
+A headless Foxlite and its WebView2 processes are one job to Windows, so none of them
+outlives it, however it ends. It draws without the graphics card, which takes 20 MB
+less and gives the same pictures on every PC. On the test PC a small page took about
+2 seconds from start to end, and a Wikipedia article 70 MB of RAM while it was open
+(all processes, 31 December 2026).
 
 Who asks to control Foxlite comes from Windows (the process at the other end of
 the socket, its file, and the signature on that file). Foxlite refuses a program

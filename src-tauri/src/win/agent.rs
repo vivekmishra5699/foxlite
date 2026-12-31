@@ -24,15 +24,16 @@ use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Webview};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    ScreenCaptureStartingEventHandler, ScriptDialogOpeningEventHandler,
-    WebResourceResponseReceivedEventHandler,
+    PrintToPdfStreamCompletedHandler, ScreenCaptureStartingEventHandler,
+    ScriptDialogOpeningEventHandler, WebResourceResponseReceivedEventHandler,
 };
+use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::picture::Picture;
 use super::{cdp, dialogs, in_background, text, value, view, with, View, Wide};
-use crate::agent::policy::{self, Covers};
+use crate::agent::policy::{self, Covers, Print};
 use crate::state::AgentMark;
 
 /// Foxlite's isolated world in the pages agents see.
@@ -956,7 +957,7 @@ pub fn full_page(webview: &Webview, width: f64, max_height: f64, guard: UrlGuard
                 };
                 let scale = (width / w).min(4.0);
                 // Never a picture taller than model APIs accept.
-                let shown = h.min(max_height).min(policy::MAX_IMAGE_PIXELS / scale);
+                let shown = h.min(max_height).min(policy::max_image_pixels() / scale);
                 let how = json!({
                     "format": "png",
                     "captureBeyondViewport": true,
@@ -970,6 +971,63 @@ pub fn full_page(webview: &Webview, width: f64, max_height: f64, guard: UrlGuard
             });
         });
     });
+}
+
+// ---- on paper ------------------------------------------------------------------------------
+
+pub type PdfDone = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+
+/// The page as a PDF, as a printer would get it.
+pub fn pdf(webview: &Webview, print: Print, guard: UrlGuard, done: PdfDone) {
+    let done = Asked::new(done);
+    with(webview, move |v| {
+        if let Err(e) = check(v, &guard) {
+            return done.answer(Err(e));
+        }
+        super::memory::wake(v);
+        let done = Rc::new(Cell::new(Some(done)));
+        let (label, waiting) = (v.label.clone(), done.clone());
+        let handler = PrintToPdfStreamCompletedHandler::create(Box::new(move |r, stream| {
+            let still = view(&label).map_or(Err(GONE.to_string()), |v| check(&v, &guard));
+            let pdf = r.and_then(|()| {
+                let stream = stream.ok_or_else(windows::core::Error::empty)?;
+                super::read_all(&stream)
+            });
+            if let Some(done) = waiting.take() {
+                done.answer(still.and(pdf.map_err(|e| e.message())));
+            }
+            Ok(())
+        }));
+        let begun = sheet(v, &print).and_then(|s| unsafe {
+            let core = v.core.cast::<ICoreWebView2_16>()?;
+            core.PrintToPdfStream(&s, &handler)
+        });
+        if let Err(e) = begun {
+            if let Some(done) = done.take() {
+                done.answer(Err(e.message()));
+            }
+        }
+    });
+}
+
+fn sheet(v: &View, print: &Print) -> windows::core::Result<ICoreWebView2PrintSettings> {
+    let turned = if print.landscape {
+        COREWEBVIEW2_PRINT_ORIENTATION_LANDSCAPE
+    } else {
+        COREWEBVIEW2_PRINT_ORIENTATION_PORTRAIT
+    };
+    unsafe {
+        let s = v
+            .env
+            .cast::<ICoreWebView2Environment6>()?
+            .CreatePrintSettings()?;
+        s.SetPageWidth(print.width)?;
+        s.SetPageHeight(print.height)?;
+        s.SetOrientation(turned)?;
+        s.SetShouldPrintBackgrounds(print.background)?;
+        s.SetShouldPrintHeaderAndFooter(false)?;
+        Ok(s)
+    }
 }
 
 // ---- the owner -----------------------------------------------------------------------------

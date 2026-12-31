@@ -275,6 +275,7 @@ fn run(app: &AppHandle) {
         may_launch: false,
         data_dir: store::data_dir(app).expect("data dir"),
         own_exe: procinfo::canonical(&std::env::current_exe().expect("exe")),
+        headless: None,
     };
 
     // Off: no socket.

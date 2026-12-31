@@ -120,7 +120,7 @@ impl TabRec {
             busy: 0,
             last_used: Instant::now(),
             opened_from: None,
-            device_scale: None,
+            device_scale: usual_scale(),
             color_scheme: None,
             user_agent: None,
             refusals: 0,
@@ -130,6 +130,11 @@ impl TabRec {
             cap_at: Instant::now(),
         }
     }
+}
+
+/// Pixels per CSS px of a tab nobody has set (`None`: the screen's).
+pub(crate) fn usual_scale() -> Option<f64> {
+    crate::headless::active().then_some(crate::headless::SCALE)
 }
 
 /// Agent control's shared state.
@@ -264,6 +269,10 @@ pub fn on_nav_failed(label: &str, url: Option<&str>, domain: &str, code: isize) 
 fn describe_error(domain: &str, code: isize) -> String {
     let what = match (domain, code) {
         (_, -999) => "cancelled (another navigation replaced it)",
+        // (All that WebView2 says when nobody listens at that address.)
+        ("NSURLErrorDomain", -1) if cfg!(windows) => {
+            "the server refused the connection or gave no proper answer"
+        }
         ("NSURLErrorDomain", -1001) => "timed out",
         ("NSURLErrorDomain", -1003) => "server not found (DNS)",
         ("NSURLErrorDomain", -1004) => "could not connect to the server",
@@ -391,8 +400,13 @@ pub fn on_dialog(label: &str, seq: u64, kind: &str, message: &str, default: &str
     bump();
     if let Some(app) = APP.get().cloned() {
         let label = label.to_string();
+        let held = if crate::headless::for_a_page() {
+            0
+        } else {
+            policy::DIALOG_TIMEOUT_SECS
+        };
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(policy::DIALOG_TIMEOUT_SECS));
+            std::thread::sleep(Duration::from_secs(held));
             let _ = app.run_on_main_thread(move || mac::dismiss_dialog_if(&label, Some(seq)));
         });
     }
@@ -566,6 +580,16 @@ pub fn init(app: &AppHandle) {
     }
 }
 
+/// Why nothing can connect, though agent control is on.
+pub fn server_error() -> Option<String> {
+    hub().server_error.clone()
+}
+
+/// How many clients are connected, or about to be.
+pub fn connections() -> usize {
+    server::connections()
+}
+
 fn start_server(app: &AppHandle) {
     let err = server::start(app).err();
     if let Some(e) = &err {
@@ -714,6 +738,13 @@ pub fn setup_text(which: &str, exe: &str) -> Option<String> {
         // with windows that is started by its path.)
         "shell" if cfg!(windows) => "foxlite ctl read https://example.com".into(),
         "shell" => format!("{q} ctl read https://example.com"),
+        "headless-claude" => {
+            format!("claude mcp add --scope user foxlite-headless -- {q} headless mcp")
+        }
+        "headless-shell" if cfg!(windows) => {
+            "foxlite headless https://example.com --screenshot page.png".into()
+        }
+        "headless-shell" => format!("{q} headless https://example.com --screenshot page.png"),
         _ => return None,
     })
 }
@@ -757,7 +788,14 @@ pub fn agent_status(app: AppHandle) -> Status {
         (s.settings.agents_enabled, s.settings.agents_trusted.clone())
     };
     let mut setup = HashMap::new();
-    for k in ["claude", "codex", "codex-toml", "shell"] {
+    for k in [
+        "claude",
+        "codex",
+        "codex-toml",
+        "shell",
+        "headless-claude",
+        "headless-shell",
+    ] {
         if let Some(t) = setup_text(k, &exe) {
             setup.insert(k, t);
         }
@@ -996,6 +1034,13 @@ mod tests {
             setup_text("shell", exe).unwrap(),
             "foxlite ctl read https://example.com"
         );
+        assert_eq!(
+            setup_text("headless-claude", exe).unwrap(),
+            r#"claude mcp add --scope user foxlite-headless -- "C:\Users\Zoë A\AppData\Local\Foxlite\foxlite.exe" headless mcp"#
+        );
+        assert!(setup_text("headless-shell", exe)
+            .unwrap()
+            .starts_with("foxlite headless "));
         assert!(setup_text("nope", exe).is_none());
     }
 
@@ -1014,6 +1059,8 @@ mod tests {
         let toml = setup_text("codex-toml", "/x/\"y\"").unwrap();
         assert!(toml.contains("command = \"/x/\\\"y\\\"\""));
         assert!(toml.contains("args = [\"mcp\"]"));
+        let line = setup_text("headless-shell", "/Users/a b/foxlite").unwrap();
+        assert!(line.starts_with("'/Users/a b/foxlite' headless https://"));
         assert!(setup_text("nope", exe).is_none());
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
