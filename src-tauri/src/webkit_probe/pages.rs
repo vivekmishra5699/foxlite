@@ -956,7 +956,7 @@ fn windows(p: &mut Probe) {
         let site = crate::url_util::whose(&p.url("127.0.0.1", ""));
         let ok = [site, "about:blank".into()]
             .iter()
-            .any(|who| bar == format!("{who} — filled"));
+            .any(|who| bar == format!("{who} · filled"));
         if !ok {
             eprintln!("     {at:?} {bar:?}");
         }
