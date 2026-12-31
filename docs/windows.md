@@ -193,6 +193,12 @@ install. At rest its RAM moves by some megabytes from one moment to the next: in
 later rounds a new tab had 7 to 19 MB after 25 seconds and 26 to 33 MB after 50, with 195
 to 210 MB committed.
 
+On 31 December, with every blocking list fetched, a new tab had 37 to 42 MB after 35 to 50
+seconds, and the Wikipedia article 100 to 106 MB: it had a dot by then that pulses all the
+time, so the page never rests and takes its memory back. Two pages without such a thing,
+example.com and one of MDN, had 27 and 32 MB after 25 seconds and 44 and 58 MB after 45.
+What was committed had not changed.
+
 A page that plays needs more: one YouTube video took 124 MB right after memory was handed
 back and 251 MB a quarter of a minute later, against 611 to 710 MB without that.
 

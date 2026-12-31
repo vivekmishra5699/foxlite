@@ -60,7 +60,7 @@ the glass is, give it a name, and keep up to 24 of them.
 
 **Low memory use.** Tabs you haven't used for 30 minutes go to sleep, and wake up
 where you left them. On Windows, Foxlite also hands back what a page needed only to
-load: with a new tab open and nothing to do, it needs 7 to 33 MB: [the numbers](#memory-use).
+load: with a new tab open and nothing to do, it needs 7 to 42 MB: [the numbers](#memory-use).
 
 **Passwords.** Foxlite saves your logins, fills the one you pick and suggests
 strong ones. They are encrypted with a key that only your account on this computer
@@ -137,12 +137,15 @@ RAM in use on Windows 11, with the same pages open in each browser:
 
 Each number is the median of three runs with a fresh profile, for all of a
 browser's processes together (the private working set, which is what Task Manager
-shows), 20 seconds or more after the last page was opened. Three things to know
+shows), 20 seconds or more after the last page was opened. Four things to know
 when you compare:
 
 - Foxlite hands memory back to Windows once a page has loaded and whenever you pause.
   As soon as you use the page, it takes what it needs again: that is the third column.
-  Even at rest its number moves: a new tab was anywhere from 7 to 33 MB.
+  Even at rest its number moves: a new tab was anywhere from 7 to 42 MB.
+- A page that never rests keeps its memory. The site in the table is a Wikipedia article.
+  Three days later it had a dot that pulses all the time, and Foxlite needed about
+  100 MB for it. Two pages that stand still needed 27 to 58 MB that day.
 - A heavy page is heavy everywhere. A YouTube video needs 120 to 250 MB in Foxlite
   while it plays, and needed 610 to 740 MB before it handed memory back.
 - Brave and Foxlite block ads; Chrome and Edge ran as they come, and Edge's new
