@@ -80,7 +80,7 @@ impl Temp {
         let mut c = Command::new(env!("CARGO_BIN_EXE_foxlite"));
         c.env("TEMP", self.0.join("t"))
             .env("TMP", self.0.join("t"))
-            // (It must not look for the owner's lists either.)
+            // (The owner's folder. There is none, and none may be made: `empty`.)
             .env("FOXLITE_DATA_DIR", self.0.join("data"))
             .arg("headless")
             .args(args)
@@ -116,9 +116,18 @@ impl Temp {
         }
     }
 
-    /// Nothing is left behind.
+    /// Nothing is left behind, and nothing was written where the owner's
+    /// Foxlite has its things.
     fn empty(&self) {
         self.until("something was left", 60, || self.sessions().is_empty());
+        let owners = self.0.join("data");
+        let made: Vec<_> = std::fs::read_dir(&owners)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(!owners.exists(), "in the owner's folder: {made:?}");
     }
 }
 

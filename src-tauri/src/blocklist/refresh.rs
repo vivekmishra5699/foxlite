@@ -529,7 +529,7 @@ pub fn installed(app: &AppHandle, set: &RuleSet) {
         *lock(&CURRENT) = None;
     }
     READY.store(true, Ordering::Release);
-    if crate::webapp::active() {
+    if borrows() {
         return;
     }
     if let Some(dir) = folder(app) {
@@ -556,7 +556,7 @@ pub fn installed(app: &AppHandle, set: &RuleSet) {
 pub fn fell_back(app: &AppHandle) {
     *lock(&CURRENT) = None;
     READY.store(true, Ordering::Release);
-    if !crate::webapp::active() {
+    if !borrows() {
         emit_status(app);
     }
 }
@@ -564,8 +564,8 @@ pub fn fell_back(app: &AppHandle) {
 /// `native`: this set can't be used — its file is damaged, or WebKit won't
 /// have it. Don't try it again at every launch.
 pub fn unusable(set: &RuleSet) {
-    // (The browser's file is not a web app's to delete.)
-    if crate::webapp::active() {
+    // (The browser's file is not a borrower's to delete.)
+    if borrows() {
         return;
     }
     if let Origin::File(path) = &set.origin {
