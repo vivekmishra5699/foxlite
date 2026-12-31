@@ -1241,9 +1241,15 @@ struct Paths {
     browser: Option<PathBuf>,
 }
 
-/// The browser's own data folder. Debug builds for Windows take another from
-/// `FOXLITE_DATA_DIR` (on a Mac `HOME` does that), for tests.
+/// The browser's own data folder; a headless Foxlite's is a new one
+/// (`headless`).
 pub fn root_dir(app: &AppHandle) -> Option<PathBuf> {
+    crate::headless::folder().or_else(|| owners_dir(app))
+}
+
+/// The data folder of the owner's browser. Debug builds for Windows take
+/// another from `FOXLITE_DATA_DIR` (on a Mac `HOME` does that), for tests.
+pub fn owners_dir(app: &AppHandle) -> Option<PathBuf> {
     #[cfg(all(windows, debug_assertions))]
     if let Some(dir) = scratch_dir() {
         return Some(dir);
@@ -1267,8 +1273,9 @@ pub fn scratch_home() -> Option<PathBuf> {
 /// account): web data and keys.
 #[cfg(windows)]
 pub fn local_data_dir(app: &AppHandle) -> PathBuf {
-    // (An installed site has everything in one folder.)
-    if let Some(dir) = crate::webapp::data_dir() {
+    // (An installed site has everything in one folder, and so has a headless
+    // Foxlite.)
+    if let Some(dir) = crate::webapp::data_dir().or_else(crate::headless::folder) {
         return dir;
     }
     #[cfg(debug_assertions)]
@@ -1467,6 +1474,14 @@ fn history_lines(entries: &[HistoryEntry]) -> Vec<u8> {
 /// URL) on first run. Returns the store and whether settings were migrated
 /// (so the caller can persist them once the saver is up).
 pub fn load(app: &AppHandle) -> (Store, bool) {
+    if crate::headless::active() {
+        let store = Store {
+            settings: crate::headless::settings(),
+            history_off: true,
+            ..Default::default()
+        };
+        return (store, false);
+    }
     let Some(paths) = Paths::new(app) else {
         return (Store::default(), false);
     };
@@ -1850,6 +1865,10 @@ pub fn flush(app: &AppHandle) {
 
 /// Serialise (outside the store lock) and write one part of the store.
 fn write_kind(app: &AppHandle, kind: Dirty, force_rewrite: bool) {
+    // (Nobody would read it.)
+    if crate::headless::active() {
+        return;
+    }
     let Some(paths) = Paths::new(app) else {
         return;
     };

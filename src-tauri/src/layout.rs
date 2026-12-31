@@ -776,6 +776,17 @@ fn apply_win(app: &AppHandle, state: &BrowserState, win: &WinState) {
     let Some(window) = app.get_window(&win.label) else {
         return;
     };
+    // Headless: nothing is on screen, and each page has the size it was given.
+    if crate::headless::active() {
+        for tab in win.tabs.iter().filter(|t| !t.discarded) {
+            if let Some(view) = app.get_webview(&tab.label()) {
+                hide(app, &view);
+                let (vw, vh) = tab.viewport.unwrap_or(crate::headless::SIZE);
+                resize_hidden(app, &view, vw, vh);
+            }
+        }
+        return;
+    }
     let Some((w, h)) = window_size(&window) else {
         return;
     };

@@ -3834,7 +3834,8 @@ mod imp {
     /// is created: WebKit checks which delegate methods exist when a
     /// webview's delegate is set, so webviews made earlier (the chrome) keep
     /// the old answer.
-    pub fn install_page_hooks(webview: &Webview, page_hooks: PageHooks) {
+    pub fn install_page_hooks(webview: Option<&Webview>, page_hooks: PageHooks) {
+        let Some(webview) = webview else { return };
         if WRY_POLICY.get().is_some() {
             return; // already installed (a second swizzle would recurse)
         }
@@ -5002,7 +5003,7 @@ mod imp {
     use tauri::{AppHandle, Webview};
 
     pub fn observe_nav(_webview: &Webview, _handler: NavHandler) {}
-    pub fn install_page_hooks(_webview: &Webview, _hooks: PageHooks) {}
+    pub fn install_page_hooks(_webview: Option<&Webview>, _hooks: PageHooks) {}
     pub fn downloading(_label: &str) -> bool {
         false
     }

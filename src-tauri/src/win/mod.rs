@@ -535,6 +535,15 @@ const BROWSER_ARGS: &str =
      --disable-background-networking --no-first-run \
      --process-per-site";
 
+/// For a headless Foxlite. Without the graphics card it takes 20 MB less, and
+/// pictures are the same on every computer (WebGL works, only slower); there
+/// are no scroll bars in them. And the page nobody sees is what it is there
+/// for: as one in the background it would get the lowest priority, and on a
+/// busy computer hardly run at all, not even to its end.
+const HEADLESS_ARGS: &str = " --mute-audio --disable-gpu --hide-scrollbars \
+     --disable-renderer-backgrounding --disable-backgrounding-occluded-windows \
+     --disable-background-timer-throttling";
+
 /// Windows 11's slim scroll bars, over the page. (All web views of a profile
 /// need the same, like the arguments; WebView2 before 125 has its usual ones.)
 pub const SCROLL_BARS: tauri::webview::ScrollBarStyle =
@@ -553,7 +562,12 @@ pub fn browser_args(app: &AppHandle) -> &'static str {
         } else {
             " --disable-gpu-compositing"
         };
-        format!("{BROWSER_ARGS}{more}")
+        let unseen = if crate::headless::active() {
+            HEADLESS_ARGS
+        } else {
+            ""
+        };
+        format!("{BROWSER_ARGS}{more}{unseen}")
     })
 }
 
@@ -603,6 +617,33 @@ impl Wide {
     /// Without the end mark.
     pub fn units(&self) -> &[u16] {
         &self.0[..self.0.len() - 1]
+    }
+}
+
+/// Everything in `stream`, from its start.
+pub fn read_all(stream: &windows::Win32::System::Com::IStream) -> windows::core::Result<Vec<u8>> {
+    use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+    unsafe {
+        let mut about = STATSTG::default();
+        stream.Stat(&mut about, STATFLAG_NONAME)?;
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut out = vec![0u8; about.cbSize as usize];
+        let mut have = 0;
+        // (It may come in parts.)
+        while have < out.len() {
+            let mut got = 0;
+            let to = &mut out[have..];
+            let room = to.len() as u32;
+            stream
+                .Read(to.as_mut_ptr().cast(), room, Some(&mut got))
+                .ok()?;
+            if got == 0 {
+                break;
+            }
+            have += got as usize;
+        }
+        out.truncate(have);
+        Ok(out)
     }
 }
 

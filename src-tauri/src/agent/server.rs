@@ -79,6 +79,11 @@ fn conns() -> std::sync::MutexGuard<'static, Option<HashMap<u64, ConnEntry>>> {
     CONNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Those saying hello count, too.
+pub fn connections() -> usize {
+    PENDING.load(Ordering::SeqCst) + conns().as_ref().map_or(0, HashMap::len)
+}
+
 pub fn running() -> bool {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
@@ -325,6 +330,31 @@ pub(crate) fn identify(token: &procinfo::AuditToken) -> Result<procinfo::Identit
     procinfo::identify(token, &own)
 }
 
+/// Who a headless Foxlite's client is: `foxlite` itself, whoever ran it (all
+/// commands of a shell session share their tabs). Nobody else gets in.
+fn headless_client(token: &procinfo::AuditToken) -> Result<procinfo::Identity, String> {
+    let own = std::env::current_exe()
+        .map(|p| procinfo::canonical(&p))
+        .unwrap_or_default();
+    let path = procinfo::exe_of_token(token).ok_or("the connecting program can't be identified")?;
+    let ours = procinfo::same_program(Path::new(&path), &own, None) || {
+        let sig = procinfo::signature_of(procinfo::Guest::Token(*token));
+        procinfo::same_program(Path::new(&path), &own, sig.cdhash.as_deref())
+    };
+    if !ours {
+        return Err("a headless Foxlite only answers the foxlite command".into());
+    }
+    Ok(procinfo::Identity {
+        key: "headless".into(),
+        name: "Headless".into(),
+        title: String::new(),
+        detail: String::new(),
+        path,
+        via: None,
+        remember: false,
+    })
+}
+
 /// What the prompt says a program will be able to do, as Settings stand.
 fn abilities(owner_session: bool, read_active: bool) -> String {
     let session = if owner_session {
@@ -532,7 +562,12 @@ fn serve(app: &AppHandle, stream: Stream, token: procinfo::AuditToken) {
         return;
     }
     // Who it is — or, when the system can't say, no.
-    let who = match identify(&token) {
+    let headless = crate::headless::active();
+    let who = match if headless {
+        headless_client(&token)
+    } else {
+        identify(&token)
+    } {
         Ok(w) => w,
         Err(e) => {
             crate::dbg_log!("agent control: refused a connection: {e}");
@@ -550,7 +585,11 @@ fn serve(app: &AppHandle, stream: Stream, token: procinfo::AuditToken) {
         }
     };
     let trusted = store::lock(app).settings.agents_trusted.clone();
-    let mut verdict = hub().approvals.verdict(&who.key, &trusted, Instant::now());
+    let mut verdict = if headless {
+        Verdict::Allow
+    } else {
+        hub().approvals.verdict(&who.key, &trusted, Instant::now())
+    };
     if verdict == Verdict::Ask {
         verdict = ask(app, &who, role);
     }
@@ -676,6 +715,19 @@ fn serve(app: &AppHandle, stream: Stream, token: procinfo::AuditToken) {
                 {
                     flag.store(true, Ordering::SeqCst);
                 }
+            }
+            Request::Quit { id } => {
+                if headless {
+                    send(&writer, Response::ok(id, Value::Null));
+                    return crate::headless::dismiss(app);
+                }
+                send(
+                    &writer,
+                    Response::err(
+                        id,
+                        WireError::new(ErrorCode::Denied, "only the owner quits Foxlite"),
+                    ),
+                );
             }
             Request::Hello { id, .. } => {
                 send(

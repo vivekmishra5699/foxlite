@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, LPARAM, WIN32_ERROR, WPARAM,
+    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, LPARAM, WAIT_OBJECT_0, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileType, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -36,8 +36,8 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP,
+    DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_LocalAppData, FOLDERID_RoamingAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
@@ -124,10 +124,7 @@ pub fn join_terminal() {
 
 // ---- starting Foxlite ----------------------------------------------------------------
 
-/// Start the Foxlite at `exe` behind what the owner is doing. It gets
-/// nothing of ours: not the pipes an agent talks to us through (which would
-/// stay open as long as Foxlite runs), nor our place in its group of
-/// processes (which may be ended with the agent).
+/// Start the owner's Foxlite, the one at `exe`, behind what they are doing.
 pub fn launch(exe: &Path) -> Result<(), String> {
     if super::processes::elevated() {
         return Err(
@@ -136,13 +133,37 @@ pub fn launch(exe: &Path) -> Result<(), String> {
                 .into(),
         );
     }
+    start(exe, &["--background".into()], true).map(drop)
+}
+
+/// A Foxlite this one has started.
+pub struct Started(HANDLE);
+
+impl Started {
+    pub fn ended(&mut self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Start the Foxlite at `exe` with `args` (words that need no quotes). It
+/// gets nothing of ours: not the pipes an agent talks to us through (which
+/// would stay open as long as it runs), nor, if it `stays`, our place in its
+/// group of processes (which may be ended with the agent).
+pub fn start(exe: &Path, args: &[String], stays: bool) -> Result<Started, String> {
     let program = Wide::new(&exe.to_string_lossy());
     let folder = Wide::new(&exe.parent().unwrap_or(exe).to_string_lossy());
     let alone = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     let mut last = None;
     // (Leaving the group may not be allowed.)
-    for flags in [alone | CREATE_BREAKAWAY_FROM_JOB, alone] {
-        let line = format!("\"{}\" --background", exe.display());
+    let leaving = [alone | CREATE_BREAKAWAY_FROM_JOB, alone];
+    for flags in &leaving[usize::from(!stays)..] {
+        let line = format!("\"{}\" {}", exe.display(), args.join(" "));
         let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
         let how = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
@@ -156,7 +177,7 @@ pub fn launch(exe: &Path) -> Result<(), String> {
                 None,
                 None,
                 false,
-                flags,
+                *flags,
                 None,
                 folder.p(),
                 &how,
@@ -165,11 +186,8 @@ pub fn launch(exe: &Path) -> Result<(), String> {
         };
         match r {
             Ok(()) => {
-                unsafe {
-                    let _ = CloseHandle(made.hThread);
-                    let _ = CloseHandle(made.hProcess);
-                }
-                return Ok(());
+                let _ = unsafe { CloseHandle(made.hThread) };
+                return Ok(Started(made.hProcess));
             }
             Err(e) => last = Some(e),
         }

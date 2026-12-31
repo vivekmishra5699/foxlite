@@ -337,10 +337,15 @@ fn update_state(dir: &Path, change: impl FnOnce(&mut State)) {
 
 // ---- files ----------------------------------------------------------------------
 
-/// The browser's `blocklist` folder — in an installed web app too, which only
-/// reads there.
+/// The browser's `blocklist` folder — in an installed web app and a headless
+/// Foxlite too, which only read there.
 fn folder(app: &AppHandle) -> Option<PathBuf> {
-    Some(crate::store::root_dir(app)?.join("blocklist"))
+    Some(crate::store::owners_dir(app)?.join("blocklist"))
+}
+
+/// Does this Foxlite use the browser's lists without looking after them?
+fn borrows() -> bool {
+    crate::webapp::active() || crate::headless::active()
 }
 
 fn rules_file(dir: &Path) -> PathBuf {
@@ -465,14 +470,13 @@ pub fn startup_set(app: &AppHandle) -> RuleSet {
     };
     // (There are no compiled lists to borrow on Windows: a web app reads the
     // browser's file.)
-    let web_app = crate::webapp::active();
     #[cfg(not(windows))]
-    if web_app {
+    if borrows() {
         return browsers_set(&read_state(&dir));
     }
     let path = rules_file(&dir);
     let meta = usable_rules(&path, super::meta(), &date_of(now_secs()));
-    if !web_app {
+    if !borrows() {
         let state = read_state(&dir);
         #[cfg(windows)]
         let state = with_the_build_alone(&dir, state, meta.is_none());
@@ -872,7 +876,7 @@ pub fn tick(app: &AppHandle) {
 /// Refresh now (unless one is running). Returns at once; the Settings page
 /// hears of it through `blocklist-status` events.
 fn start(app: &AppHandle) {
-    if crate::webapp::active() || !READY.load(Ordering::Acquire) {
+    if borrows() || !READY.load(Ordering::Acquire) {
         return;
     }
     let Some(dir) = folder(app) else {

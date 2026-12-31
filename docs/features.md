@@ -255,8 +255,13 @@ Everything Foxlite does, in detail. The short version is in the
 - **Agents & automation**: AI agents (Claude Code, Codex, any MCP client)
   and shell scripts can drive Foxlite in tabs of their own: read pages as
   Markdown, search, screenshot, click and type, read console messages and
-  network requests, resize the viewport. Off by default; see
+  network requests, resize the viewport, save a PDF. Off by default; see
   [For AI agents and developers](agents.md).
+- **Without a window**: `foxlite headless <address>` opens a page in a
+  Foxlite of its own that is never on screen, and gives you its text, a
+  picture, a PDF or what a script finds; also as an MCP server. Nothing of
+  yours is in it, and nothing of it is left. See
+  [Without a window](agents.md#without-a-window-headless).
 
 ## Default keyboard shortcuts
 

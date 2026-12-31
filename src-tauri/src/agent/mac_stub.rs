@@ -57,6 +57,10 @@ pub fn snapshot(
 pub fn full_page(_w: &Webview, _width: f64, _max_height: f64, _guard: UrlGuard, done: ShotDone) {
     done(Err("not available on this platform yet".into()));
 }
+pub type PdfDone = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+pub fn pdf(_w: &Webview, _print: super::policy::Print, _guard: UrlGuard, done: PdfDone) {
+    done(Err("not available on this platform yet".into()));
+}
 pub fn prepare_local_network_rules() {}
 /// No rule lists here: owner-session agent tabs can't be opened.
 pub fn local_network_rules_ready() -> Option<bool> {

@@ -34,6 +34,7 @@ mod error_page;
 mod external_links;
 mod full_screen;
 mod groups;
+mod headless;
 mod home;
 mod http_auth;
 mod https_first;
@@ -147,6 +148,11 @@ pub fn run() {
     // else — no Tauri, no window, no WebKit: the process stays a plain
     // command-line program and exits here.
     if let Some(code) = cli::maybe_run() {
+        std::process::exit(code);
+    }
+    // Started by `foxlite headless` (`headless`)? Then nothing of the owner's
+    // is touched from here on.
+    if let Some(code) = headless::begin() {
         std::process::exit(code);
     }
     // Here to remove an installed site (`win/apps.rs`)? Then only for that.
@@ -344,15 +350,23 @@ pub fn run() {
             agent::agent_install_cli,
         ]))
         .setup(|app| {
+            // (No icon in the Dock for one that shows nothing.)
+            #[cfg(target_os = "macos")]
+            if headless::active() {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
             let handle = app.handle().clone();
+            #[cfg(windows)]
+            win::init(&handle);
+            if headless::active() {
+                set_up_headless(&handle);
+                return Ok(());
+            }
             // Another Foxlite with this data is running: it has been told
             // what to open.
             #[cfg(windows)]
-            {
-                win::init(&handle);
-                if !win::incoming::first_copy(&handle) {
-                    std::process::exit(0);
-                }
+            if !win::incoming::first_copy(&handle) {
+                std::process::exit(0);
             }
             let (startup, session, look) = init_services(&handle);
             handle.manage(Mutex::new(look));
@@ -414,6 +428,7 @@ pub fn run() {
                 reopen::on_exit(app);
                 privacy::on_exit(app);
                 passwords::commands::on_exit();
+                headless::on_exit();
             }
             // Make sure the last few seconds of history/session hit the disk.
             if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
@@ -424,6 +439,17 @@ pub fn run() {
                 win::leave();
             }
         });
+}
+
+/// What a headless Foxlite (`headless`) needs of all this: pages, the
+/// protections on them, and the socket it is driven through.
+fn set_up_headless(handle: &AppHandle) {
+    let (_, _, look) = init_services(handle);
+    handle.manage(Mutex::new(look));
+    privacy::init(handle);
+    windows::open_unseen(handle);
+    agent::init(handle);
+    headless::watch(handle);
 }
 
 /// Serves the uploaded home-page wallpaper (`wallpaper://localhost/current`)
@@ -546,9 +572,11 @@ fn init_services(handle: &AppHandle) -> (String, Vec<store::SessionWindow>, wind
 /// the tab controller. Both callbacks arrive inside a WebKit delegate callout,
 /// so the real work is deferred to the next run-loop turn.
 pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
-    let Some(chrome) = handle.get_webview(chrome) else {
+    // (Windows needs none for it, and a headless Foxlite has none there.)
+    let chrome = handle.get_webview(chrome);
+    if chrome.is_none() && !cfg!(windows) {
         return;
-    };
+    }
     let link_app = handle.clone();
     let close_app = handle.clone();
     let perm_app = handle.clone();
@@ -579,9 +607,11 @@ pub(crate) fn install_page_hooks(handle: &AppHandle, chrome: &str) {
         }
     }));
     // Split view: the divider and "a click in a pane focuses it".
-    split::install(handle, &chrome);
+    if let Some(chrome) = &chrome {
+        split::install(handle, chrome);
+    }
     native::install_page_hooks(
-        &chrome,
+        chrome.as_ref(),
         native::PageHooks {
             open_link: Box::new(move |label, url, foreground| {
                 let Ok(url) = url::Url::parse(&url) else {

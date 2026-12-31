@@ -78,6 +78,8 @@ pub enum Request {
     },
     /// Stop working on call `id` (no answer is sent for it afterwards).
     Cancel { id: u64 },
+    /// To a headless Foxlite, from whoever started it: it may go.
+    Quit { id: u64 },
 }
 
 /// Why a request failed. Stable strings: `foxlite ctl` maps them to exit
@@ -196,6 +198,13 @@ pub struct Image {
     pub height: u32,
 }
 
+/// Another file made of a page (base64): its PDF.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Document {
+    pub mime: String,
+    pub data: String,
+}
+
 /// A tool's result. `summary` is written by Foxlite (what happened — tab,
 /// URL, load state); everything taken from a page is in `page` (or inside
 /// `data`, which the tool descriptions say is page-derived where it is).
@@ -208,6 +217,8 @@ pub struct ToolResult {
     pub data: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<Image>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<Document>,
 }
 
 /// Read one line (without its `\n`), refusing anything longer than `max`

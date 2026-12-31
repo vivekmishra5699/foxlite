@@ -27,7 +27,7 @@ use url::Url;
 
 use super::activity::Activity;
 use super::policy::{self, Access, Decision, TabArg, TabFacts};
-use super::wire::{ErrorCode, Image, PageText, Role, ToolResult, WireError};
+use super::wire::{Document, ErrorCode, Image, PageText, Role, ToolResult, WireError};
 use super::{hub, mac, wait_event, TabRec, HELPERS_JS};
 use crate::{state, store, tabs, url_util};
 
@@ -308,7 +308,11 @@ impl Ctx<'_> {
         .ok_or_else(|| {
             err(
                 ErrorCode::Internal,
-                "Foxlite couldn't open a tab (is a browser window open?)",
+                if crate::headless::active() {
+                    "Foxlite couldn't open a page"
+                } else {
+                    "Foxlite couldn't open a tab (is a browser window open?)"
+                },
             )
         })?;
         self.set_current(id);
@@ -494,7 +498,7 @@ impl Ctx<'_> {
                 "load_state": if loaded.error.is_some() { "failed" } else if loading { "loading" } else { "complete" },
                 "error": loaded.error,
             }),
-            image: None,
+            ..Default::default()
         }
     }
 
@@ -588,7 +592,8 @@ impl Drop for Working<'_> {
             r.last_used = Instant::now();
             r.busy == 0
         });
-        if last {
+        // (The one page a headless Foxlite may be for goes on meanwhile.)
+        if last && !crate::headless::for_a_page() {
             let label = self.label.clone();
             main_async(self.app, move |app| {
                 if let Some(v) = app.get_webview(&label) {
@@ -930,6 +935,17 @@ struct ShotArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PdfArgs {
+    tab: Option<TabArg>,
+    url: Option<String>,
+    paper: Option<String>,
+    #[serde(default)]
+    landscape: bool,
+    background: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SnapshotArgs {
     tab: Option<TabArg>,
     url: Option<String>,
@@ -1150,6 +1166,7 @@ fn dispatch(ctx: &Ctx, tool: &str, args: Value) -> R<ToolResult> {
         "find" => find(ctx, parse(args)?),
         "search" => search(ctx, parse(args)?),
         "screenshot" => screenshot(ctx, parse(args)?),
+        "pdf" => pdf(ctx, parse(args)?),
         "snapshot" => snapshot(ctx, parse(args)?),
         "click" | "type" | "press" | "select" | "check" | "hover" | "scroll" => {
             act(ctx, tool, parse(args)?)
@@ -1283,7 +1300,7 @@ fn list(ctx: &Ctx) -> R<ToolResult> {
             text: text.join("\n"),
         }),
         data: Value::Array(rows),
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -1568,7 +1585,7 @@ fn read(ctx: &Ctx, a: ReadArgs) -> R<ToolResult> {
             text,
         }),
         data: json!({"tab": t.id, "url": url, "title": title, "offset": offset, "next_offset": next, "total_chars": total}),
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -1622,7 +1639,7 @@ fn links(ctx: &Ctx, a: LinksArgs) -> R<ToolResult> {
             text: lines.join("\n"),
         }),
         data: list,
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -1674,7 +1691,7 @@ fn find(ctx: &Ctx, a: FindArgs) -> R<ToolResult> {
         ),
         page: Some(PageText { source: url, text }),
         data: json!({"total": total, "matches": matches}),
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -1730,7 +1747,7 @@ fn search(ctx: &Ctx, a: SearchArgs) -> R<ToolResult> {
             summary: format!("Search ({engine}) in tab {} · results not recognised — the results page as Markdown", t.id),
             page: Some(PageText { source: page_url, text: chunk }),
             data: json!({"engine": engine, "results": []}),
-            image: None,
+            ..Default::default()
         });
     }
     let mut text = String::new();
@@ -1756,7 +1773,7 @@ fn search(ctx: &Ctx, a: SearchArgs) -> R<ToolResult> {
             text,
         }),
         data: json!({"engine": engine, "tab": t.id, "results": results}),
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -1880,7 +1897,7 @@ fn screenshot(ctx: &Ctx, a: ShotArgs) -> R<ToolResult> {
             "the owner's page changed while the picture was taken — try again",
         ));
     }
-    if png.len() > policy::MAX_IMAGE_BYTES {
+    if png.len() > policy::max_image_bytes() {
         return Err(err(
             ErrorCode::Limit,
             format!(
@@ -1892,23 +1909,92 @@ fn screenshot(ctx: &Ctx, a: ShotArgs) -> R<ToolResult> {
     use base64::Engine;
     let data = base64::engine::general_purpose::STANDARD.encode(&png);
     let url = ctx.page_state(t.id).0;
+    // (A little is lost to rounding.)
+    let page = |k: &str| info[k].as_f64().unwrap_or(0.0);
+    let whole = page("docHeight") * f64::from(w) / page("docWidth").max(1.0);
+    let cut = a.full_page && whole > f64::from(h) + 8.0;
     Ok(ToolResult {
         summary: format!(
-            "Tab {} · {what} · PNG {w}×{h} ({} KB)",
+            "Tab {} · {what} · PNG {w}×{h} ({} KB){}",
             t.id,
-            png.len() / 1024
+            png.len() / 1024,
+            if cut {
+                " · only the top: the page is taller"
+            } else {
+                ""
+            }
         ),
         page: Some(PageText {
             source: url.clone(),
             text: format!("URL: {url}"),
         }),
-        data: json!({"tab": t.id, "width": w, "height": h}),
+        data: json!({"tab": t.id, "width": w, "height": h, "cut": cut}),
         image: Some(Image {
             mime: "image/png".into(),
             data,
             width: w,
             height: h,
         }),
+        ..Default::default()
+    })
+}
+
+fn pdf(ctx: &Ctx, a: PdfArgs) -> R<ToolResult> {
+    let paper = a.paper.as_deref().unwrap_or("a4");
+    let background = a.background.unwrap_or(true);
+    let print = policy::Print::on(paper, a.landscape, background).map_err(invalid)?;
+    let t = ctx.target(
+        a.tab,
+        a.url.as_deref(),
+        Access::Read,
+        Duration::from_secs(15),
+    )?;
+    // (On paper the owner's form fields couldn't be painted over.)
+    if !t.own {
+        return Err(err(ErrorCode::Denied, "only your own tabs"));
+    }
+    let _working = Working::begin(ctx.app, &t);
+    let (tx, rx) = mpsc::channel();
+    let (label, guard) = (t.label.clone(), ctx.guard(&t));
+    main_async(ctx.app, move |app| match app.get_webview(&label) {
+        Some(v) => mac::pdf(
+            &v,
+            print,
+            guard,
+            Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+        ),
+        None => {
+            let _ = tx.send(Err("the tab's page is gone".into()));
+        }
+    });
+    let pdf = match ctx.recv(&rx, Duration::from_secs(50))? {
+        Some(Ok(pdf)) => pdf,
+        Some(Err(e)) if e.starts_with(GUARD_PREFIX) => return Err(ctx.script_error(&t, e)),
+        Some(Err(e)) => return Err(err(ErrorCode::PageError, format!("no PDF: {e}"))),
+        None => return Err(err(ErrorCode::Timeout, "the PDF took too long")),
+    };
+    if pdf.len() > policy::MAX_FILE_BYTES {
+        return Err(err(
+            ErrorCode::Limit,
+            format!("the PDF is {} MB: too large", pdf.len() >> 20),
+        ));
+    }
+    use base64::Engine;
+    let url = ctx.page_state(t.id).0;
+    Ok(ToolResult {
+        summary: format!("Tab {} · PDF ({} KB)", t.id, pdf.len().div_ceil(1024)),
+        page: Some(PageText {
+            source: url.clone(),
+            text: format!("URL: {url}"),
+        }),
+        data: json!({"tab": t.id, "bytes": pdf.len()}),
+        document: Some(Document {
+            mime: "application/pdf".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(&pdf),
+        }),
+        ..Default::default()
     })
 }
 
@@ -1948,7 +2034,7 @@ fn snapshot(ctx: &Ctx, a: SnapshotArgs) -> R<ToolResult> {
         summary: format!("Tab {} · {count} items, {refs} with refs{more}", t.id),
         page: Some(PageText { source: url, text }),
         data: json!({"tab": t.id, "count": count, "refs": refs}),
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -1988,7 +2074,7 @@ fn page_info(ctx: &Ctx, tab: TabArg) -> R<ToolResult> {
             text: serde_json::to_string_pretty(&data).unwrap_or_default(),
         }),
         data,
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -2161,7 +2247,7 @@ fn act(ctx: &Ctx, tool: &str, a: ActArgs) -> R<ToolResult> {
             "tab": t.id, "url": url, "navigated": loaded.is_some(), "dialog": dialog,
             "new_tabs": new_tabs, "result": v,
         }),
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -2218,7 +2304,7 @@ fn dialog(ctx: &Ctx, a: DialogArgs) -> R<ToolResult> {
             text: format!("The {} said: {}", d.kind, d.message),
         }),
         data: json!({"tab": t.id, "kind": d.kind, "accepted": accept}),
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -2257,7 +2343,7 @@ fn evaluate(ctx: &Ctx, a: EvalArgs) -> R<ToolResult> {
             text: policy::cap(json, policy::MAX_RESULT_CHARS),
         }),
         data: json!({"tab": t.id, "result": v}),
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -2325,7 +2411,7 @@ fn console(ctx: &Ctx, a: ConsoleArgs) -> R<ToolResult> {
             text: lines.join("\n"),
         }),
         data: serde_json::to_value(&entries).unwrap_or(json!([])),
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -2382,7 +2468,7 @@ fn network(ctx: &Ctx, a: NetworkArgs) -> R<ToolResult> {
             text: lines.join("\n"),
         }),
         data: serde_json::to_value(&entries).unwrap_or(json!([])),
-        image: None,
+        ..Default::default()
     })
 }
 
@@ -2404,7 +2490,7 @@ fn viewport(ctx: &Ctx, a: ViewportArgs) -> R<ToolResult> {
             _ => return Err(invalid("give width and height (200–4000), or reset")),
         }
     };
-    let scale = if a.reset { None } else { a.device_scale };
+    let scale = if a.reset { None } else { a.device_scale }.or_else(super::usual_scale);
     if let Some(s) = scale {
         if !(1.0..=3.0).contains(&s) {
             return Err(invalid("device_scale must be 1–3"));
@@ -2444,7 +2530,7 @@ fn viewport(ctx: &Ctx, a: ViewportArgs) -> R<ToolResult> {
             t.id,
             match size {
                 Some((w, h)) => format!("{w}×{h}"),
-                None => "reset to the window's size".into(),
+                None => "back to the usual size".into(),
             }
         ),
         data: json!({"tab": t.id, "width": w, "height": h, "device_scale": dpr}),

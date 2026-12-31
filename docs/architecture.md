@@ -82,6 +82,19 @@ checked again before the answer is used; while a call works in a hidden
 tab, WebKit's background throttling is lifted for that tab
 (`agent/mac.rs`) and restored after.
 
+`foxlite headless` (`cli/headless.rs`) starts this same executable with
+`--headless=<name>`. `headless::begin`, right after the command line, makes a
+new folder for it in the system's temporary files (never one that exists) and
+keeps a file in it locked for as long as it runs: that is how others know. The
+store, the socket and the web views' data all go there. `setup` then takes a
+short way (`set_up_headless`): one window that is never shown, no chrome, the
+protections, and agent control, which only `foxlite` itself may use here. Pages
+are agent tabs like any other; `layout.rs` gives them their size and keeps them
+hidden. `headless::watch` ends it when no client is left. The client that is done
+says so (`Request::Quit`), waits and deletes the folder; otherwise a small helper
+does (`foxlite headless sweep`). On Windows the process is in a job of its own
+(`processes::end_all_with_this`), so WebView2 ends with it.
+
 An installed web app is the same Foxlite binary inside a generated `.app`
 bundle, with a `webapp.json` beside it (`webapp/bundle.rs`). At launch
 `webapp::boot` finds that file and runs in app mode: one window, no tabs, the
@@ -186,8 +199,10 @@ src-tauri/src/
                               tools), mac.rs (WebKit side), wire.rs · tools.rs · policy.rs ·
                               capture.rs · activity.rs · procinfo.rs (pure parts),
                               js/ (page helpers, capture scripts)
-  cli/                        `foxlite mcp` (MCP over stdio) and `foxlite ctl`: clients of
-                              the control socket, run before any GUI
+  cli/                        `foxlite mcp` (MCP over stdio), `foxlite ctl` and `foxlite
+                              headless`: clients of the control socket, run before any GUI
+  headless.rs                 the browser's side of `foxlite headless`: its folder, its
+                              settings, when it ends
   blocklist.rs                the content blocker's rule sets: embedded, stored, fallback
   blocklist/                  keeping them fresh: refresh.rs (when, checks, files, swap),
                               fetch.rs (downloads), convert.rs (lists → rules, the twin
